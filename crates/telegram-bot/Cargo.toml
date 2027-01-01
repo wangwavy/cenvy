@@ -1,0 +1,23 @@
+[package]
+name = "telegram-bot"
+version = "0.1.0"
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["http-client"]
+http-client = ["dep:reqwest"]
+
+[dependencies]
+paynow-qr = { path = "../paynow-qr" }
+ledger-core = { path = "../ledger-core" }
+storage = { path = "../storage", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart"], optional = true }
+
+[dev-dependencies]
+storage = { path = "../storage", features = ["sqlite"] }
+tokio = { version = "1", features = ["macros", "rt"] }
