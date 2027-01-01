@@ -5972,6 +5972,7 @@ async fn host_assigns_members_via_users_shared_picker_and_addmember_reply_and_me
     {
         let msgs = api.sent_messages.lock().expect("lock");
         let confirm = msgs.last().expect("confirm message");
+        assert_eq!(confirm.reply_to_message_id, Some(51));
         assert_eq!(
             confirm.reply_markup,
             Some(ReplyMarkup::ReplyKeyboardRemove(ReplyKeyboardRemove {
@@ -6492,4 +6493,297 @@ async fn host_manages_members_pause_resume_remove_mark_paid_and_dm_credit_and_me
         "expected arrears note: {carol_ans}"
     );
     let _ = bob;
+}
+
+#[tokio::test]
+async fn member_picker_retry_cancel_multiword_mention_host_self_guards_and_phantom_member_guard() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let group_id = -109902;
+    let host = user(10, "Host", Some("host10"));
+    let dave_tan = TelegramUser {
+        id: 24,
+        is_bot: false,
+        first_name: "Dave".to_string(),
+        last_name: Some("Tan".to_string()),
+        username: None,
+    };
+    repo.upsert_user(
+        "10",
+        "Host",
+        Some("host10"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("host");
+
+    let proxy = PayNowProxy::parse("91234567").expect("proxy");
+    for (pid, pname) in [("pln-g1", "Alpha Plan"), ("pln-g2", "Beta Plan")] {
+        repo.create_plan(&CreatePlanInput {
+            id: pid.to_string(),
+            chat_id: group_id.to_string(),
+            chat_title: Some("Flatmates".to_string()),
+            name: pname.to_string(),
+            host_user_id: "10".to_string(),
+            proxy: proxy.clone(),
+            total_cents: 2400,
+            cadence: Cadence::Monthly,
+            anchor_day: 1,
+            rounding_mode: RoundingMode::HostSafeCeil,
+            host_participates: true,
+            split_seats: Some(3),
+            reminder_days: vec![3, 7, 14],
+            next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
+            now_iso: NOW_ISO.to_string(),
+        })
+        .await
+        .expect("create plan");
+    }
+    repo.upsert_plan_member("pln-g1", "10", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("host member row");
+
+    // 1. Multi-word text_mention ("Dave Tan") with plan filter ("Alpha Plan") does NOT leak "tan" into plan_filter.
+    let mut mw_msg = group_msg(
+        group_id,
+        70,
+        host.clone(),
+        "/addmember Alpha Plan Dave Tan",
+        None,
+    );
+    mw_msg.entities = vec![TelegramMessageEntity {
+        entity_type: "text_mention".to_string(),
+        offset: 22,
+        length: 8,
+        user: Some(dave_tan),
+    }];
+    handle_command(&ctx, &mw_msg)
+        .await
+        .expect("multi-word text_mention");
+    let g1_members = repo.list_plan_members("pln-g1").await.expect("g1 members");
+    assert!(
+        g1_members.iter().any(|m| m.user_id == "24"),
+        "expected Dave Tan added to Alpha Plan, got {g1_members:?}"
+    );
+
+    // 2. Unresolved @unknown during add_member re-sends ReplyKeyboardMarkup (preserving request_id), NOT ForceReply.
+    handle_callback_query(
+        &callback_query(
+            "cb-add-retry",
+            host.clone(),
+            group_id,
+            71,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-g1".to_string(),
+                action: "add".to_string(),
+                user_id: "0".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("start picker");
+    let orig_req_id = {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let last = msgs.last().expect("picker msg");
+        let Some(ReplyMarkup::ReplyKeyboard(rk)) = &last.reply_markup else {
+            panic!("expected ReplyKeyboard");
+        };
+        rk.keyboard[0][0]
+            .request_users
+            .as_ref()
+            .expect("request_users")
+            .request_id
+    };
+    let picker_msg_id = {
+        let sess = repo
+            .get_setup_session(&setup_session_key(group_id, host.id), NOW_ISO)
+            .await
+            .expect("sess")
+            .expect("exists");
+        let v: serde_json::Value = serde_json::from_str(&sess.state_json).expect("json");
+        v["prompt_message_id"].as_i64().expect("prompt id")
+    };
+
+    let prompt_stub = group_msg(group_id, picker_msg_id, host.clone(), "picker", None);
+    let reply_unresolved = group_msg(
+        group_id,
+        72,
+        host.clone(),
+        "@nobody_here",
+        Some(prompt_stub),
+    );
+    let consumed = handle_setup_text_reply(&ctx, &reply_unresolved)
+        .await
+        .expect("unresolved retry");
+    assert!(consumed);
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let retry_msg = msgs.last().expect("retry msg");
+        assert_eq!(retry_msg.reply_to_message_id, Some(72));
+        let Some(ReplyMarkup::ReplyKeyboard(rk)) = &retry_msg.reply_markup else {
+            panic!(
+                "retry must preserve ReplyKeyboardMarkup instead of ForceReply: {:?}",
+                retry_msg.reply_markup
+            );
+        };
+        assert_eq!(
+            rk.keyboard[0][0]
+                .request_users
+                .as_ref()
+                .expect("request_users")
+                .request_id,
+            orig_req_id
+        );
+    }
+
+    // 3. Cancelling add_member via group nav button (reply_to_message_id = None) sets selective: None on ReplyKeyboardRemove.
+    handle_callback_query(
+        &callback_query(
+            "cb-nav-cancel",
+            host.clone(),
+            group_id,
+            73,
+            &CallbackAction::Nav {
+                target: "cancel".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("nav cancel");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let cancel_msg = msgs.last().expect("cancel msg");
+        assert_eq!(
+            cancel_msg.reply_markup,
+            Some(ReplyMarkup::ReplyKeyboardRemove(ReplyKeyboardRemove {
+                remove_keyboard: true,
+                selective: None,
+            }))
+        );
+    }
+
+    // 4. Host self-action guards: host view hides cr/p/r/rm; direct p/r/cr callbacks on host are rejected.
+    handle_callback_query(
+        &callback_query(
+            "cb-view-host",
+            host.clone(),
+            group_id,
+            74,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-g1".to_string(),
+                action: "v".to_string(),
+                user_id: "10".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("view host");
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        let last_edit = edits.last().expect("host view edit");
+        let kb = last_edit.reply_markup.as_ref().expect("kb");
+        let actions: Vec<CallbackAction> = kb
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .filter_map(|b| b.callback_data.as_deref().and_then(decode_callback))
+            .collect();
+        assert!(!actions.iter().any(|a| matches!(
+            a,
+            CallbackAction::MemberAction { action, .. } if matches!(action.as_str(), "cr" | "p" | "r" | "rm")
+        )));
+    }
+
+    for (cid, act, expected_msg) in [
+        (
+            "cb-host-p",
+            "p",
+            "Use Edit → Host Split to toggle your own seat.",
+        ),
+        (
+            "cb-host-r",
+            "r",
+            "Use Edit → Host Split to toggle your own seat.",
+        ),
+        ("cb-host-cr", "cr", "You can't credit yourself."),
+    ] {
+        handle_callback_query(
+            &callback_query(
+                cid,
+                host.clone(),
+                group_id,
+                75,
+                &CallbackAction::MemberAction {
+                    plan_id: "pln-g1".to_string(),
+                    action: act.to_string(),
+                    user_id: "10".to_string(),
+                },
+            ),
+            &ctx,
+        )
+        .await
+        .expect("host guard");
+        let last_ans = api
+            .answered_callbacks
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("ans")
+            .clone();
+        assert_eq!(last_ans.show_alert, Some(true));
+        assert_eq!(last_ans.text.as_deref(), Some(expected_msg));
+    }
+
+    // 5. Phantom member guard: p/r/rm on unknown user_id "0" returns "Member not found." and inserts no row.
+    for (cid, act) in [("cb-ph-p", "p"), ("cb-ph-r", "r"), ("cb-ph-rm", "rm")] {
+        handle_callback_query(
+            &callback_query(
+                cid,
+                host.clone(),
+                group_id,
+                76,
+                &CallbackAction::MemberAction {
+                    plan_id: "pln-g1".to_string(),
+                    action: act.to_string(),
+                    user_id: "0".to_string(),
+                },
+            ),
+            &ctx,
+        )
+        .await
+        .expect("phantom guard");
+        let last_ans = api
+            .answered_callbacks
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("ans")
+            .clone();
+        assert_eq!(last_ans.show_alert, Some(true));
+        assert_eq!(last_ans.text.as_deref(), Some("Member not found."));
+    }
+    assert!(
+        !repo
+            .list_plan_members("pln-g1")
+            .await
+            .expect("members")
+            .iter()
+            .any(|m| m.user_id == "0"),
+        "phantom user_id '0' must not be inserted into plan_members"
+    );
 }

@@ -1517,6 +1517,14 @@ async fn handle_cancel_claim<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         return Ok(());
     };
 
+    let cross_group = cq.message.as_ref().is_some_and(|m| {
+        m.chat.chat_type != "private" && m.chat.id.to_string() != plan_record.plan.chat_id
+    });
+    if cross_group {
+        answer_callback(ctx, &cq.id, "Payment claim not found.", true, answered).await?;
+        return Ok(());
+    }
+
     let transition = match transition_claim(
         &claim,
         ClaimAction::Cancel,
@@ -1696,14 +1704,13 @@ async fn handle_pending_claims<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     };
 
     let (tap_chat_id, tap_is_private, tap_msg_id, replace_in_place) = match &cq.message {
-        Some(m) => (
-            m.chat.id,
-            m.chat.chat_type == "private",
-            m.message_id,
-            m.text.as_deref().is_some_and(|t| {
-                t.contains("Verify in your bank app") || t.contains("Pending Claims")
-            }),
-        ),
+        Some(m) => {
+            let is_priv = m.chat.chat_type == "private";
+            let prev_text = m.text.as_deref().unwrap_or("");
+            let can_replace = (is_priv && prev_text.contains("Verify in your bank app"))
+                || prev_text.contains("Pending Claims");
+            (m.chat.id, is_priv, m.message_id, can_replace)
+        }
         None => (cq.from.id, true, 0, false),
     };
 

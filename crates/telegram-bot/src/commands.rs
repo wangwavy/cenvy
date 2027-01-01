@@ -2225,9 +2225,10 @@ pub(crate) async fn cancel_setup_for_user<E: SqlExecutor, A: TelegramApi, I: IdG
         "Nothing to cancel."
     };
     if was_add_member {
+        let selective = (is_private || reply_to_message_id.is_some()).then_some(true);
         let reply_markup = Some(ReplyMarkup::ReplyKeyboardRemove(ReplyKeyboardRemove {
             remove_keyboard: true,
-            selective: Some(true),
+            selective,
         }));
         ctx.api
             .send_message(SendMessageRequest {

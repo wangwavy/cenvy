@@ -4117,3 +4117,268 @@ async fn host_double_confirm_and_different_amount_and_member_cancel_and_pending_
             .contains("No pending claims")
     );
 }
+
+#[tokio::test]
+async fn cross_group_attach_proof_cancel_claim_pending_back_and_dm_proof_403_copy() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    seed_plan(&repo, "pln-xg", 10).await;
+    repo.upsert_user(
+        "20",
+        "Alice",
+        Some("alice"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("seed alice");
+    repo.upsert_plan_member("pln-xg", "20", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("member");
+    add_debit(&repo, "led-xg-1", "pln-xg", 20, 600).await;
+
+    let host = user(10, "Host", Some("host"));
+    let alice = user(20, "Alice", Some("alice"));
+    let other_group_id = -100999888;
+
+    handle_telegram_update(
+        &callback_update(
+            1201,
+            "cq-xg-paid",
+            alice.clone(),
+            GROUP_CHAT_ID,
+            10,
+            &CallbackAction::Paid {
+                plan_id: "pln-xg".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("paid");
+    let claim_id = repo.list_pending_claims("pln-xg").await.expect("pending")[0]
+        .id
+        .clone();
+
+    // 1. Cross-group AttachProof and CancelClaim are rejected with "Payment claim not found." and no mutation.
+    api.clear_records();
+    handle_telegram_update(
+        &callback_update(
+            1202,
+            "cq-xg-prf",
+            alice.clone(),
+            other_group_id,
+            11,
+            &CallbackAction::AttachProof {
+                claim_id: claim_id.clone(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("cross-group attach proof");
+    assert!(api.sent_messages.lock().expect("lock").is_empty());
+    assert_eq!(
+        api.answered_callbacks.lock().expect("lock")[0]
+            .text
+            .as_deref(),
+        Some("Payment claim not found.")
+    );
+
+    api.clear_records();
+    handle_telegram_update(
+        &callback_update(
+            1203,
+            "cq-xg-can",
+            alice.clone(),
+            other_group_id,
+            12,
+            &CallbackAction::CancelClaim {
+                claim_id: claim_id.clone(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("cross-group cancel");
+    assert_eq!(
+        repo.get_claim(&claim_id)
+            .await
+            .expect("claim")
+            .expect("exists")
+            .status,
+        ClaimStatus::Pending
+    );
+    assert_eq!(
+        api.answered_callbacks.lock().expect("lock")[0]
+            .text
+            .as_deref(),
+        Some("Payment claim not found.")
+    );
+
+    // 2. Tapping PendingClaims ("Back") on a public group step-2 bank card sends private reply instead of overwriting the group card.
+    api.clear_records();
+    let mut back_upd = callback_update(
+        1204,
+        "cq-xg-back",
+        host,
+        GROUP_CHAT_ID,
+        13,
+        &CallbackAction::PendingClaims {
+            plan_id: "pln-xg".to_string(),
+        },
+    );
+    back_upd
+        .callback_query
+        .as_mut()
+        .expect("cq")
+        .message
+        .as_mut()
+        .expect("msg")
+        .text = Some("⚠️ Verify in your bank app".to_string());
+    handle_telegram_update(&back_upd, &ctx)
+        .await
+        .expect("group back to pending");
+    assert!(
+        api.edited_messages.lock().expect("lock").is_empty(),
+        "must not overwrite public group card with host Pending Claims menu"
+    );
+    assert_eq!(api.sent_messages.lock().expect("lock").len(), 1);
+    assert!(
+        api.sent_messages.lock().expect("lock")[0]
+            .text
+            .contains("Pending Claims")
+    );
+
+    // 3. DM-first plan proof upload when host DM returns 403 tells member "Screenshot saved, but couldn't DM the host."
+    let proxy = PayNowProxy::parse(RAW_MOBILE).expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-dm-prf".to_string(),
+        chat_id: "10".to_string(),
+        chat_title: None,
+        name: "DM Proof Plan".to_string(),
+        host_user_id: "10".to_string(),
+        proxy,
+        total_cents: 1000,
+        cadence: Cadence::Monthly,
+        anchor_day: 1,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        split_seats: None,
+        reminder_days: vec![3, 7, 14],
+        next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create dm plan");
+    repo.upsert_plan_member("pln-dm-prf", "20", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("member");
+    add_debit(&repo, "led-dm-prf", "pln-dm-prf", 20, 500).await;
+    repo.create_pending_claim(&PaymentClaim {
+        id: "clm-dm-prf".to_string(),
+        plan_id: "pln-dm-prf".to_string(),
+        member_user_id: "20".to_string(),
+        amount_cents: 500,
+        proof_file_id: None,
+        status: ClaimStatus::Pending,
+        reviewed_by: None,
+        created_at: NOW_ISO.to_string(),
+        reviewed_at: None,
+    })
+    .await
+    .expect("seed dm claim");
+
+    api.clear_records();
+    api.fail_dm_photo_file_id_403.store(true, Ordering::Relaxed);
+    let attach_dm = TelegramUpdate {
+        update_id: 1205,
+        message: None,
+        callback_query: Some(TelegramCallbackQuery {
+            id: "cq-dm-prf".to_string(),
+            from: alice.clone(),
+            message: Some(TelegramMessage {
+                message_id: 90,
+                ephemeral_message_id: None,
+                from: None,
+                chat: TelegramChat {
+                    id: alice.id,
+                    chat_type: "private".to_string(),
+                    title: None,
+                    username: alice.username.clone(),
+                },
+                text: Some("dm card".to_string()),
+                caption: None,
+                photo: Vec::new(),
+                reply_to_message: None,
+                entities: Vec::new(),
+                users_shared: None,
+            }),
+            data: Some(
+                encode_callback(&CallbackAction::AttachProof {
+                    claim_id: "clm-dm-prf".to_string(),
+                })
+                .expect("encode"),
+            ),
+        }),
+    };
+    handle_telegram_update(&attach_dm, &ctx)
+        .await
+        .expect("dm attach proof");
+
+    api.clear_records();
+    let dm_photo = TelegramMessage {
+        message_id: 91,
+        ephemeral_message_id: None,
+        from: Some(alice.clone()),
+        chat: TelegramChat {
+            id: alice.id,
+            chat_type: "private".to_string(),
+            title: None,
+            username: alice.username,
+        },
+        text: None,
+        caption: None,
+        photo: vec![TelegramPhotoSize {
+            file_id: "file-dm-403".to_string(),
+            file_unique_id: "u-dm-403".to_string(),
+            width: 800,
+            height: 1200,
+            file_size: Some(32000),
+        }],
+        reply_to_message: None,
+        entities: Vec::new(),
+        users_shared: None,
+    };
+    handle_telegram_update(
+        &TelegramUpdate {
+            update_id: 1206,
+            message: Some(dm_photo),
+            callback_query: None,
+        },
+        &ctx,
+    )
+    .await
+    .expect("dm proof upload 403");
+
+    assert_eq!(
+        repo.get_claim("clm-dm-prf")
+            .await
+            .expect("claim")
+            .expect("exists")
+            .proof_file_id
+            .as_deref(),
+        Some("file-dm-403")
+    );
+    let msgs = api.sent_messages.lock().expect("lock");
+    assert!(
+        msgs.iter().any(|m| m
+            .text
+            .contains("Screenshot saved, but couldn't DM the host.")),
+        "expected DM 403 fallback copy: {msgs:?}"
+    );
+}

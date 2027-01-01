@@ -58,6 +58,11 @@ pub async fn handle_attach_proof_callback<E: SqlExecutor, A: TelegramApi, I: IdG
         None => (cq.from.id, true),
     };
 
+    if !is_private && chat_id.to_string() != plan_record.plan.chat_id {
+        answer_callback(ctx, &cq.id, "Payment claim not found.", true, answered).await?;
+        return Ok(());
+    }
+
     answer_callback(ctx, &cq.id, "Reply with your screenshot.", false, answered).await?;
 
     let base_prompt = format!(
@@ -225,12 +230,18 @@ pub async fn handle_proof_photo_upload<E: SqlExecutor, A: TelegramApi, I: IdGene
             .await;
     }
 
+    let member_reply = if is_dm_plan && !delivered {
+        "📸 Screenshot saved, but couldn't DM the host."
+    } else {
+        "📸 Screenshot sent to the host. They will verify in their bank app."
+    };
+
     send_private_reply(
         ctx,
         chat_id,
         is_private,
         Some(from.id),
-        "📸 Screenshot sent to the host. They will verify in their bank app.",
+        member_reply,
         Some(msg.message_id),
         None,
         true,

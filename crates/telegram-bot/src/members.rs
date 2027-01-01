@@ -407,6 +407,10 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
             .await?;
         }
         "cr" => {
+            if target_uid == plan_record.plan.host_user_id {
+                answer_callback(ctx, &cq.id, "You can't credit yourself.", true, answered).await?;
+                return Ok(());
+            }
             let member_name = ctx
                 .repo
                 .get_user(target_uid)
@@ -449,6 +453,22 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
             .await?;
         }
         "p" => {
+            if target_uid == plan_record.plan.host_user_id {
+                answer_callback(
+                    ctx,
+                    &cq.id,
+                    "Use Edit → Host Split to toggle your own seat.",
+                    true,
+                    answered,
+                )
+                .await?;
+                return Ok(());
+            }
+            let existing = ctx.repo.list_plan_members(plan_id).await?;
+            if !existing.iter().any(|m| m.user_id == target_uid) {
+                answer_callback(ctx, &cq.id, "Member not found.", true, answered).await?;
+                return Ok(());
+            }
             ctx.repo
                 .upsert_plan_member(plan_id, target_uid, MemberStatus::Paused, ctx.now_iso)
                 .await?;
@@ -467,6 +487,22 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
             answer_callback(ctx, &cq.id, "Member paused.", false, answered).await?;
         }
         "r" => {
+            if target_uid == plan_record.plan.host_user_id {
+                answer_callback(
+                    ctx,
+                    &cq.id,
+                    "Use Edit → Host Split to toggle your own seat.",
+                    true,
+                    answered,
+                )
+                .await?;
+                return Ok(());
+            }
+            let existing = ctx.repo.list_plan_members(plan_id).await?;
+            if !existing.iter().any(|m| m.user_id == target_uid) {
+                answer_callback(ctx, &cq.id, "Member not found.", true, answered).await?;
+                return Ok(());
+            }
             ctx.repo
                 .upsert_plan_member(plan_id, target_uid, MemberStatus::Active, ctx.now_iso)
                 .await?;
@@ -494,6 +530,11 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
                     answered,
                 )
                 .await?;
+                return Ok(());
+            }
+            let existing = ctx.repo.list_plan_members(plan_id).await?;
+            if !existing.iter().any(|m| m.user_id == target_uid) {
+                answer_callback(ctx, &cq.id, "Member not found.", true, answered).await?;
                 return Ok(());
             }
             ctx.repo
@@ -663,7 +704,14 @@ pub async fn handle_users_shared<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
 
     let Some(plan_record) = ctx.repo.get_plan(&session.plan_id).await? else {
         ctx.repo.delete_setup_session(&sess_key).await?;
-        send_remove_keyboard_message(ctx, &chat_id_str, "Plan not found.", remove_kb).await?;
+        send_remove_keyboard_message(
+            ctx,
+            &chat_id_str,
+            "Plan not found.",
+            Some(msg.message_id),
+            remove_kb,
+        )
+        .await?;
         return Ok(true);
     };
 
@@ -675,6 +723,7 @@ pub async fn handle_users_shared<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
             ctx,
             &chat_id_str,
             "Only the plan host can add members.",
+            Some(msg.message_id),
             remove_kb,
         )
         .await?;
@@ -683,7 +732,14 @@ pub async fn handle_users_shared<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
 
     if plan_record.plan.status == PlanStatus::Archived {
         ctx.repo.delete_setup_session(&sess_key).await?;
-        send_remove_keyboard_message(ctx, &chat_id_str, "Plan is archived.", remove_kb).await?;
+        send_remove_keyboard_message(
+            ctx,
+            &chat_id_str,
+            "Plan is archived.",
+            Some(msg.message_id),
+            remove_kb,
+        )
+        .await?;
         return Ok(true);
     }
 
@@ -756,7 +812,7 @@ pub async fn handle_users_shared<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
         )
     };
 
-    send_remove_keyboard_message(ctx, &chat_id_str, &text, remove_kb).await?;
+    send_remove_keyboard_message(ctx, &chat_id_str, &text, Some(msg.message_id), remove_kb).await?;
     Ok(true)
 }
 
@@ -833,7 +889,14 @@ async fn handle_add_member_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenera
 
     let Some(plan_record) = ctx.repo.get_plan(&session.plan_id).await? else {
         ctx.repo.delete_setup_session(session_key).await?;
-        send_remove_keyboard_message(ctx, &chat_id_str, "Plan not found.", remove_kb).await?;
+        send_remove_keyboard_message(
+            ctx,
+            &chat_id_str,
+            "Plan not found.",
+            Some(msg.message_id),
+            remove_kb,
+        )
+        .await?;
         return Ok(true);
     };
 
@@ -845,6 +908,7 @@ async fn handle_add_member_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenera
             ctx,
             &chat_id_str,
             "Only the plan host can add members.",
+            Some(msg.message_id),
             remove_kb,
         )
         .await?;
@@ -853,7 +917,14 @@ async fn handle_add_member_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenera
 
     if plan_record.plan.status == PlanStatus::Archived {
         ctx.repo.delete_setup_session(session_key).await?;
-        send_remove_keyboard_message(ctx, &chat_id_str, "Plan is archived.", remove_kb).await?;
+        send_remove_keyboard_message(
+            ctx,
+            &chat_id_str,
+            "Plan is archived.",
+            Some(msg.message_id),
+            remove_kb,
+        )
+        .await?;
         return Ok(true);
     }
 
@@ -873,7 +944,17 @@ async fn handle_add_member_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenera
             "Tap <b>👥 Pick Friends</b> below, reply with a known <code>@username</code>, or send /cancel."
                 .to_string()
         };
-        let sent = send_force_reply_prompt(ctx, chat_id, &hint, Some(msg.message_id)).await?;
+        let sent = ctx
+            .api
+            .send_message(SendMessageRequest {
+                chat_id: Some(chat_id_str),
+                text: hint,
+                parse_mode: Some("HTML"),
+                reply_to_message_id: Some(msg.message_id),
+                reply_markup: Some(add_member_picker_keyboard(session.request_id)),
+                ephemeral: None,
+            })
+            .await?;
         session.prompt_message_id = message_id_opt(&sent);
         save_add_member_session(ctx, session_key, &session).await?;
         return Ok(true);
@@ -881,7 +962,8 @@ async fn handle_add_member_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenera
 
     ctx.repo.delete_setup_session(session_key).await?;
     let summary = enroll_targets_and_format_summary(ctx, &plan_record, extracted).await?;
-    send_remove_keyboard_message(ctx, &chat_id_str, &summary, remove_kb).await?;
+    send_remove_keyboard_message(ctx, &chat_id_str, &summary, Some(msg.message_id), remove_kb)
+        .await?;
     Ok(true)
 }
 
@@ -1021,16 +1103,8 @@ async fn handle_member_credit_text_step<E: SqlExecutor, A: TelegramApi, I: IdGen
     Ok(true)
 }
 
-async fn start_add_member_picker<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
-    ctx: &BotContext<'_, E, A, I>,
-    chat_id: i64,
-    is_private: bool,
-    caller: &TelegramUser,
-    plan_record: &PlanRecord,
-    reply_to_message_id: Option<i64>,
-) -> Result<(), BotError> {
-    let request_id = next_request_id(ctx);
-    let kb = ReplyMarkup::ReplyKeyboard(ReplyKeyboardMarkup {
+fn add_member_picker_keyboard(request_id: i32) -> ReplyMarkup {
+    ReplyMarkup::ReplyKeyboard(ReplyKeyboardMarkup {
         keyboard: vec![vec![KeyboardButton {
             text: "👥 Pick Friends".to_string(),
             request_users: Some(KeyboardButtonRequestUsers {
@@ -1044,7 +1118,19 @@ async fn start_add_member_picker<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
         resize_keyboard: Some(true),
         one_time_keyboard: Some(true),
         selective: Some(true),
-    });
+    })
+}
+
+async fn start_add_member_picker<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    chat_id: i64,
+    is_private: bool,
+    caller: &TelegramUser,
+    plan_record: &PlanRecord,
+    reply_to_message_id: Option<i64>,
+) -> Result<(), BotError> {
+    let request_id = next_request_id(ctx);
+    let kb = add_member_picker_keyboard(request_id);
 
     let base_text = "Tap <b>👥 Pick Friends</b> below to assign members, or reply with <code>@username</code> (in groups, you can also reply to a friend with /addmember). /cancel to stop.";
     let text = if !is_private && reply_to_message_id.is_none() {
@@ -1247,6 +1333,7 @@ async fn render_single_member_view<E: SqlExecutor, A: TelegramApi, I: IdGenerato
 
     let mut rows = Vec::new();
     let is_archived = plan.status == PlanStatus::Archived;
+    let is_host = target_uid == plan.host_user_id;
 
     if !is_archived {
         if bal > 0
@@ -1262,60 +1349,61 @@ async fn render_single_member_view<E: SqlExecutor, A: TelegramApi, I: IdGenerato
             rows.push(vec![btn]);
         }
 
-        let mut action_row = Vec::new();
-        if let Some(btn) = callback_button(
-            "💳 Add Credit",
-            &CallbackAction::MemberAction {
-                plan_id: plan.id.clone(),
-                action: "cr".to_string(),
-                user_id: target_uid.to_owned(),
-            },
-        ) {
-            action_row.push(btn);
-        }
-        match member.map(|m| m.status) {
-            Some(MemberStatus::Active) => {
-                if let Some(btn) = callback_button(
-                    "⏸ Pause",
-                    &CallbackAction::MemberAction {
-                        plan_id: plan.id.clone(),
-                        action: "p".to_string(),
-                        user_id: target_uid.to_owned(),
-                    },
-                ) {
-                    action_row.push(btn);
-                }
-            }
-            Some(MemberStatus::Paused) => {
-                if let Some(btn) = callback_button(
-                    "▶️ Resume",
-                    &CallbackAction::MemberAction {
-                        plan_id: plan.id.clone(),
-                        action: "r".to_string(),
-                        user_id: target_uid.to_owned(),
-                    },
-                ) {
-                    action_row.push(btn);
-                }
-            }
-            _ => {}
-        }
-        if !action_row.is_empty() {
-            rows.push(action_row);
-        }
-
-        if target_uid != plan.host_user_id
-            && member.is_some_and(|m| m.status != MemberStatus::Removed)
-            && let Some(btn) = callback_button(
-                "❌ Remove",
+        if !is_host {
+            let mut action_row = Vec::new();
+            if let Some(btn) = callback_button(
+                "💳 Add Credit",
                 &CallbackAction::MemberAction {
                     plan_id: plan.id.clone(),
-                    action: "rm".to_string(),
+                    action: "cr".to_string(),
                     user_id: target_uid.to_owned(),
                 },
-            )
-        {
-            rows.push(vec![btn]);
+            ) {
+                action_row.push(btn);
+            }
+            match member.map(|m| m.status) {
+                Some(MemberStatus::Active) => {
+                    if let Some(btn) = callback_button(
+                        "⏸ Pause",
+                        &CallbackAction::MemberAction {
+                            plan_id: plan.id.clone(),
+                            action: "p".to_string(),
+                            user_id: target_uid.to_owned(),
+                        },
+                    ) {
+                        action_row.push(btn);
+                    }
+                }
+                Some(MemberStatus::Paused) => {
+                    if let Some(btn) = callback_button(
+                        "▶️ Resume",
+                        &CallbackAction::MemberAction {
+                            plan_id: plan.id.clone(),
+                            action: "r".to_string(),
+                            user_id: target_uid.to_owned(),
+                        },
+                    ) {
+                        action_row.push(btn);
+                    }
+                }
+                _ => {}
+            }
+            if !action_row.is_empty() {
+                rows.push(action_row);
+            }
+
+            if member.is_some_and(|m| m.status != MemberStatus::Removed)
+                && let Some(btn) = callback_button(
+                    "❌ Remove",
+                    &CallbackAction::MemberAction {
+                        plan_id: plan.id.clone(),
+                        action: "rm".to_string(),
+                        user_id: target_uid.to_owned(),
+                    },
+                )
+            {
+                rows.push(vec![btn]);
+            }
         }
     }
 
@@ -1383,8 +1471,12 @@ async fn extract_targets_from_message<E: SqlExecutor, A: TelegramApi, I: IdGener
             && let Some(u) = &entity.user
         {
             had_explicit_target_input = true;
-            text_mention_names.insert(u.display_name().to_ascii_lowercase());
-            text_mention_names.insert(u.first_name.trim().to_ascii_lowercase());
+            for part in u.display_name().split_whitespace() {
+                text_mention_names.insert(part.to_ascii_lowercase());
+            }
+            for part in u.first_name.split_whitespace() {
+                text_mention_names.insert(part.to_ascii_lowercase());
+            }
             if u.is_bot {
                 skipped_bot = true;
             } else if u.id.to_string() == caller_id {
@@ -1561,6 +1653,7 @@ async fn send_remove_keyboard_message<E: SqlExecutor, A: TelegramApi, I: IdGener
     ctx: &BotContext<'_, E, A, I>,
     chat_id: &str,
     text: &str,
+    reply_to_message_id: Option<i64>,
     reply_markup: Option<ReplyMarkup>,
 ) -> Result<(), BotError> {
     ctx.api
@@ -1568,7 +1661,7 @@ async fn send_remove_keyboard_message<E: SqlExecutor, A: TelegramApi, I: IdGener
             chat_id: Some(chat_id.to_owned()),
             text: text.to_owned(),
             parse_mode: Some("HTML"),
-            reply_to_message_id: None,
+            reply_to_message_id,
             reply_markup,
             ephemeral: None,
         })
