@@ -18,7 +18,8 @@ const INSERT_LEDGER_ENTRY_SQL: &str = "INSERT INTO ledger_entries (
 const SELECT_PLAN_COLUMNS: &str =
     "SELECT id, chat_id, name, host_user_id, paynow_proxy_type, paynow_proxy_mask,
     total_cents, cadence, anchor_day, rounding_mode, host_participates,
-    reminder_days_json, next_bill_date, cycle_count, status
+    reminder_days_json, next_bill_date, cycle_count, status,
+    chat_title, split_seats
 FROM plans";
 
 const SELECT_CLAIM_COLUMNS: &str =
@@ -40,6 +41,7 @@ pub struct UserRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanRecord {
     pub plan: Plan,
+    pub chat_title: Option<String>,
     pub paynow_proxy_type: ProxyKind,
     pub paynow_proxy_mask: String,
 }
@@ -61,6 +63,7 @@ pub struct BillingCycleRecord {
 pub struct CreatePlanInput {
     pub id: String,
     pub chat_id: String,
+    pub chat_title: Option<String>,
     pub name: String,
     pub host_user_id: String,
     pub proxy: PayNowProxy,
@@ -69,6 +72,7 @@ pub struct CreatePlanInput {
     pub anchor_day: u8,
     pub rounding_mode: RoundingMode,
     pub host_participates: bool,
+    pub split_seats: Option<u32>,
     pub reminder_days: Vec<u16>,
     pub next_bill_date: CivilDate,
     pub now_iso: String,
@@ -77,6 +81,7 @@ pub struct CreatePlanInput {
 /// Partial update payload for modifying an existing plan.
 #[derive(Debug, Clone, Default)]
 pub struct PlanPatch {
+    pub chat_title: Option<String>,
     pub name: Option<String>,
     pub proxy: Option<PayNowProxy>,
     pub total_cents: Option<u64>,
@@ -84,6 +89,8 @@ pub struct PlanPatch {
     pub anchor_day: Option<u8>,
     pub rounding_mode: Option<RoundingMode>,
     pub host_participates: Option<bool>,
+    pub split_seats: Option<Option<u32>>,
+    pub reminder_days: Option<Vec<u16>>,
     pub next_bill_date: Option<CivilDate>,
     pub status: Option<PlanStatus>,
 }
@@ -342,6 +349,31 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         Ok(users)
     }
 
+    /// Fetches a user record by Telegram username (case-insensitive, optional leading `@`).
+    pub async fn get_user_by_username(
+        &self,
+        username: &str,
+    ) -> Result<Option<UserRecord>, StorageError> {
+        let normalized = username.trim().trim_start_matches('@').trim();
+        if normalized.is_empty() {
+            return Ok(None);
+        }
+
+        let row = self
+            .exec
+            .query_one(
+                "SELECT telegram_user_id, display_name, username, dm_enabled, privacy_accepted_at
+                 FROM users
+                 WHERE username IS NOT NULL AND LOWER(username) = LOWER(?)
+                 ORDER BY updated_at DESC, telegram_user_id ASC
+                 LIMIT 1",
+                &[SqlValue::Text(normalized.to_owned())],
+            )
+            .await?;
+
+        row.as_ref().map(parse_user_row).transpose()
+    }
+
     /// Creates a new active plan with its PayNow proxy encrypted under `chat:{chat_id}` AAD.
     pub async fn create_plan(&self, input: &CreatePlanInput) -> Result<PlanRecord, StorageError> {
         if input.name.trim().is_empty() {
@@ -369,7 +401,15 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                 "plan anchor_day must be in 1..=31".into(),
             ));
         }
+        if let Some(seats) = input.split_seats
+            && seats == 0
+        {
+            return Err(StorageError::InvalidData(
+                "plan split_seats must be at least 1".into(),
+            ));
+        }
 
+        let chat_title = input.chat_title.as_deref().and_then(normalize_non_empty);
         let proxy_type = input.proxy.kind();
         let proxy_enc = self.cipher.encrypt(input.proxy.value(), &input.chat_id)?;
         let proxy_mask = input.proxy.mask();
@@ -381,14 +421,16 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         self.exec
             .execute(
                 "INSERT INTO plans (
-                    id, chat_id, name, host_user_id,
+                    id, chat_id, chat_title, name, host_user_id,
                     paynow_proxy_type, paynow_proxy_enc, paynow_proxy_mask,
                     total_cents, cadence, anchor_day, rounding_mode, host_participates,
-                    reminder_days_json, next_bill_date, cycle_count, status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?)",
+                    split_seats, reminder_days_json, next_bill_date, cycle_count, status,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?)",
                 &[
                     SqlValue::Text(input.id.clone()),
                     SqlValue::Text(input.chat_id.clone()),
+                    opt_str_value(chat_title.as_deref()),
                     SqlValue::Text(input.name.clone()),
                     SqlValue::Text(input.host_user_id.clone()),
                     SqlValue::Text(proxy_kind_to_str(proxy_type).to_owned()),
@@ -399,6 +441,9 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                     SqlValue::Int(i64::from(input.anchor_day)),
                     SqlValue::Text(rounding_mode_to_str(input.rounding_mode).to_owned()),
                     SqlValue::Int(bool_to_i64(input.host_participates)),
+                    input
+                        .split_seats
+                        .map_or(SqlValue::Null, |s| SqlValue::Int(i64::from(s))),
                     SqlValue::Text(reminder_days_json),
                     SqlValue::Text(input.next_bill_date.to_string()),
                     SqlValue::Text(input.now_iso.clone()),
@@ -418,12 +463,13 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                 anchor_day: input.anchor_day,
                 rounding_mode: input.rounding_mode,
                 host_participates: input.host_participates,
-                split_seats: None,
+                split_seats: input.split_seats,
                 reminder_days: input.reminder_days.clone(),
                 next_bill_date: input.next_bill_date,
                 cycle_count: 0,
                 status: PlanStatus::Active,
             },
+            chat_title,
             paynow_proxy_type: proxy_type,
             paynow_proxy_mask: proxy_mask,
         })
@@ -570,6 +616,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                 "SELECT p.id, p.chat_id, p.name, p.host_user_id, p.paynow_proxy_type, p.paynow_proxy_mask,
                         p.total_cents, p.cadence, p.anchor_day, p.rounding_mode, p.host_participates,
                         p.reminder_days_json, p.next_bill_date, p.cycle_count, p.status,
+                        p.chat_title, p.split_seats,
                         bc.id, bc.plan_id, bc.cycle_key, bc.due_date, bc.total_cents, bc.cycle_index, bc.summary_message_id
                  FROM plans p
                  INNER JOIN billing_cycles bc
@@ -602,7 +649,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
             .await?;
 
         rows.iter()
-            .map(|row| Ok((parse_plan_row(row)?, parse_billing_cycle_row_at(row, 15)?)))
+            .map(|row| Ok((parse_plan_row(row)?, parse_billing_cycle_row_at(row, 17)?)))
             .collect()
     }
 
@@ -634,6 +681,13 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                 "plan anchor_day must be in 1..=31".into(),
             ));
         }
+        if let Some(Some(seats)) = patch.split_seats
+            && seats == 0
+        {
+            return Err(StorageError::InvalidData(
+                "plan split_seats must be at least 1".into(),
+            ));
+        }
 
         let (proxy_type_val, proxy_enc_val, proxy_mask_val) = match &patch.proxy {
             Some(proxy) => {
@@ -660,11 +714,24 @@ impl<E: SqlExecutor> CenvyRepository<E> {
             Some(v) => SqlValue::Int(u64_to_i64(v, "total_cents")?),
             None => SqlValue::Null,
         };
+        let chat_title_norm = patch.chat_title.as_deref().and_then(normalize_non_empty);
+        let (set_split_seats, split_seats_val) = match patch.split_seats {
+            None => (0_i64, SqlValue::Null),
+            Some(None) => (1_i64, SqlValue::Null),
+            Some(Some(seats)) => (1_i64, SqlValue::Int(i64::from(seats))),
+        };
+        let reminder_days_json_val = match &patch.reminder_days {
+            Some(days) => SqlValue::Text(serde_json::to_string(days).map_err(|err| {
+                StorageError::InvalidData(format!("failed to serialize reminder_days: {err}"))
+            })?),
+            None => SqlValue::Null,
+        };
 
         let affected = self
             .exec
             .execute(
                 "UPDATE plans SET
+                    chat_title = COALESCE(?, chat_title),
                     name = COALESCE(?, name),
                     paynow_proxy_type = COALESCE(?, paynow_proxy_type),
                     paynow_proxy_enc = COALESCE(?, paynow_proxy_enc),
@@ -674,11 +741,14 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                     anchor_day = COALESCE(?, anchor_day),
                     rounding_mode = COALESCE(?, rounding_mode),
                     host_participates = COALESCE(?, host_participates),
+                    split_seats = CASE WHEN ? = 1 THEN ? ELSE split_seats END,
+                    reminder_days_json = COALESCE(?, reminder_days_json),
                     next_bill_date = COALESCE(?, next_bill_date),
                     status = COALESCE(?, status),
                     updated_at = ?
                  WHERE id = ?",
                 &[
+                    opt_str_value(chat_title_norm.as_deref()),
                     opt_str_value(patch.name.as_deref()),
                     proxy_type_val,
                     proxy_enc_val,
@@ -692,6 +762,9 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                     patch
                         .host_participates
                         .map_or(SqlValue::Null, |b| SqlValue::Int(bool_to_i64(b))),
+                    SqlValue::Int(set_split_seats),
+                    split_seats_val,
+                    reminder_days_json_val,
                     patch
                         .next_bill_date
                         .map_or(SqlValue::Null, |d| SqlValue::Text(d.to_string())),
@@ -929,6 +1002,56 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         rows.iter().map(parse_ledger_entry_row).collect()
     }
 
+    /// Lists up to `limit` most recent ledger entries for a plan in reverse chronological order.
+    pub async fn list_recent_ledger_entries(
+        &self,
+        plan_id: &str,
+        limit: usize,
+    ) -> Result<Vec<LedgerEntry>, StorageError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).map_err(|_| {
+            StorageError::InvalidData("list_recent_ledger_entries limit overflows i64".into())
+        })?;
+
+        let rows = self
+            .exec
+            .query_all(
+                "SELECT id, plan_id, cycle_id, member_user_id, kind, amount_cents, note, actor_user_id, created_at
+                 FROM ledger_entries
+                 WHERE plan_id = ?
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?",
+                &[
+                    SqlValue::Text(plan_id.to_owned()),
+                    SqlValue::Int(limit_i64),
+                ],
+            )
+            .await?;
+        rows.iter().map(parse_ledger_entry_row).collect()
+    }
+
+    /// Lists distinct sorted member user IDs who were debited in the given billing cycle.
+    pub async fn list_billed_member_ids_for_cycle(
+        &self,
+        cycle_id: &str,
+    ) -> Result<Vec<String>, StorageError> {
+        let rows = self
+            .exec
+            .query_all(
+                "SELECT DISTINCT member_user_id
+                 FROM ledger_entries
+                 WHERE cycle_id = ? AND kind = 'debit'
+                 ORDER BY member_user_id ASC",
+                &[SqlValue::Text(cycle_id.to_owned())],
+            )
+            .await?;
+        rows.iter()
+            .map(|row| row.get_str(0).map(str::to_owned))
+            .collect()
+    }
+
     /// Inserts a new pending payment claim, returning `Ok(false)` when a pending claim already exists
     /// for the same `(plan_id, member_user_id)` or duplicate `claim.id`.
     pub async fn create_pending_claim(&self, claim: &PaymentClaim) -> Result<bool, StorageError> {
@@ -996,6 +1119,39 @@ impl<E: SqlExecutor> CenvyRepository<E> {
             .query_all(&sql, &[SqlValue::Text(plan_id.to_owned())])
             .await?;
         rows.iter().map(parse_claim_row).collect()
+    }
+
+    /// Attaches a payment proof file ID to a pending claim owned by `member_user_id`.
+    ///
+    /// Returns `Ok(true)` if the matching pending claim was updated, or `Ok(false)` otherwise.
+    pub async fn attach_claim_proof(
+        &self,
+        claim_id: &str,
+        member_user_id: &str,
+        proof_file_id: &str,
+    ) -> Result<bool, StorageError> {
+        let trimmed = proof_file_id.trim();
+        if trimmed.is_empty() {
+            return Err(StorageError::InvalidData(
+                "proof_file_id must not be blank".into(),
+            ));
+        }
+
+        let affected = self
+            .exec
+            .execute(
+                "UPDATE payment_claims
+                 SET proof_file_id = ?
+                 WHERE id = ? AND member_user_id = ? AND status = 'pending'",
+                &[
+                    SqlValue::Text(trimmed.to_owned()),
+                    SqlValue::Text(claim_id.to_owned()),
+                    SqlValue::Text(member_user_id.to_owned()),
+                ],
+            )
+            .await?;
+
+        Ok(affected == 1)
     }
 
     /// Atomically transitions a `'pending'` claim to its new review state and optionally appends
@@ -1588,6 +1744,18 @@ fn parse_plan_row(row: &SqlRow) -> Result<PlanRecord, StorageError> {
     let reminder_days_raw = row.get_str(11)?;
     let reminder_days: Vec<u16> = serde_json::from_str(reminder_days_raw)
         .map_err(|err| StorageError::InvalidData(format!("invalid reminder_days_json: {err}")))?;
+    let split_seats = match row.get_opt_i64(16)? {
+        Some(v) => {
+            let seats = i64_to_u32(v, "split_seats")?;
+            if seats == 0 {
+                return Err(StorageError::InvalidData(
+                    "plan split_seats must be at least 1".into(),
+                ));
+            }
+            Some(seats)
+        }
+        None => None,
+    };
 
     Ok(PlanRecord {
         plan: Plan {
@@ -1600,12 +1768,13 @@ fn parse_plan_row(row: &SqlRow) -> Result<PlanRecord, StorageError> {
             anchor_day: i64_to_u8(row.get_i64(8)?, "anchor_day")?,
             rounding_mode: parse_rounding_mode(row.get_str(9)?)?,
             host_participates: i64_to_bool(row.get_i64(10)?, "host_participates")?,
-            split_seats: None,
+            split_seats,
             reminder_days,
             next_bill_date: parse_civil_date(row.get_str(12)?, "next_bill_date")?,
             cycle_count: i64_to_u64(row.get_i64(13)?, "cycle_count")?,
             status: parse_plan_status(row.get_str(14)?)?,
         },
+        chat_title: row.get_opt_str(15)?.and_then(normalize_non_empty),
         paynow_proxy_type: parse_proxy_kind(row.get_str(4)?)?,
         paynow_proxy_mask: row.get_str(5)?.to_owned(),
     })
@@ -1782,6 +1951,15 @@ fn opt_str_value(val: Option<&str>) -> SqlValue {
     match val {
         Some(s) => SqlValue::Text(s.to_owned()),
         None => SqlValue::Null,
+    }
+}
+
+fn normalize_non_empty(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
     }
 }
 

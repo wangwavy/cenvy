@@ -371,6 +371,7 @@ async fn handle_newplan_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerator
                 .create_plan(&CreatePlanInput {
                     id: plan_id.clone(),
                     chat_id: chat_id_str.clone(),
+                    chat_title: None,
                     name,
                     host_user_id: user_id_str.clone(),
                     proxy,
@@ -379,6 +380,7 @@ async fn handle_newplan_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerator
                     anchor_day,
                     rounding_mode,
                     host_participates,
+                    split_seats: None,
                     reminder_days: DEFAULT_REMINDER_DAYS.to_vec(),
                     next_bill_date,
                     now_iso: ctx.now_iso.to_owned(),

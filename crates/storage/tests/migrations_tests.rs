@@ -328,3 +328,91 @@ async fn sql_row_accessors_and_sqlite_file_open_work() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn migrations_upgrade_legacy_v1_plans_table_idempotently_and_preserve_rows() {
+    let exec = SqliteExecutor::open_in_memory().expect("open in-memory sqlite");
+
+    // Seed an existing v1 database WITHOUT chat_title or split_seats on plans.
+    let initial_stmts: Vec<SqlStatement> = INITIAL_MIGRATION_STATEMENTS
+        .iter()
+        .map(|&sql| SqlStatement::new(sql, Vec::new()))
+        .collect();
+    exec.batch(&initial_stmts)
+        .await
+        .expect("create v1 base schema");
+
+    let key = [0x42u8; 32];
+    let cipher = storage::ProxyCipher::from_raw_key(&key);
+    let enc_proxy = cipher
+        .encrypt("+6591234567", "-100999")
+        .expect("encrypt legacy proxy");
+
+    exec.execute(
+        "INSERT INTO plans (
+            id, chat_id, name, host_user_id, paynow_proxy_type, paynow_proxy_enc,
+            paynow_proxy_mask, total_cents, cadence, anchor_day, rounding_mode,
+            host_participates, reminder_days_json, next_bill_date, cycle_count,
+            status, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+        &[
+            SqlValue::Text("pln_v1".into()),
+            SqlValue::Text("-100999".into()),
+            SqlValue::Text("Legacy Plan".into()),
+            SqlValue::Text("host_v1".into()),
+            SqlValue::Text("mobile".into()),
+            SqlValue::Text(enc_proxy),
+            SqlValue::Text("+65 **** 4567".into()),
+            SqlValue::Int(2000),
+            SqlValue::Text("monthly".into()),
+            SqlValue::Int(10),
+            SqlValue::Text("host_safe_ceil".into()),
+            SqlValue::Int(1),
+            SqlValue::Text("[0,3,7]".into()),
+            SqlValue::Text("2026-04-10".into()),
+            SqlValue::Int(2),
+            SqlValue::Text("active".into()),
+            SqlValue::Text("2026-01-01T00:00:00Z".into()),
+            SqlValue::Text("2026-02-01T00:00:00Z".into()),
+        ],
+    )
+    .await
+    .expect("insert v1 plan row");
+
+    run_migrations(&exec)
+        .await
+        .expect("first upgrade migration should succeed");
+    run_migrations(&exec)
+        .await
+        .expect("second upgrade migration must be idempotent");
+
+    let pragma_rows = exec
+        .query_all("PRAGMA table_info(plans)", &[])
+        .await
+        .expect("query plans table_info");
+    let col_names: BTreeSet<String> = pragma_rows
+        .iter()
+        .map(|row| row.get_str(1).expect("column name").to_owned())
+        .collect();
+    assert!(
+        col_names.contains("chat_title"),
+        "plans table missing chat_title column: {col_names:?}"
+    );
+    assert!(
+        col_names.contains("split_seats"),
+        "plans table missing split_seats column: {col_names:?}"
+    );
+
+    let repo = storage::CenvyRepository::new(exec, cipher);
+    let record = repo
+        .get_plan("pln_v1")
+        .await
+        .expect("get upgraded v1 plan")
+        .expect("v1 plan row preserved");
+    assert_eq!(record.plan.id, "pln_v1");
+    assert_eq!(record.plan.name, "Legacy Plan");
+    assert_eq!(record.plan.total_cents, 2000);
+    assert_eq!(record.plan.cycle_count, 2);
+    assert_eq!(record.chat_title, None);
+    assert_eq!(record.plan.split_seats, None);
+}

@@ -1,0 +1,2 @@
+ALTER TABLE plans ADD COLUMN chat_title TEXT;
+ALTER TABLE plans ADD COLUMN split_seats INTEGER;

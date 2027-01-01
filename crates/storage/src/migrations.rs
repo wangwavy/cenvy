@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use crate::error::StorageError;
 use crate::executor::{SqlExecutor, SqlStatement};
 
@@ -125,12 +127,37 @@ pub const INITIAL_MIGRATION_STATEMENTS: &[&str] = &[
     ON setup_sessions(expires_at)",
 ];
 
-/// Runs all initial schema migrations atomically and idempotently.
+/// Runs all initial and additive schema migrations atomically and idempotently.
 pub async fn run_migrations<E: SqlExecutor>(exec: &E) -> Result<(), StorageError> {
     let statements: Vec<SqlStatement> = INITIAL_MIGRATION_STATEMENTS
         .iter()
         .map(|&sql| SqlStatement::new(sql, Vec::new()))
         .collect();
     exec.batch(&statements).await?;
+
+    let columns = exec.query_all("PRAGMA table_info(plans)", &[]).await?;
+    let existing: BTreeSet<String> = columns
+        .iter()
+        .map(|row| row.get_str(1).map(str::to_owned))
+        .collect::<Result<_, _>>()?;
+
+    let mut additive_statements = Vec::new();
+    if !existing.contains("chat_title") {
+        additive_statements.push(SqlStatement::new(
+            "ALTER TABLE plans ADD COLUMN chat_title TEXT",
+            Vec::new(),
+        ));
+    }
+    if !existing.contains("split_seats") {
+        additive_statements.push(SqlStatement::new(
+            "ALTER TABLE plans ADD COLUMN split_seats INTEGER",
+            Vec::new(),
+        ));
+    }
+
+    if !additive_statements.is_empty() {
+        exec.batch(&additive_statements).await?;
+    }
+
     Ok(())
 }

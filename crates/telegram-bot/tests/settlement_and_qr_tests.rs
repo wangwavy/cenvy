@@ -351,6 +351,7 @@ async fn seed_plan(repo: &CenvyRepository<SqliteExecutor>, plan_id: &str, host_i
     repo.create_plan(&CreatePlanInput {
         id: plan_id.to_string(),
         chat_id: GROUP_CHAT_ID.to_string(),
+        chat_title: None,
         name: "Spotify Family".to_string(),
         host_user_id: host_id_str,
         proxy,
@@ -359,6 +360,7 @@ async fn seed_plan(repo: &CenvyRepository<SqliteExecutor>, plan_id: &str, host_i
         anchor_day: 1,
         rounding_mode: RoundingMode::HostSafeCeil,
         host_participates: true,
+        split_seats: None,
         reminder_days: vec![3, 7, 10],
         next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
         now_iso: NOW_ISO.to_string(),
@@ -1950,6 +1952,7 @@ async fn dm_qr_paid_toast_and_dm_settlement_confirm_reject_bulk_notify_members()
     repo.create_plan(&CreatePlanInput {
         id: "pln-dm-settle".to_string(),
         chat_id: "10".to_string(),
+        chat_title: None,
         name: "iCloud+".to_string(),
         host_user_id: "10".to_string(),
         proxy,
@@ -1958,6 +1961,7 @@ async fn dm_qr_paid_toast_and_dm_settlement_confirm_reject_bulk_notify_members()
         anchor_day: 1,
         rounding_mode: RoundingMode::HostSafeCeil,
         host_participates: true,
+        split_seats: None,
         reminder_days: vec![3, 7, 14],
         next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
         now_iso: NOW_ISO.to_string(),

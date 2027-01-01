@@ -29,6 +29,7 @@ fn sample_plan_input(id: &str, chat_id: &str, next_bill_date: CivilDate) -> Crea
     CreatePlanInput {
         id: id.to_owned(),
         chat_id: chat_id.to_owned(),
+        chat_title: None,
         name: "Netflix Family".to_owned(),
         host_user_id: "host_1".to_owned(),
         proxy: PayNowProxy::parse("+65 9123 4567").expect("valid sg mobile"),
@@ -37,6 +38,7 @@ fn sample_plan_input(id: &str, chat_id: &str, next_bill_date: CivilDate) -> Crea
         anchor_day: 15,
         rounding_mode: RoundingMode::HostSafeCeil,
         host_participates: true,
+        split_seats: None,
         reminder_days: vec![0, 3, 7, 14],
         next_bill_date,
         now_iso: "2026-01-01T00:00:00Z".to_owned(),
@@ -194,6 +196,7 @@ async fn create_plan_encrypts_proxy_round_trips_and_update_plan_reencrypts() {
         host_participates: Some(false),
         next_bill_date: Some(CivilDate::new(2026, 3, 20).expect("date")),
         status: Some(PlanStatus::Paused),
+        ..PlanPatch::default()
     };
     repo.update_plan("plan_1", &patch, "2026-01-10T00:00:00Z")
         .await
@@ -1466,4 +1469,400 @@ async fn list_reminder_candidate_plans_and_cycles_filters_and_returns_latest_cyc
     assert_eq!(candidates[1].0.plan.status, PlanStatus::Paused);
     assert_eq!(candidates[1].1.id, "cyc_paused_0");
     assert_eq!(candidates[1].1.due_date, past_due);
+}
+
+#[tokio::test]
+async fn create_and_update_plan_persists_chat_title_split_seats_and_reminder_days() {
+    let repo = setup_repo().await;
+    let due = CivilDate::new(2026, 4, 15).expect("due");
+
+    let mut invalid_input = sample_plan_input("pln_zero_seats", "-1001", due);
+    invalid_input.split_seats = Some(0);
+    let err = repo
+        .create_plan(&invalid_input)
+        .await
+        .expect_err("split_seats=0 on create_plan must fail");
+    assert!(matches!(err, StorageError::InvalidData(_)));
+
+    let mut input = sample_plan_input("pln_ux", "-1002", due);
+    input.chat_title = Some("  Flatmates  ".to_owned());
+    input.split_seats = Some(3);
+    let created = repo.create_plan(&input).await.expect("create plan");
+    assert_eq!(created.chat_title.as_deref(), Some("Flatmates"));
+    assert_eq!(created.plan.split_seats, Some(3));
+
+    let fetched = repo
+        .get_plan("pln_ux")
+        .await
+        .expect("get plan")
+        .expect("plan exists");
+    assert_eq!(fetched.chat_title.as_deref(), Some("Flatmates"));
+    assert_eq!(fetched.plan.split_seats, Some(3));
+
+    let zero_patch_err = repo
+        .update_plan(
+            "pln_ux",
+            &PlanPatch {
+                split_seats: Some(Some(0)),
+                ..PlanPatch::default()
+            },
+            "2026-04-01T00:00:00Z",
+        )
+        .await
+        .expect_err("split_seats=Some(Some(0)) on update_plan must fail");
+    assert!(matches!(zero_patch_err, StorageError::InvalidData(_)));
+
+    repo.update_plan(
+        "pln_ux",
+        &PlanPatch {
+            chat_title: Some("  New Group  ".to_owned()),
+            split_seats: Some(Some(4)),
+            reminder_days: Some(vec![2, 5]),
+            ..PlanPatch::default()
+        },
+        "2026-04-02T00:00:00Z",
+    )
+    .await
+    .expect("update chat_title, split_seats, reminder_days");
+
+    let updated = repo
+        .get_plan("pln_ux")
+        .await
+        .expect("get updated")
+        .expect("plan exists");
+    assert_eq!(updated.chat_title.as_deref(), Some("New Group"));
+    assert_eq!(updated.plan.split_seats, Some(4));
+    assert_eq!(updated.plan.reminder_days, vec![2, 5]);
+
+    // split_seats: None leaves existing value untouched.
+    repo.update_plan(
+        "pln_ux",
+        &PlanPatch {
+            name: Some("Renamed Plan".to_owned()),
+            split_seats: None,
+            ..PlanPatch::default()
+        },
+        "2026-04-03T00:00:00Z",
+    )
+    .await
+    .expect("update name without touching split_seats");
+
+    let untouched = repo
+        .get_plan("pln_ux")
+        .await
+        .expect("get untouched")
+        .expect("plan exists");
+    assert_eq!(untouched.plan.name, "Renamed Plan");
+    assert_eq!(untouched.plan.split_seats, Some(4));
+
+    // split_seats: Some(None) clears split_seats back to NULL (Auto).
+    repo.update_plan(
+        "pln_ux",
+        &PlanPatch {
+            split_seats: Some(None),
+            ..PlanPatch::default()
+        },
+        "2026-04-04T00:00:00Z",
+    )
+    .await
+    .expect("clear split_seats to None");
+
+    let cleared = repo
+        .get_plan("pln_ux")
+        .await
+        .expect("get cleared")
+        .expect("plan exists");
+    assert_eq!(cleared.plan.split_seats, None);
+    assert_eq!(cleared.chat_title.as_deref(), Some("New Group"));
+    assert_eq!(cleared.plan.reminder_days, vec![2, 5]);
+}
+
+#[tokio::test]
+async fn get_user_by_username_matches_case_insensitively_with_or_without_at_prefix() {
+    let repo = setup_repo().await;
+
+    repo.upsert_user(
+        "u_alice",
+        "Alice Tan",
+        Some("AliceTan"),
+        Some(true),
+        None,
+        "2026-01-01T00:00:00Z",
+    )
+    .await
+    .expect("upsert alice");
+    repo.upsert_user("u_bob", "Bob Lim", None, None, None, "2026-01-01T00:00:00Z")
+        .await
+        .expect("upsert bob");
+
+    for query in ["@AliceTan", "alicetan", "ALICETAN", "  @alicetan  "] {
+        let found = repo
+            .get_user_by_username(query)
+            .await
+            .expect("query username")
+            .expect("alice should be found");
+        assert_eq!(found.telegram_user_id, "u_alice");
+        assert_eq!(found.username.as_deref(), Some("AliceTan"));
+    }
+
+    for missing in ["", "   ", "@", "@   ", "nobody", "@bob"] {
+        assert_eq!(
+            repo.get_user_by_username(missing)
+                .await
+                .expect("query missing username"),
+            None,
+            "expected None for {missing:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn attach_claim_proof_updates_only_matching_pending_claim_owner() {
+    let repo = setup_repo().await;
+    let due = CivilDate::new(2026, 4, 15).expect("due");
+    repo.create_plan(&sample_plan_input("pln_proof", "-1003", due))
+        .await
+        .expect("create plan");
+
+    let claim = PaymentClaim {
+        id: "clm_1".to_owned(),
+        plan_id: "pln_proof".to_owned(),
+        member_user_id: "u_owner".to_owned(),
+        amount_cents: 1200,
+        proof_file_id: None,
+        status: ClaimStatus::Pending,
+        reviewed_by: None,
+        created_at: "2026-04-15T01:00:00Z".to_owned(),
+        reviewed_at: None,
+    };
+    assert!(
+        repo.create_pending_claim(&claim)
+            .await
+            .expect("create pending claim")
+    );
+
+    for blank in ["", "   ", "\t\n"] {
+        let err = repo
+            .attach_claim_proof("clm_1", "u_owner", blank)
+            .await
+            .expect_err("blank proof_file_id must fail");
+        assert!(matches!(err, StorageError::InvalidData(_)));
+    }
+
+    // Wrong owner returns false and leaves proof_file_id untouched.
+    assert!(
+        !repo
+            .attach_claim_proof("clm_1", "u_other", "file_wrong")
+            .await
+            .expect("wrong user")
+    );
+    assert_eq!(
+        repo.get_claim("clm_1")
+            .await
+            .expect("get claim")
+            .expect("claim exists")
+            .proof_file_id,
+        None
+    );
+
+    // Matching pending owner updates proof_file_id and returns true.
+    assert!(
+        repo.attach_claim_proof("clm_1", "u_owner", "tg_photo_file_1")
+            .await
+            .expect("matching owner")
+    );
+    assert_eq!(
+        repo.get_claim("clm_1")
+            .await
+            .expect("get claim after attach")
+            .expect("claim exists")
+            .proof_file_id
+            .as_deref(),
+        Some("tg_photo_file_1")
+    );
+
+    // Non-pending claims (confirmed / rejected / cancelled) return false.
+    let confirmed = PaymentClaim {
+        status: ClaimStatus::Confirmed,
+        reviewed_by: Some("host_1".to_owned()),
+        reviewed_at: Some("2026-04-15T02:00:00Z".to_owned()),
+        proof_file_id: Some("tg_photo_file_1".to_owned()),
+        ..claim.clone()
+    };
+    assert!(
+        repo.apply_claim_transition(&confirmed, None)
+            .await
+            .expect("confirm claim")
+    );
+    assert!(
+        !repo
+            .attach_claim_proof("clm_1", "u_owner", "tg_photo_file_2")
+            .await
+            .expect("confirmed claim attach returns false")
+    );
+    assert_eq!(
+        repo.get_claim("clm_1")
+            .await
+            .expect("get confirmed claim")
+            .expect("claim exists")
+            .proof_file_id
+            .as_deref(),
+        Some("tg_photo_file_1")
+    );
+
+    for (cid, status) in [
+        ("clm_rej", ClaimStatus::Rejected),
+        ("clm_can", ClaimStatus::Cancelled),
+    ] {
+        let c = PaymentClaim {
+            id: cid.to_owned(),
+            ..claim.clone()
+        };
+        assert!(repo.create_pending_claim(&c).await.expect("seed claim"));
+        assert!(
+            repo.apply_claim_transition(
+                &PaymentClaim {
+                    status,
+                    reviewed_by: Some("host_1".to_owned()),
+                    reviewed_at: Some("2026-04-15T03:00:00Z".to_owned()),
+                    ..c
+                },
+                None
+            )
+            .await
+            .expect("transition claim")
+        );
+        assert!(
+            !repo
+                .attach_claim_proof(cid, "u_owner", "tg_photo_file_3")
+                .await
+                .expect("non-pending claim attach returns false")
+        );
+    }
+}
+
+#[tokio::test]
+async fn list_recent_ledger_entries_and_billed_member_ids_for_cycle_return_expected_rows() {
+    let repo = setup_repo().await;
+    let due = CivilDate::new(2026, 4, 15).expect("due");
+    let next_due = CivilDate::new(2026, 5, 15).expect("next due");
+    repo.create_plan(&sample_plan_input("pln_hist", "-1004", due))
+        .await
+        .expect("create plan");
+
+    let mk_entry = |id: &str,
+                    cycle_id: Option<&str>,
+                    member: &str,
+                    kind: LedgerEntryKind,
+                    amount: i64,
+                    created_at: &str| LedgerEntry {
+        id: id.to_owned(),
+        plan_id: "pln_hist".to_owned(),
+        cycle_id: cycle_id.map(str::to_owned),
+        member_user_id: member.to_owned(),
+        kind,
+        amount_cents: amount,
+        note: None,
+        actor_user_id: "host_1".to_owned(),
+        created_at: created_at.to_owned(),
+    };
+
+    repo.record_cycle_with_debits(&RecordCycleInput {
+        cycle_id: "cyc_h1".to_owned(),
+        plan_id: "pln_hist".to_owned(),
+        cycle_key: "2026-04".to_owned(),
+        due_date: due,
+        total_cents: 2400,
+        cycle_index: 0,
+        next_bill_date: next_due,
+        debits: vec![
+            mk_entry(
+                "led_1",
+                Some("cyc_h1"),
+                "u_charlie",
+                LedgerEntryKind::Debit,
+                800,
+                "2026-04-15T00:00:00Z",
+            ),
+            mk_entry(
+                "led_2",
+                Some("cyc_h1"),
+                "u_alice",
+                LedgerEntryKind::Debit,
+                800,
+                "2026-04-15T00:00:00Z",
+            ),
+            mk_entry(
+                "led_3",
+                Some("cyc_h1"),
+                "u_charlie",
+                LedgerEntryKind::Debit,
+                800,
+                "2026-04-15T00:00:00Z",
+            ),
+        ],
+        now_iso: "2026-04-15T00:00:00Z".to_owned(),
+    })
+    .await
+    .expect("record cycle");
+
+    // Non-debit entries on same cycle and debit on another cycle should not pollute billed members.
+    repo.append_ledger_entry(&mk_entry(
+        "led_4",
+        Some("cyc_h1"),
+        "u_bob",
+        LedgerEntryKind::PaymentConfirmed,
+        800,
+        "2026-04-15T01:00:00Z",
+    ))
+    .await
+    .expect("append payment");
+    repo.append_ledger_entry(&mk_entry(
+        "led_5",
+        Some("cyc_other"),
+        "u_dave",
+        LedgerEntryKind::Debit,
+        500,
+        "2026-04-16T00:00:00Z",
+    ))
+    .await
+    .expect("append other cycle debit");
+
+    let recent_2 = repo
+        .list_recent_ledger_entries("pln_hist", 2)
+        .await
+        .expect("list recent 2");
+    assert_eq!(
+        recent_2.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        vec!["led_5", "led_4"]
+    );
+
+    let recent_all = repo
+        .list_recent_ledger_entries("pln_hist", 10)
+        .await
+        .expect("list recent 10");
+    assert_eq!(
+        recent_all.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        vec!["led_5", "led_4", "led_3", "led_2", "led_1"]
+    );
+
+    assert!(
+        repo.list_recent_ledger_entries("pln_hist", 0)
+            .await
+            .expect("limit 0")
+            .is_empty()
+    );
+
+    let billed = repo
+        .list_billed_member_ids_for_cycle("cyc_h1")
+        .await
+        .expect("list billed members");
+    assert_eq!(billed, vec!["u_alice".to_owned(), "u_charlie".to_owned()]);
+
+    assert!(
+        repo.list_billed_member_ids_for_cycle("cyc_missing")
+            .await
+            .expect("missing cycle")
+            .is_empty()
+    );
 }

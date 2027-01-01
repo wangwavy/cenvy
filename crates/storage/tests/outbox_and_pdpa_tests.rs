@@ -37,6 +37,7 @@ fn sample_plan(
     CreatePlanInput {
         id: id.to_owned(),
         chat_id: chat_id.to_owned(),
+        chat_title: None,
         name: name.to_owned(),
         host_user_id: host_user_id.to_owned(),
         proxy: PayNowProxy::parse(proxy).expect("valid paynow proxy"),
@@ -45,6 +46,7 @@ fn sample_plan(
         anchor_day: 15,
         rounding_mode: RoundingMode::HostSafeCeil,
         host_participates: true,
+        split_seats: None,
         reminder_days: vec![0, 3, 7],
         next_bill_date: CivilDate::new(2026, 2, 15).expect("valid date"),
         now_iso: "2026-01-01T00:00:00Z".to_owned(),
