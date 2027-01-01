@@ -8,12 +8,12 @@ tmp-test-qrs/
 **/.env.*
 **/.dev.vars
 *.db
-*.sqlite
-*.sqlite3
 *.db-wal
 *.db-shm
+*.db-journal
+*.sqlite*
 **/*.db
-**/*.sqlite
-**/*.sqlite3
 **/*.db-wal
 **/*.db-shm
+**/*.db-journal
+**/*.sqlite*
