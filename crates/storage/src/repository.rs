@@ -116,6 +116,21 @@ pub struct OutboxMessageRecord {
     pub last_error: Option<String>,
 }
 
+/// Outcome for a single outbox message applied via [`CenvyRepository::apply_outbox_outcomes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboxOutcome {
+    Sent {
+        id: String,
+        now_iso: String,
+    },
+    Reschedule {
+        id: String,
+        next_attempt_at: String,
+        error: String,
+        mark_failed: bool,
+    },
+}
+
 /// Stored ephemeral multi-step DM or group setup session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupSessionRecord {
@@ -434,6 +449,15 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         rows.iter().map(parse_plan_row).collect()
     }
 
+    /// Lists all non-archived (`'active'` and `'paused'`) plans across all chats ordered by next bill date.
+    pub async fn list_non_archived_plans_all(&self) -> Result<Vec<PlanRecord>, StorageError> {
+        let sql = format!(
+            "{SELECT_PLAN_COLUMNS} WHERE status != 'archived' ORDER BY next_bill_date ASC, id ASC"
+        );
+        let rows = self.exec.query_all(&sql, &[]).await?;
+        rows.iter().map(parse_plan_row).collect()
+    }
+
     /// Lists active plans whose `next_bill_date` is on or before `today_sgt`.
     pub async fn list_due_active_plans(
         &self,
@@ -471,19 +495,18 @@ impl<E: SqlExecutor> CenvyRepository<E> {
             ));
         }
 
-        let chat_row = self
-            .exec
-            .query_one(
-                "SELECT chat_id FROM plans WHERE id = ?",
-                &[SqlValue::Text(plan_id.to_owned())],
-            )
-            .await?
-            .ok_or(StorageError::NotFound)?;
-        let chat_id = chat_row.get_str(0)?.to_owned();
-
         let (proxy_type_val, proxy_enc_val, proxy_mask_val) = match &patch.proxy {
             Some(proxy) => {
-                let enc = self.cipher.encrypt(proxy.value(), &chat_id)?;
+                let chat_row = self
+                    .exec
+                    .query_one(
+                        "SELECT chat_id FROM plans WHERE id = ?",
+                        &[SqlValue::Text(plan_id.to_owned())],
+                    )
+                    .await?
+                    .ok_or(StorageError::NotFound)?;
+                let chat_id = chat_row.get_str(0)?;
+                let enc = self.cipher.encrypt(proxy.value(), chat_id)?;
                 (
                     SqlValue::Text(proxy_kind_to_str(proxy.kind()).to_owned()),
                     SqlValue::Text(enc),
@@ -656,7 +679,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         ));
 
         match self.exec.batch(&statements).await {
-            Ok(()) => Ok(true),
+            Ok(_) => Ok(true),
             Err(StorageError::UniqueViolation) => Ok(false),
             Err(err) => Err(err),
         }
@@ -794,33 +817,49 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         rows.iter().map(parse_claim_row).collect()
     }
 
-    /// Atomically updates a claim's review state and optionally appends a corresponding ledger entry.
+    /// Atomically transitions a `'pending'` claim to its new review state and optionally appends
+    /// a corresponding ledger entry.
+    ///
+    /// Returns `Ok(true)` if the claim was still `'pending'` and transitioned, or `Ok(false)` if
+    /// it had already been transitioned (e.g., by a racing host tap), in which case no ledger entry
+    /// is written.
     pub async fn apply_claim_transition(
         &self,
         updated_claim: &PaymentClaim,
         ledger_entry: Option<&LedgerEntry>,
-    ) -> Result<(), StorageError> {
-        let mut statements = Vec::with_capacity(if ledger_entry.is_some() { 2 } else { 1 });
-        statements.push(SqlStatement::new(
-            "UPDATE payment_claims
+    ) -> Result<bool, StorageError> {
+        let update_sql = "UPDATE payment_claims
              SET status = ?, reviewed_by = ?, reviewed_at = ?
-             WHERE id = ?",
-            vec![
-                SqlValue::Text(claim_status_to_str(updated_claim.status).to_owned()),
-                opt_str_value(updated_claim.reviewed_by.as_deref()),
-                opt_str_value(updated_claim.reviewed_at.as_deref()),
-                SqlValue::Text(updated_claim.id.clone()),
-            ],
-        ));
+             WHERE id = ? AND status = 'pending'";
+        let update_params = vec![
+            SqlValue::Text(claim_status_to_str(updated_claim.status).to_owned()),
+            opt_str_value(updated_claim.reviewed_by.as_deref()),
+            opt_str_value(updated_claim.reviewed_at.as_deref()),
+            SqlValue::Text(updated_claim.id.clone()),
+        ];
 
-        if let Some(entry) = ledger_entry {
-            statements.push(SqlStatement::new(
-                INSERT_LEDGER_ENTRY_SQL,
-                ledger_entry_insert_params(entry),
-            ));
-        }
+        let Some(entry) = ledger_entry else {
+            let affected = self.exec.execute(update_sql, &update_params).await?;
+            return Ok(affected == 1);
+        };
 
-        self.exec.batch(&statements).await
+        let mut insert_params = ledger_entry_insert_params(entry);
+        insert_params.push(SqlValue::Text(updated_claim.id.clone()));
+
+        let statements = [
+            SqlStatement::new(
+                "INSERT INTO ledger_entries (
+                    id, plan_id, cycle_id, member_user_id, kind, amount_cents, note, actor_user_id, created_at
+                )
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+                WHERE EXISTS (SELECT 1 FROM payment_claims WHERE id = ? AND status = 'pending')",
+                insert_params,
+            ),
+            SqlStatement::new(update_sql, update_params),
+        ];
+
+        let counts = self.exec.batch(&statements).await?;
+        Ok(counts.get(1).copied().unwrap_or(0) == 1)
     }
 
     /// Enqueues an outbound Telegram API request with idempotent `dedupe_key` deduplication.
@@ -929,6 +968,53 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                 ],
             )
             .await?;
+        Ok(())
+    }
+
+    /// Applies multiple outbox delivery outcomes atomically in a single batch call.
+    pub async fn apply_outbox_outcomes(
+        &self,
+        outcomes: &[OutboxOutcome],
+    ) -> Result<(), StorageError> {
+        if outcomes.is_empty() {
+            return Ok(());
+        }
+
+        let mut statements = Vec::with_capacity(outcomes.len());
+        for outcome in outcomes {
+            match outcome {
+                OutboxOutcome::Sent { id, now_iso } => {
+                    statements.push(SqlStatement::new(
+                        "UPDATE outbox_messages SET status = 'sent', sent_at = ? WHERE id = ?",
+                        vec![SqlValue::Text(now_iso.clone()), SqlValue::Text(id.clone())],
+                    ));
+                }
+                OutboxOutcome::Reschedule {
+                    id,
+                    next_attempt_at,
+                    error,
+                    mark_failed,
+                } => {
+                    let next_status = if *mark_failed { "failed" } else { "pending" };
+                    statements.push(SqlStatement::new(
+                        "UPDATE outbox_messages
+                         SET attempts = attempts + 1,
+                             next_attempt_at = ?,
+                             last_error = ?,
+                             status = ?
+                         WHERE id = ?",
+                        vec![
+                            SqlValue::Text(next_attempt_at.clone()),
+                            SqlValue::Text(error.clone()),
+                            SqlValue::Text(next_status.to_owned()),
+                            SqlValue::Text(id.clone()),
+                        ],
+                    ));
+                }
+            }
+        }
+
+        self.exec.batch(&statements).await?;
         Ok(())
     }
 
@@ -1076,7 +1162,8 @@ impl<E: SqlExecutor> CenvyRepository<E> {
     }
 
     /// Anonymizes a user's personal profile, marks all their plan memberships removed, and redacts
-    /// PayNow proxies on their archived plans. Blocks if the user still hosts any `'active'` plan.
+    /// PayNow proxies on their archived plans. Blocks if the user still hosts any non-archived
+    /// (`'active'` or `'paused'`) plan.
     pub async fn forget_user(
         &self,
         telegram_user_id: &str,
@@ -1085,7 +1172,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         let active_rows = self
             .exec
             .query_all(
-                "SELECT name FROM plans WHERE host_user_id = ? AND status = 'active' ORDER BY created_at ASC, id ASC",
+                "SELECT name FROM plans WHERE host_user_id = ? AND status != 'archived' ORDER BY created_at ASC, id ASC",
                 &[SqlValue::Text(telegram_user_id.to_owned())],
             )
             .await?;

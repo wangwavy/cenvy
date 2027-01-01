@@ -97,6 +97,7 @@ impl SqlStatement {
 }
 
 /// Backend-agnostic async SQL execution trait implemented by SQLite and future D1 adapters.
+#[cfg(not(target_arch = "wasm32"))]
 pub trait SqlExecutor: Send + Sync {
     /// Executes a query and returns all matching rows.
     fn query_all(
@@ -119,9 +120,43 @@ pub trait SqlExecutor: Send + Sync {
         params: &[SqlValue],
     ) -> impl Future<Output = Result<u64, StorageError>> + Send;
 
-    /// Executes all statements atomically inside a single transaction.
+    /// Executes all statements atomically inside a single transaction and returns
+    /// the per-statement affected row counts.
     fn batch(
         &self,
         statements: &[SqlStatement],
-    ) -> impl Future<Output = Result<(), StorageError>> + Send;
+    ) -> impl Future<Output = Result<Vec<u64>, StorageError>> + Send;
+}
+
+/// Backend-agnostic async SQL execution trait for single-threaded `wasm32` targets
+/// (such as Cloudflare Workers D1).
+#[cfg(target_arch = "wasm32")]
+pub trait SqlExecutor {
+    /// Executes a query and returns all matching rows.
+    fn query_all(
+        &self,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> impl Future<Output = Result<Vec<SqlRow>, StorageError>>;
+
+    /// Executes a query and returns the first row, if any.
+    fn query_one(
+        &self,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> impl Future<Output = Result<Option<SqlRow>, StorageError>>;
+
+    /// Executes a mutating statement and returns the affected row count.
+    fn execute(
+        &self,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> impl Future<Output = Result<u64, StorageError>>;
+
+    /// Executes all statements atomically inside a single transaction and returns
+    /// the per-statement affected row counts.
+    fn batch(
+        &self,
+        statements: &[SqlStatement],
+    ) -> impl Future<Output = Result<Vec<u64>, StorageError>>;
 }

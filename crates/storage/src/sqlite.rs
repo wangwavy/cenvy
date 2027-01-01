@@ -55,8 +55,15 @@ impl SqlExecutor for SqliteExecutor {
         params: &[SqlValue],
     ) -> Result<Option<SqlRow>, StorageError> {
         let conn = self.lock_conn()?;
-        let rows = query_rows_sync(&conn, sql, params)?;
-        Ok(rows.into_iter().next())
+        let mut stmt = conn.prepare(sql).map_err(map_sqlite_err)?;
+        let col_count = stmt.column_count();
+        let mut rows = stmt
+            .query(params_from_iter(params.iter().map(SqlParam)))
+            .map_err(map_sqlite_err)?;
+        match rows.next().map_err(map_sqlite_err)? {
+            Some(row) => Ok(Some(row_to_sql_row(row, col_count)?)),
+            None => Ok(None),
+        }
     }
 
     async fn execute(&self, sql: &str, params: &[SqlValue]) -> Result<u64, StorageError> {
@@ -67,9 +74,9 @@ impl SqlExecutor for SqliteExecutor {
         Ok(affected as u64)
     }
 
-    async fn batch(&self, statements: &[SqlStatement]) -> Result<(), StorageError> {
+    async fn batch(&self, statements: &[SqlStatement]) -> Result<Vec<u64>, StorageError> {
         if statements.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let mut conn = self.lock_conn()?;
@@ -77,13 +84,16 @@ impl SqlExecutor for SqliteExecutor {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sqlite_err)?;
 
+        let mut counts = Vec::with_capacity(statements.len());
         for stmt in statements {
-            tx.execute(stmt.sql, params_from_iter(stmt.params.iter().map(SqlParam)))
+            let affected = tx
+                .execute(stmt.sql, params_from_iter(stmt.params.iter().map(SqlParam)))
                 .map_err(map_sqlite_err)?;
+            counts.push(affected as u64);
         }
 
         tx.commit().map_err(map_sqlite_err)?;
-        Ok(())
+        Ok(counts)
     }
 }
 

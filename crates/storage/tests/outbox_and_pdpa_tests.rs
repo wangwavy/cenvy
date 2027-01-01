@@ -8,8 +8,8 @@ use ledger_core::{
 use paynow_qr::PayNowProxy;
 use storage::{
     CenvyRepository, CreatePlanInput, ExportedLedgerRow, ForgetResult, OutboxMessageRecord,
-    PlanPatch, ProxyCipher, SetupSessionRecord, SqlExecutor, SqlValue, SqliteExecutor,
-    run_migrations,
+    OutboxOutcome, PlanPatch, ProxyCipher, SetupSessionRecord, SqlExecutor, SqlValue,
+    SqliteExecutor, run_migrations,
 };
 
 fn test_cipher() -> ProxyCipher {
@@ -594,4 +594,202 @@ async fn forget_user_blocks_on_active_plans_then_anonymizes_and_wipes_after_arch
         .expect("other_u membership");
     assert_eq!(host_u_in_other.status, MemberStatus::Removed);
     assert_eq!(other_u_in_other.status, MemberStatus::Active);
+}
+
+#[tokio::test]
+async fn forget_user_blocks_on_paused_plans_and_preserves_proxy_until_archived() {
+    let repo = setup_repo().await;
+
+    repo.upsert_user(
+        "paused_host",
+        "Charlie Ong",
+        Some("charlieong"),
+        Some(true),
+        Some("2026-01-01T00:00:00Z"),
+        "2026-01-01T00:00:00Z",
+    )
+    .await
+    .expect("upsert paused_host");
+
+    repo.create_plan(&sample_plan(
+        "p_paused",
+        "chat_paused",
+        "Spotify Family",
+        "paused_host",
+        "+65 9222 3333",
+    ))
+    .await
+    .expect("create p_paused");
+
+    repo.update_plan(
+        "p_paused",
+        &PlanPatch {
+            status: Some(PlanStatus::Paused),
+            ..PlanPatch::default()
+        },
+        "2026-02-01T00:00:00Z",
+    )
+    .await
+    .expect("pause p_paused");
+
+    // Hosting a paused plan MUST still block /forget.
+    let blocked = repo
+        .forget_user("paused_host", "2026-02-20T00:00:00Z")
+        .await
+        .expect("forget_user on paused plan");
+    assert_eq!(
+        blocked,
+        ForgetResult::BlockedByActivePlans {
+            plan_names: vec!["Spotify Family".to_owned()],
+        }
+    );
+
+    // User profile and encrypted PayNow proxy must remain completely untouched while paused.
+    let user_still = repo
+        .get_user("paused_host")
+        .await
+        .expect("get paused_host")
+        .expect("paused_host exists");
+    assert_eq!(user_still.display_name, "Charlie Ong");
+    assert!(user_still.dm_enabled);
+
+    let proxy_still = repo
+        .get_decrypted_plan_proxy("p_paused")
+        .await
+        .expect("decrypt paused plan proxy")
+        .expect("proxy must still be intact");
+    assert_eq!(proxy_still.value(), "+6592223333");
+
+    // Archiving the paused plan unblocks /forget and redacts its proxy.
+    repo.update_plan(
+        "p_paused",
+        &PlanPatch {
+            status: Some(PlanStatus::Archived),
+            ..PlanPatch::default()
+        },
+        "2026-02-20T00:01:00Z",
+    )
+    .await
+    .expect("archive p_paused");
+
+    let forgotten = repo
+        .forget_user("paused_host", "2026-02-20T00:02:00Z")
+        .await
+        .expect("forget_user after archiving paused plan");
+    assert_eq!(forgotten, ForgetResult::Forgotten);
+
+    let wiped_row = repo
+        .executor()
+        .query_one(
+            "SELECT paynow_proxy_enc, paynow_proxy_mask FROM plans WHERE id = ?",
+            &[SqlValue::Text("p_paused".into())],
+        )
+        .await
+        .expect("query wiped paused plan")
+        .expect("p_paused exists");
+    assert_eq!(wiped_row.get_str(0).expect("enc"), "");
+    assert_eq!(wiped_row.get_str(1).expect("mask"), "REDACTED");
+}
+
+#[tokio::test]
+async fn apply_outbox_outcomes_batches_sent_reschedule_and_failed_atomically() {
+    let repo = setup_repo().await;
+
+    // Empty batch is a clean no-op.
+    repo.apply_outbox_outcomes(&[])
+        .await
+        .expect("empty outbox outcomes batch");
+
+    for (id, dedupe) in [
+        ("ob_sent", "k_sent"),
+        ("ob_retry", "k_retry"),
+        ("ob_fail", "k_fail"),
+    ] {
+        assert!(
+            repo.enqueue_outbox(
+                id,
+                dedupe,
+                "-1001",
+                "sendMessage",
+                r#"{"text":"hi"}"#,
+                "2026-02-15T01:00:00Z",
+            )
+            .await
+            .expect("enqueue outbox item")
+        );
+    }
+
+    let outcomes = [
+        OutboxOutcome::Sent {
+            id: "ob_sent".to_owned(),
+            now_iso: "2026-02-15T01:00:10Z".to_owned(),
+        },
+        OutboxOutcome::Reschedule {
+            id: "ob_retry".to_owned(),
+            next_attempt_at: "2026-02-15T01:05:00Z".to_owned(),
+            error: "429 Retry After".to_owned(),
+            mark_failed: false,
+        },
+        OutboxOutcome::Reschedule {
+            id: "ob_fail".to_owned(),
+            next_attempt_at: "2026-02-15T01:00:10Z".to_owned(),
+            error: "403 Bot Blocked".to_owned(),
+            mark_failed: true,
+        },
+    ];
+
+    repo.apply_outbox_outcomes(&outcomes)
+        .await
+        .expect("apply_outbox_outcomes");
+
+    // Before 01:05:00Z nothing is due.
+    assert!(
+        repo.claim_due_outbox("2026-02-15T01:04:59Z", 10)
+            .await
+            .expect("claim before retry time")
+            .is_empty()
+    );
+
+    // At 01:05:00Z only ob_retry is due, with attempts == 1 and last_error recorded.
+    let due = repo
+        .claim_due_outbox("2026-02-15T01:05:00Z", 10)
+        .await
+        .expect("claim at retry time");
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].id, "ob_retry");
+    assert_eq!(due[0].status, "pending");
+    assert_eq!(due[0].attempts, 1);
+    assert_eq!(due[0].last_error.as_deref(), Some("429 Retry After"));
+
+    // Verify raw states of ob_sent and ob_fail.
+    let sent_row = repo
+        .executor()
+        .query_one(
+            "SELECT status, sent_at FROM outbox_messages WHERE id = ?",
+            &[SqlValue::Text("ob_sent".into())],
+        )
+        .await
+        .expect("query ob_sent")
+        .expect("ob_sent exists");
+    assert_eq!(sent_row.get_str(0).expect("status"), "sent");
+    assert_eq!(
+        sent_row.get_opt_str(1).expect("sent_at"),
+        Some("2026-02-15T01:00:10Z")
+    );
+
+    let fail_row = repo
+        .executor()
+        .query_one(
+            "SELECT status, attempts, last_error FROM outbox_messages WHERE id = ?",
+            &[SqlValue::Text("ob_fail".into())],
+        )
+        .await
+        .expect("query ob_fail")
+        .expect("ob_fail exists");
+    assert_eq!(fail_row.get_str(0).expect("status"), "failed");
+    assert_eq!(fail_row.get_i64(1).expect("attempts"), 1);
+    assert_eq!(
+        fail_row.get_opt_str(2).expect("last_error"),
+        Some("403 Bot Blocked")
+    );
 }

@@ -238,12 +238,25 @@ async fn create_plan_encrypts_proxy_round_trips_and_update_plan_reencrypts() {
         .expect("proxy exists");
     assert_eq!(decrypted_after, new_uen);
 
-    // Updating a nonexistent plan returns NotFound.
+    // Updating a nonexistent plan returns NotFound both without and with a proxy patch.
     let err = repo
         .update_plan("nonexistent", &PlanPatch::default(), "2026-01-10T00:00:00Z")
         .await
-        .expect_err("missing plan update must fail");
+        .expect_err("missing plan update without proxy must fail");
     assert_eq!(err, StorageError::NotFound);
+
+    let err_with_proxy = repo
+        .update_plan(
+            "nonexistent",
+            &PlanPatch {
+                proxy: Some(new_uen),
+                ..PlanPatch::default()
+            },
+            "2026-01-10T00:00:00Z",
+        )
+        .await
+        .expect_err("missing plan update with proxy must fail");
+    assert_eq!(err_with_proxy, StorageError::NotFound);
 }
 
 #[tokio::test]
@@ -467,9 +480,11 @@ async fn pending_claim_dedupe_and_atomic_transition_with_ledger_entry() {
         actor_user_id: "host_1".to_owned(),
         created_at: "2026-02-15T03:00:00Z".to_owned(),
     };
-    repo.apply_claim_transition(&confirmed, Some(&payment_entry))
+    let transitioned = repo
+        .apply_claim_transition(&confirmed, Some(&payment_entry))
         .await
         .expect("apply_claim_transition");
+    assert!(transitioned);
 
     assert_eq!(
         repo.get_claim("claim_1").await.expect("get confirmed"),
@@ -523,6 +538,176 @@ async fn pending_claim_dedupe_and_atomic_transition_with_ledger_entry() {
             .await
             .expect("claim_2 still pending"),
         Some(claim2)
+    );
+}
+
+#[tokio::test]
+async fn apply_claim_transition_guards_against_duplicate_and_stale_transitions() {
+    let repo = setup_repo().await;
+    let plan_input = sample_plan_input(
+        "plan_claim_race",
+        "chat_race",
+        CivilDate::new(2026, 2, 1).expect("d"),
+    );
+    repo.create_plan(&plan_input).await.expect("create plan");
+
+    let claim1 = PaymentClaim {
+        id: "claim_race_1".to_owned(),
+        plan_id: "plan_claim_race".to_owned(),
+        member_user_id: "u1".to_owned(),
+        amount_cents: 1299,
+        proof_file_id: None,
+        status: ClaimStatus::Pending,
+        reviewed_by: None,
+        created_at: "2026-02-15T02:00:00Z".to_owned(),
+        reviewed_at: None,
+    };
+    assert!(
+        repo.create_pending_claim(&claim1)
+            .await
+            .expect("create claim1")
+    );
+
+    let confirmed = PaymentClaim {
+        status: ClaimStatus::Confirmed,
+        reviewed_by: Some("host_1".to_owned()),
+        reviewed_at: Some("2026-02-15T03:00:00Z".to_owned()),
+        ..claim1.clone()
+    };
+    let entry_1 = LedgerEntry {
+        id: "led_race_1".to_owned(),
+        plan_id: "plan_claim_race".to_owned(),
+        cycle_id: None,
+        member_user_id: "u1".to_owned(),
+        kind: LedgerEntryKind::PaymentConfirmed,
+        amount_cents: 1299,
+        note: Some("First confirm".to_owned()),
+        actor_user_id: "host_1".to_owned(),
+        created_at: "2026-02-15T03:00:00Z".to_owned(),
+    };
+
+    assert!(
+        repo.apply_claim_transition(&confirmed, Some(&entry_1))
+            .await
+            .expect("first confirm must succeed")
+    );
+
+    // Second confirm attempt on already-confirmed claim with a brand-new ledger_entry.id
+    // must return Ok(false) and insert ZERO duplicate ledger entries.
+    let duplicate_confirm = PaymentClaim {
+        status: ClaimStatus::Confirmed,
+        reviewed_by: Some("host_2".to_owned()),
+        reviewed_at: Some("2026-02-15T03:00:05Z".to_owned()),
+        ..claim1.clone()
+    };
+    let entry_dup = LedgerEntry {
+        id: "led_race_dup".to_owned(),
+        created_at: "2026-02-15T03:00:05Z".to_owned(),
+        ..entry_1.clone()
+    };
+    assert!(
+        !repo
+            .apply_claim_transition(&duplicate_confirm, Some(&entry_dup))
+            .await
+            .expect("second confirm must return Ok(false)")
+    );
+    assert_eq!(
+        repo.list_ledger_entries("plan_claim_race")
+            .await
+            .expect("ledger entries"),
+        vec![entry_1.clone()]
+    );
+    assert_eq!(
+        repo.get_claim("claim_race_1").await.expect("get claim1"),
+        Some(confirmed.clone())
+    );
+
+    // Stale reject on already-confirmed claim must return Ok(false) and leave claim + ledger untouched.
+    let stale_reject = PaymentClaim {
+        status: ClaimStatus::Rejected,
+        reviewed_by: Some("host_2".to_owned()),
+        reviewed_at: Some("2026-02-15T03:01:00Z".to_owned()),
+        ..claim1.clone()
+    };
+    assert!(
+        !repo
+            .apply_claim_transition(&stale_reject, None)
+            .await
+            .expect("stale reject on confirmed claim must return Ok(false)")
+    );
+    assert_eq!(
+        repo.get_claim("claim_race_1").await.expect("get claim1"),
+        Some(confirmed)
+    );
+    assert_eq!(
+        repo.list_ledger_entries("plan_claim_race")
+            .await
+            .expect("ledger entries still single"),
+        vec![entry_1.clone()]
+    );
+
+    // Create a second pending claim, reject it, then attempt a stale confirm.
+    let claim2 = PaymentClaim {
+        id: "claim_race_2".to_owned(),
+        plan_id: "plan_claim_race".to_owned(),
+        member_user_id: "u1".to_owned(),
+        amount_cents: 800,
+        proof_file_id: None,
+        status: ClaimStatus::Pending,
+        reviewed_by: None,
+        created_at: "2026-02-16T02:00:00Z".to_owned(),
+        reviewed_at: None,
+    };
+    assert!(
+        repo.create_pending_claim(&claim2)
+            .await
+            .expect("create claim2")
+    );
+
+    let rejected = PaymentClaim {
+        status: ClaimStatus::Rejected,
+        reviewed_by: Some("host_1".to_owned()),
+        reviewed_at: Some("2026-02-16T03:00:00Z".to_owned()),
+        ..claim2.clone()
+    };
+    assert!(
+        repo.apply_claim_transition(&rejected, None)
+            .await
+            .expect("reject pending claim2 must succeed")
+    );
+
+    let stale_confirm = PaymentClaim {
+        status: ClaimStatus::Confirmed,
+        reviewed_by: Some("host_2".to_owned()),
+        reviewed_at: Some("2026-02-16T03:00:05Z".to_owned()),
+        ..claim2.clone()
+    };
+    let stale_entry = LedgerEntry {
+        id: "led_race_stale".to_owned(),
+        plan_id: "plan_claim_race".to_owned(),
+        cycle_id: None,
+        member_user_id: "u1".to_owned(),
+        kind: LedgerEntryKind::PaymentConfirmed,
+        amount_cents: 800,
+        note: Some("Stale confirm".to_owned()),
+        actor_user_id: "host_2".to_owned(),
+        created_at: "2026-02-16T03:00:05Z".to_owned(),
+    };
+    assert!(
+        !repo
+            .apply_claim_transition(&stale_confirm, Some(&stale_entry))
+            .await
+            .expect("stale confirm on rejected claim must return Ok(false)")
+    );
+    assert_eq!(
+        repo.get_claim("claim_race_2").await.expect("get claim2"),
+        Some(rejected)
+    );
+    assert_eq!(
+        repo.list_ledger_entries("plan_claim_race")
+            .await
+            .expect("no stale ledger entry inserted"),
+        vec![entry_1]
     );
 }
 
@@ -600,6 +785,24 @@ async fn list_due_active_plans_and_chat_listings_filter_by_status_and_date() {
         active_all_ids,
         vec![
             "p_active_past".to_owned(),
+            "p_active_today".to_owned(),
+            "p_other_chat".to_owned(),
+            "p_active_future".to_owned(),
+        ]
+    );
+
+    let non_archived_all_ids: Vec<String> = repo
+        .list_non_archived_plans_all()
+        .await
+        .expect("list_non_archived_plans_all")
+        .into_iter()
+        .map(|r| r.plan.id)
+        .collect();
+    assert_eq!(
+        non_archived_all_ids,
+        vec![
+            "p_active_past".to_owned(),
+            "p_paused_due".to_owned(),
             "p_active_today".to_owned(),
             "p_other_chat".to_owned(),
             "p_active_future".to_owned(),

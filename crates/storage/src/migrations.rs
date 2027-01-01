@@ -1,6 +1,9 @@
 use crate::error::StorageError;
 use crate::executor::{SqlExecutor, SqlStatement};
 
+/// Full raw SQL contents of `migrations/0001_initial.sql`.
+pub const INITIAL_MIGRATION_SQL: &str = include_str!("../migrations/0001_initial.sql");
+
 /// Idempotent DDL statements from `migrations/0001_initial.sql`.
 pub const INITIAL_MIGRATION_STATEMENTS: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS users (
@@ -120,5 +123,6 @@ pub async fn run_migrations<E: SqlExecutor>(exec: &E) -> Result<(), StorageError
         .iter()
         .map(|&sql| SqlStatement::new(sql, Vec::new()))
         .collect();
-    exec.batch(&statements).await
+    exec.batch(&statements).await?;
+    Ok(())
 }

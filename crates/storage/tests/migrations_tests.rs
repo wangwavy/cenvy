@@ -2,8 +2,8 @@
 
 use std::collections::BTreeSet;
 use storage::{
-    INITIAL_MIGRATION_STATEMENTS, SqlExecutor, SqlRow, SqlStatement, SqlValue, SqliteExecutor,
-    StorageError, run_migrations,
+    INITIAL_MIGRATION_SQL, INITIAL_MIGRATION_STATEMENTS, SqlExecutor, SqlRow, SqlStatement,
+    SqlValue, SqliteExecutor, StorageError, run_migrations,
 };
 
 #[tokio::test]
@@ -77,6 +77,7 @@ async fn run_migrations_is_idempotent_and_creates_all_tables_and_indexes() {
 #[test]
 fn sql_file_matches_initial_migration_statements() {
     let sql_file = include_str!("../migrations/0001_initial.sql");
+    assert_eq!(INITIAL_MIGRATION_SQL, sql_file);
     let file_statements: Vec<String> = sql_file
         .split(';')
         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
@@ -158,6 +159,32 @@ async fn batch_rolls_back_atomically_on_unique_violation() {
         .await
         .expect("query u2");
     assert!(u2.is_none(), "u2 must have been rolled back by batch()");
+
+    let counts = exec
+        .batch(&[
+            SqlStatement::new(
+                insert_sql,
+                vec![
+                    SqlValue::Text("u2".into()),
+                    SqlValue::Text("Bob".into()),
+                    SqlValue::Text("bob".into()),
+                    SqlValue::Int(1),
+                    SqlValue::Text("2026-01-01T00:00:00Z".into()),
+                    SqlValue::Text("2026-01-01T00:00:00Z".into()),
+                    SqlValue::Text("2026-01-01T00:00:00Z".into()),
+                ],
+            ),
+            SqlStatement::new(
+                "UPDATE users SET display_name = ?1 WHERE telegram_user_id = ?2",
+                vec![
+                    SqlValue::Text("Nobody".into()),
+                    SqlValue::Text("missing_user".into()),
+                ],
+            ),
+        ])
+        .await
+        .expect("valid batch returns per-statement affected counts");
+    assert_eq!(counts, vec![1, 0]);
 }
 
 #[tokio::test]
