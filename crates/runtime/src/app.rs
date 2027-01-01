@@ -147,6 +147,18 @@ impl<E: SqlExecutor, A: TelegramApi, I: IdGenerator> RuntimeApp<E, A, I> {
             Err(_) => return HttpResponse::json(400, r#"{"ok":false,"error":"invalid_json"}"#),
         };
 
+        match self.handle_update(&update, now_unix_secs).await {
+            Ok(()) => HttpResponse::json(200, r#"{"ok":true}"#),
+            Err(_) => HttpResponse::json(500, r#"{"ok":false,"error":"internal_error"}"#),
+        }
+    }
+
+    /// Dispatches a parsed Telegram update through the transport-agnostic bot router.
+    pub async fn handle_update(
+        &self,
+        update: &TelegramUpdate,
+        now_unix_secs: i64,
+    ) -> Result<(), RuntimeError> {
         let now_iso = format_utc_rfc3339(now_unix_secs);
         let ctx = BotContext {
             repo: &self.repo,
@@ -157,10 +169,9 @@ impl<E: SqlExecutor, A: TelegramApi, I: IdGenerator> RuntimeApp<E, A, I> {
             now_iso: &now_iso,
         };
 
-        match handle_telegram_update(&update, &ctx).await {
-            Ok(()) => HttpResponse::json(200, r#"{"ok":true}"#),
-            Err(_) => HttpResponse::json(500, r#"{"ok":false,"error":"internal_error"}"#),
-        }
+        handle_telegram_update(update, &ctx)
+            .await
+            .map_err(RuntimeError::from)
     }
 
     /// Executes a single idempotent billing, reminder, and bounded outbox drain tick.
