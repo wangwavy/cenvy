@@ -249,7 +249,15 @@ async fn enqueue_due_reminders<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         let reminder_kb = reminder_keyboard(&plan_rec.plan.id);
         let group_payload =
             serialize_send_message(&plan_rec.plan.chat_id, group_text, reminder_kb.clone())?;
-        let group_dedupe_key = format!("rem:{}:{}:{offset}", plan_rec.plan.id, latest_cycle.id);
+        let sorted_member_ids: BTreeSet<&str> = actions
+            .iter()
+            .map(|action| action.member_user_id.as_str())
+            .collect();
+        let member_ids_key = sorted_member_ids.into_iter().collect::<Vec<_>>().join(",");
+        let group_dedupe_key = format!(
+            "rem:{}:{}:{offset}:{member_ids_key}",
+            plan_rec.plan.id, latest_cycle.id
+        );
         let group_outbox_id = ctx.ids.next_id("obx");
         ctx.repo
             .enqueue_outbox(
@@ -321,6 +329,7 @@ async fn drain_outbox<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     }
 
     let mut outcomes = Vec::with_capacity(due.len());
+    let mut dm_disable_ids = BTreeSet::new();
     for msg in due {
         let payload: serde_json::Value = match serde_json::from_str(&msg.payload_json) {
             Ok(value) => value,
@@ -345,9 +354,7 @@ async fn drain_outbox<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 stats.outbox_sent += 1;
             }
             Err(err) if err.is_forbidden() && !msg.chat_id.starts_with('-') => {
-                ctx.repo
-                    .set_user_dm_enabled(&msg.chat_id, false, ctx.now_iso)
-                    .await?;
+                dm_disable_ids.insert(msg.chat_id);
                 outcomes.push(OutboxOutcome::Reschedule {
                     id: msg.id,
                     next_attempt_at: ctx.now_iso.to_owned(),
@@ -382,6 +389,11 @@ async fn drain_outbox<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     }
 
     ctx.repo.apply_outbox_outcomes(&outcomes).await?;
+    for user_id in dm_disable_ids {
+        ctx.repo
+            .set_user_dm_enabled(&user_id, false, ctx.now_iso)
+            .await?;
+    }
     Ok(())
 }
 

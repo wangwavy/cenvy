@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use ledger_core::{
     Cadence, CivilDate, ClaimStatus, LedgerEntry, LedgerEntryKind, MemberStatus, PaymentClaim,
@@ -46,6 +46,12 @@ const T_DAY3_0900_ISO: &str = "2026-04-04T01:00:00Z";
 /// `2026-04-04T01:15:00Z`
 const T_DAY3_0915_UNIX: i64 = 1_775_265_300;
 const T_DAY3_0915_ISO: &str = "2026-04-04T01:15:00Z";
+/// `2026-04-05T01:00:00Z` = `2026-04-05T09:00:00+08:00` (Day +4, still offset 3).
+const T_DAY4_0900_UNIX: i64 = 1_775_350_800;
+const T_DAY4_0900_ISO: &str = "2026-04-05T01:00:00Z";
+/// `2026-04-05T01:15:00Z`
+const T_DAY4_0915_UNIX: i64 = 1_775_351_700;
+const T_DAY4_0915_ISO: &str = "2026-04-05T01:15:00Z";
 
 struct SeqIdGen {
     counter: AtomicU64,
@@ -69,6 +75,8 @@ impl IdGenerator for SeqIdGen {
 struct CountingExecutor {
     inner: SqliteExecutor,
     batch_calls: AtomicUsize,
+    dm_disable_calls: AtomicUsize,
+    fail_dm_disable: AtomicBool,
 }
 
 impl CountingExecutor {
@@ -76,6 +84,8 @@ impl CountingExecutor {
         Self {
             inner: SqliteExecutor::open_in_memory().expect("open sqlite"),
             batch_calls: AtomicUsize::new(0),
+            dm_disable_calls: AtomicUsize::new(0),
+            fail_dm_disable: AtomicBool::new(false),
         }
     }
 
@@ -86,10 +96,30 @@ impl CountingExecutor {
     fn batch_calls(&self) -> usize {
         self.batch_calls.load(Ordering::Relaxed)
     }
+
+    fn reset_dm_disable_calls(&self) {
+        self.dm_disable_calls.store(0, Ordering::Relaxed);
+    }
+
+    fn dm_disable_calls(&self) -> usize {
+        self.dm_disable_calls.load(Ordering::Relaxed)
+    }
+
+    fn set_fail_dm_disable(&self, fail: bool) {
+        self.fail_dm_disable.store(fail, Ordering::Relaxed);
+    }
 }
 
 impl SqlExecutor for CountingExecutor {
     async fn execute(&self, sql: &str, params: &[SqlValue]) -> Result<u64, StorageError> {
+        if sql.contains("UPDATE users SET dm_enabled") {
+            self.dm_disable_calls.fetch_add(1, Ordering::Relaxed);
+            if self.fail_dm_disable.load(Ordering::Relaxed) {
+                return Err(StorageError::Database(
+                    "simulated dm disable failure".into(),
+                ));
+            }
+        }
         self.inner.execute(sql, params).await
     }
 
@@ -589,7 +619,7 @@ async fn max_batch_bounds_drain_clamps_range_and_uses_single_batch_write() {
     let api = MockRawApi::new();
     let ids = SeqIdGen::new();
 
-    for i in 1..=28 {
+    for i in 1..=30 {
         let payload = serde_json::json!({
             "chat_id": GROUP_CHAT_ID,
             "text": format!("msg {i}")
@@ -623,7 +653,7 @@ async fn max_batch_bounds_drain_clamps_range_and_uses_single_batch_write() {
     assert_eq!(api.take_calls().len(), 2);
     assert_eq!(repo.executor().batch_calls(), 1);
 
-    // max_batch = 0 clamps to 1.
+    // max_batch = 0 clamps to 1 (27 pending remain).
     repo.executor().reset_batch_calls();
     let stats_1 = run_scheduled_tick(
         &ctx,
@@ -639,7 +669,7 @@ async fn max_batch_bounds_drain_clamps_range_and_uses_single_batch_write() {
     assert_eq!(api.take_calls().len(), 1);
     assert_eq!(repo.executor().batch_calls(), 1);
 
-    // max_batch = 100 clamps to 25 (25 remaining messages all drain in 1 batch call).
+    // max_batch = 100 clamps to 25 even though 27 messages are due (leaves 2 pending).
     repo.executor().reset_batch_calls();
     let stats_25 = run_scheduled_tick(
         &ctx,
@@ -653,6 +683,21 @@ async fn max_batch_bounds_drain_clamps_range_and_uses_single_batch_write() {
     .expect("tick max_batch=100");
     assert_eq!(stats_25.outbox_sent, 25);
     assert_eq!(api.take_calls().len(), 25);
+    assert_eq!(repo.executor().batch_calls(), 1);
+
+    let pending_left = repo
+        .claim_due_outbox(T_0845_SGT_ISO, 50)
+        .await
+        .expect("query pending");
+    assert_eq!(pending_left.len(), 2);
+
+    // Subsequent tick drains the remaining 2 messages.
+    repo.executor().reset_batch_calls();
+    let stats_rem = run_scheduled_tick(&ctx, ScheduledTickOptions::default())
+        .await
+        .expect("tick remaining 2");
+    assert_eq!(stats_rem.outbox_sent, 2);
+    assert_eq!(api.take_calls().len(), 2);
     assert_eq!(repo.executor().batch_calls(), 1);
 }
 
@@ -862,4 +907,221 @@ async fn transient_errors_backoff_exponentially_and_fail_at_max_attempts() {
     let row2 = fetch_outbox_row(&repo, "obx-500").await;
     assert_eq!(row2.status, "failed");
     assert_eq!(row2.attempts, 2);
+}
+
+#[tokio::test]
+async fn outbox_outcomes_persist_before_dm_disable_and_deduplicate_user_updates() {
+    let repo = setup_repo().await;
+    let api = MockRawApi::new();
+    let ids = SeqIdGen::new();
+
+    repo.upsert_user(
+        "2001",
+        "Alice",
+        Some("alice"),
+        Some(true),
+        None,
+        T_0900_SGT_ISO,
+    )
+    .await
+    .expect("seed user");
+
+    let ok_payload = serde_json::json!({ "chat_id": GROUP_CHAT_ID, "text": "already delivered" });
+    let dm_payload = serde_json::json!({ "chat_id": "2001", "text": "dm blocked" });
+    repo.enqueue_outbox(
+        "obx-1-ok",
+        "key-1-ok",
+        GROUP_CHAT_ID,
+        "sendMessage",
+        &ok_payload.to_string(),
+        T_0900_SGT_ISO,
+    )
+    .await
+    .expect("enqueue ok");
+    repo.enqueue_outbox(
+        "obx-2-dm",
+        "key-2-dm",
+        "2001",
+        "sendMessage",
+        &dm_payload.to_string(),
+        T_0900_SGT_ISO,
+    )
+    .await
+    .expect("enqueue dm 1");
+    repo.enqueue_outbox(
+        "obx-3-dm",
+        "key-3-dm",
+        "2001",
+        "sendMessage",
+        &dm_payload.to_string(),
+        T_0900_SGT_ISO,
+    )
+    .await
+    .expect("enqueue dm 2");
+
+    // 1st call succeeds; 2nd & 3rd calls return 403 Forbidden for the same DM user.
+    api.responses
+        .lock()
+        .expect("lock")
+        .push_back(Ok(serde_json::json!({ "ok": true, "message_id": 1 })));
+    api.push_error(TelegramApiError {
+        status_code: 403,
+        description: "Forbidden: bot was blocked by the user".to_string(),
+        retry_after_sec: None,
+    });
+    api.push_error(TelegramApiError {
+        status_code: 403,
+        description: "Forbidden: bot was blocked by the user".to_string(),
+        retry_after_sec: None,
+    });
+
+    repo.executor().reset_dm_disable_calls();
+    repo.executor().set_fail_dm_disable(true);
+    let ctx = make_ctx(&repo, &api, &ids, T_0900_SGT_UNIX, T_0900_SGT_ISO);
+    let err = run_scheduled_tick(&ctx, ScheduledTickOptions::default()).await;
+    assert!(
+        err.is_err(),
+        "set_user_dm_enabled failure should still propagate"
+    );
+    assert_eq!(
+        repo.executor().dm_disable_calls(),
+        1,
+        "dm_disable_ids must be deduplicated across multiple 403s for the same user"
+    );
+    api.take_calls();
+
+    // Crucial: outcomes were already persisted before set_user_dm_enabled ran.
+    assert_eq!(fetch_outbox_row(&repo, "obx-1-ok").await.status, "sent");
+    assert_eq!(fetch_outbox_row(&repo, "obx-2-dm").await.status, "failed");
+    assert_eq!(fetch_outbox_row(&repo, "obx-3-dm").await.status, "failed");
+
+    // Re-running must NOT re-send any of the already-persisted rows.
+    repo.executor().set_fail_dm_disable(false);
+    let ctx2 = make_ctx(&repo, &api, &ids, T_0915_SGT_UNIX, T_0915_SGT_ISO);
+    let stats2 = run_scheduled_tick(&ctx2, ScheduledTickOptions::default())
+        .await
+        .expect("follow-up tick");
+    assert_eq!(stats2, TickStats::default());
+    assert!(api.take_calls().is_empty());
+
+    // Happy-path deduplication check: two fresh 403s for Alice only issue one UPDATE users call.
+    repo.enqueue_outbox(
+        "obx-4-dm",
+        "key-4-dm",
+        "2001",
+        "sendMessage",
+        &dm_payload.to_string(),
+        T_0915_SGT_ISO,
+    )
+    .await
+    .expect("enqueue dm 4");
+    repo.enqueue_outbox(
+        "obx-5-dm",
+        "key-5-dm",
+        "2001",
+        "sendMessage",
+        &dm_payload.to_string(),
+        T_0915_SGT_ISO,
+    )
+    .await
+    .expect("enqueue dm 5");
+    api.push_error(TelegramApiError {
+        status_code: 403,
+        description: "Forbidden: bot was blocked by the user".to_string(),
+        retry_after_sec: None,
+    });
+    api.push_error(TelegramApiError {
+        status_code: 403,
+        description: "Forbidden: bot was blocked by the user".to_string(),
+        retry_after_sec: None,
+    });
+
+    repo.executor().reset_dm_disable_calls();
+    let stats3 = run_scheduled_tick(&ctx2, ScheduledTickOptions::default())
+        .await
+        .expect("dedupe dm disable tick");
+    assert_eq!(stats3.outbox_failed, 2);
+    assert_eq!(repo.executor().dm_disable_calls(), 1);
+    let alice = repo
+        .get_user("2001")
+        .await
+        .expect("get user")
+        .expect("exists");
+    assert!(!alice.dm_enabled);
+}
+
+#[tokio::test]
+async fn group_reminder_after_snooze_expiry_same_offset_not_dropped() {
+    let repo = setup_repo().await;
+    let api = MockRawApi::new();
+    let ids = SeqIdGen::new();
+
+    seed_plan_with_members(
+        &repo,
+        "pln-1",
+        &[("2001", "Alice", false), ("2002", "Bob", false)],
+    )
+    .await;
+
+    // Bill on 2026-04-01.
+    let ctx_bill = make_ctx(&repo, &api, &ids, T_0900_SGT_UNIX, T_0900_SGT_ISO);
+    let stats_bill = run_scheduled_tick(&ctx_bill, ScheduledTickOptions::default())
+        .await
+        .expect("bill tick");
+    assert_eq!(stats_bill.cycles_created, 1);
+    assert_eq!(stats_bill.outbox_sent, 1);
+    api.take_calls();
+
+    // Snooze Bob until 2026-04-05 (active on Day +3, expired on Day +4).
+    repo.set_member_snooze(
+        "pln-1",
+        "2002",
+        CivilDate::new(2026, 4, 5).expect("date"),
+        T_0915_SGT_ISO,
+    )
+    .await
+    .expect("snooze bob");
+
+    // Day +3 (2026-04-04): only Alice is reminded at offset = 3.
+    let ctx_d3 = make_ctx(&repo, &api, &ids, T_DAY3_0900_UNIX, T_DAY3_0900_ISO);
+    let stats_d3 = run_scheduled_tick(&ctx_d3, ScheduledTickOptions::default())
+        .await
+        .expect("day 3 tick");
+    assert_eq!(stats_d3.reminders_enqueued, 1);
+    assert_eq!(stats_d3.outbox_sent, 1);
+    let calls_d3 = api.take_calls();
+    assert_eq!(calls_d3.len(), 1);
+    let text_d3 = calls_d3[0]
+        .1
+        .get("text")
+        .and_then(|v| v.as_str())
+        .expect("text");
+    assert!(text_d3.contains("Alice"));
+    assert!(!text_d3.contains("Bob"));
+
+    // Day +4 (2026-04-05): Bob's snooze expires; offset is still 3.
+    // Must enqueue a distinct group reminder for Bob and NOT re-remind Alice.
+    let ctx_d4 = make_ctx(&repo, &api, &ids, T_DAY4_0900_UNIX, T_DAY4_0900_ISO);
+    let stats_d4 = run_scheduled_tick(&ctx_d4, ScheduledTickOptions::default())
+        .await
+        .expect("day 4 tick");
+    assert_eq!(stats_d4.reminders_enqueued, 1);
+    assert_eq!(stats_d4.outbox_sent, 1);
+    let calls_d4 = api.take_calls();
+    assert_eq!(calls_d4.len(), 1);
+    let text_d4 = calls_d4[0]
+        .1
+        .get("text")
+        .and_then(|v| v.as_str())
+        .expect("text");
+    assert!(text_d4.contains("Bob"));
+    assert!(!text_d4.contains("Alice"));
+
+    // Repeating Day +4 tick 15 min later must remain idempotent.
+    let ctx_d4_repeat = make_ctx(&repo, &api, &ids, T_DAY4_0915_UNIX, T_DAY4_0915_ISO);
+    let stats_repeat = run_scheduled_tick(&ctx_d4_repeat, ScheduledTickOptions::default())
+        .await
+        .expect("day 4 repeat tick");
+    assert_eq!(stats_repeat, TickStats::default());
+    assert!(api.take_calls().is_empty());
 }
