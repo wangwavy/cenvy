@@ -782,6 +782,37 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         Ok(())
     }
 
+    /// Backfills or refreshes `chat_title` for all plans in `chat_id` where `chat_title` is `NULL`
+    /// or differs from the trimmed `chat_title`.
+    pub async fn backfill_chat_title(
+        &self,
+        chat_id: &str,
+        chat_title: &str,
+        now_iso: &str,
+    ) -> Result<u64, StorageError> {
+        let Some(trimmed) = normalize_non_empty(chat_title) else {
+            return Ok(0);
+        };
+
+        let affected = self
+            .exec
+            .execute(
+                "UPDATE plans
+                 SET chat_title = ?, updated_at = ?
+                 WHERE chat_id = ?
+                   AND (chat_title IS NULL OR chat_title != ?)",
+                &[
+                    SqlValue::Text(trimmed.clone()),
+                    SqlValue::Text(now_iso.to_owned()),
+                    SqlValue::Text(chat_id.to_owned()),
+                    SqlValue::Text(trimmed),
+                ],
+            )
+            .await?;
+
+        Ok(affected)
+    }
+
     /// Enrolls a member in a plan or updates their participation status while preserving snooze state.
     pub async fn upsert_plan_member(
         &self,

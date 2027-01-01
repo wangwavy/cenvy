@@ -52,6 +52,7 @@ struct MockTelegramApi {
     fail_ephemeral_message: AtomicBool,
     fail_ephemeral_document: AtomicBool,
     fail_dm_403: AtomicBool,
+    fail_edit_not_modified: AtomicBool,
     next_message_id: AtomicU64,
 }
 
@@ -244,6 +245,13 @@ impl TelegramApi for MockTelegramApi {
         let chat_id = req.chat_id.parse::<i64>().unwrap_or(0);
         let text = Some(req.text.clone());
         self.edited_messages.lock().expect("lock").push(req);
+        if self.fail_edit_not_modified.load(Ordering::Relaxed) {
+            return Err(TelegramApiError {
+                status_code: 400,
+                description: "Bad Request: message is not modified: specified new message content and reply markup are exactly the same".to_string(),
+                retry_after_sec: None,
+            });
+        }
         Ok(self.fake_msg(chat_id, text))
     }
 
@@ -2845,9 +2853,19 @@ async fn dm_status_snooze_and_billnow_multi_plan_guards() {
         assert!(status.text.contains("Disney+"));
         assert!(status.text.contains("iCloud"));
         assert!(
-            !status.text.contains("https://t.me/"),
-            "/status must not dump raw https://t.me/ invite links in message text: {}",
+            !status.text.contains("?start=join_"),
+            "/status must not dump raw invite links in message text: {}",
             status.text
+        );
+        assert!(
+            status
+                .text
+                .contains(r#"<a href="https://t.me/alice3001">Alice</a>: host"#)
+        );
+        assert!(
+            status
+                .text
+                .contains(r#"<a href="https://t.me/bob3002">Bob</a>: not billed yet"#)
         );
         let Some(ReplyMarkup::InlineKeyboard(kb)) = &status.reply_markup else {
             panic!("expected keyboard on dm /status");
@@ -3696,8 +3714,8 @@ async fn dm_edit_group_plan_end_to_end_and_cross_group_blocked() {
         .await
         .expect("edit menu in dm");
     {
-        let msgs = api.sent_messages.lock().expect("lock");
-        let last = msgs.last().expect("edit menu msg");
+        let edits = api.edited_messages.lock().expect("lock");
+        let last = edits.last().expect("edit menu edited in place");
         assert!(last.text.contains("<b>Edit Plan</b>"));
         assert!(last.text.contains("Family Plan"));
         assert!(last.text.contains("S$18.00"));
@@ -6162,8 +6180,8 @@ async fn host_manages_members_pause_resume_remove_mark_paid_and_dm_credit_and_me
     .await
     .expect("list members");
     {
-        let msgs = api.sent_messages.lock().expect("lock");
-        let last = msgs.last().expect("list msg");
+        let edits = api.edited_messages.lock().expect("lock");
+        let last = edits.last().expect("list msg edited in place");
         assert!(last.text.contains("Alice"));
         assert!(last.text.contains("Bob"));
     }
@@ -7185,5 +7203,867 @@ async fn edit_cadence_recomputes_next_bill_date_and_credit_refreshes_summary_car
             .iter()
             .any(|e| e.chat_id == group_id.to_string() && e.message_id == 555),
         "expected /credit to refresh live billing summary card (message 555), got edits: {edits:?}"
+    );
+}
+
+#[tokio::test]
+async fn status_and_members_render_host_not_billed_yet_settled_and_username_links() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let host = user(7101, "HostOne", Some("host_one"));
+    let alice = user(7102, "Alice", Some("alice_u"));
+    let bob = user(7103, "Bob NoHandle", None);
+
+    repo.upsert_user(
+        "7101",
+        "HostOne",
+        Some("host_one"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("host");
+    repo.upsert_user(
+        "7102",
+        "Alice",
+        Some("alice_u"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("alice");
+    repo.upsert_user("7103", "Bob NoHandle", None, Some(false), None, NOW_ISO)
+        .await
+        .expect("bob");
+
+    let proxy = PayNowProxy::parse("91234567").expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-ux-lbl".to_string(),
+        chat_id: "-107100".to_string(),
+        chat_title: Some("SG Flat".to_string()),
+        name: "Fiber Plan".to_string(),
+        host_user_id: "7101".to_string(),
+        proxy,
+        total_cents: 3000,
+        cadence: Cadence::Monthly,
+        anchor_day: 1,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        split_seats: Some(3),
+        reminder_days: vec![3, 7],
+        next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create plan");
+    for uid in ["7101", "7102", "7103"] {
+        repo.upsert_plan_member("pln-ux-lbl", uid, MemberStatus::Active, NOW_ISO)
+            .await
+            .expect("member");
+    }
+
+    // 1. Before any billing cycle: host shows `host`, Alice & Bob show `not billed yet`,
+    //    Alice has https://t.me/alice_u and Bob falls back to tg://user?id=7103.
+    handle_command(&ctx, &dm_msg(1, host.clone(), "/status"))
+        .await
+        .expect("pre-bill status");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let text = &msgs.last().expect("status").text;
+        assert!(
+            text.contains(r#"• <a href="https://t.me/host_one">HostOne</a>: host"#),
+            "expected host label: {text}"
+        );
+        assert!(
+            !text.contains("HostOne</a>: settled"),
+            "host must not be labelled settled: {text}"
+        );
+        assert!(
+            text.contains(r#"• <a href="https://t.me/alice_u">Alice</a>: not billed yet"#),
+            "expected Alice not billed yet with t.me link: {text}"
+        );
+        assert!(
+            text.contains(r#"• <a href="tg://user?id=7103">Bob NoHandle</a>: not billed yet"#),
+            "expected Bob not billed yet with tg:// fallback: {text}"
+        );
+    }
+
+    // 2. Members list & single member view also show `host` / `not billed yet` and @username links.
+    handle_callback_query(
+        &callback_query(
+            "cb-lbl-list",
+            host.clone(),
+            host.id,
+            50,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-ux-lbl".to_string(),
+                action: "list".to_string(),
+                user_id: "0".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("members list");
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        let list_text = &edits.last().expect("list edit").text;
+        assert!(list_text.contains(r#"• <a href="https://t.me/host_one">HostOne</a>: host"#));
+        assert!(
+            list_text.contains(r#"• <a href="https://t.me/alice_u">Alice</a>: not billed yet"#)
+        );
+        assert!(
+            list_text.contains(r#"• <a href="tg://user?id=7103">Bob NoHandle</a>: not billed yet"#)
+        );
+    }
+
+    // 3. After billing Alice and confirming her payment, Alice shows `settled` while Bob still shows `not billed yet`!
+    repo.append_ledger_entry(&LedgerEntry {
+        id: "led-lbl-1".to_string(),
+        plan_id: "pln-ux-lbl".to_string(),
+        cycle_id: None,
+        member_user_id: "7102".to_string(),
+        kind: LedgerEntryKind::Debit,
+        amount_cents: 1000,
+        note: Some("2026-04".to_string()),
+        actor_user_id: "7101".to_string(),
+        created_at: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("debit alice");
+    repo.append_ledger_entry(&LedgerEntry {
+        id: "led-lbl-2".to_string(),
+        plan_id: "pln-ux-lbl".to_string(),
+        cycle_id: None,
+        member_user_id: "7102".to_string(),
+        kind: LedgerEntryKind::PaymentConfirmed,
+        amount_cents: 1000,
+        note: Some("paid".to_string()),
+        actor_user_id: "7101".to_string(),
+        created_at: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("confirm alice");
+
+    handle_command(&ctx, &dm_msg(2, host.clone(), "/status"))
+        .await
+        .expect("post-pay status");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let text = &msgs.last().expect("status").text;
+        assert!(
+            text.contains(r#"• <a href="https://t.me/alice_u">Alice</a>: settled"#),
+            "expected Alice settled after payment: {text}"
+        );
+        assert!(
+            text.contains(r#"• <a href="tg://user?id=7103">Bob NoHandle</a>: not billed yet"#),
+            "expected Bob still not billed yet: {text}"
+        );
+        assert!(text.contains(r#"• <a href="https://t.me/host_one">HostOne</a>: host"#));
+    }
+
+    handle_callback_query(
+        &callback_query(
+            "cb-lbl-v-alice",
+            host,
+            7101,
+            50,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-ux-lbl".to_string(),
+                action: "v".to_string(),
+                user_id: "7102".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("single view alice");
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        let text = &edits.last().expect("view edit").text;
+        assert!(text.contains(r#"<a href="https://t.me/alice_u">Alice</a>"#));
+        assert!(text.contains("Balance: settled"), "got: {text}");
+    }
+    let _ = (alice, bob);
+}
+
+#[tokio::test]
+async fn member_charge_share_and_custom_charge_unsettle_with_guards_and_card_refresh() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let group_id = -107200;
+    let other_group_id = -107299;
+    let host = user(7201, "Host", Some("host7201"));
+    let alice = user(7202, "Alice", Some("alice7202"));
+    let stranger = user(7299, "Secret Stranger", Some("stranger7299"));
+
+    repo.upsert_user(
+        "7201",
+        "Host",
+        Some("host7201"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("host");
+    repo.upsert_user(
+        "7202",
+        "Alice",
+        Some("alice7202"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("alice");
+    repo.upsert_user(
+        "7299",
+        "Secret Stranger",
+        Some("stranger7299"),
+        Some(false),
+        None,
+        NOW_ISO,
+    )
+    .await
+    .expect("stranger");
+
+    let proxy = PayNowProxy::parse("91234567").expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-chg".to_string(),
+        chat_id: group_id.to_string(),
+        chat_title: Some("Charge Group".to_string()),
+        name: "Music Plan".to_string(),
+        host_user_id: "7201".to_string(),
+        proxy,
+        total_cents: 1500,
+        cadence: Cadence::Monthly,
+        anchor_day: 1,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        split_seats: Some(3), // S$5.00/person
+        reminder_days: vec![3, 7],
+        next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create plan");
+    repo.upsert_plan_member("pln-chg", "7201", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("host member");
+    repo.upsert_plan_member("pln-chg", "7202", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("alice member");
+
+    // Record a cycle with summary_message_id = 777 and settle Alice completely (balance = 0).
+    repo.record_cycle_with_debits(&storage::RecordCycleInput {
+        cycle_id: "cyc-chg-1".to_string(),
+        plan_id: "pln-chg".to_string(),
+        cycle_key: "2026-04".to_string(),
+        due_date: CivilDate::new(2026, 4, 1).expect("date"),
+        total_cents: 1500,
+        cycle_index: 0,
+        next_bill_date: CivilDate::new(2026, 5, 1).expect("date"),
+        debits: vec![LedgerEntry {
+            id: "led-chg-deb".to_string(),
+            plan_id: "pln-chg".to_string(),
+            cycle_id: Some("cyc-chg-1".to_string()),
+            member_user_id: "7202".to_string(),
+            kind: LedgerEntryKind::Debit,
+            amount_cents: 500,
+            note: Some("2026-04".to_string()),
+            actor_user_id: "7201".to_string(),
+            created_at: NOW_ISO.to_string(),
+        }],
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("cycle");
+    repo.set_cycle_summary_message_id("cyc-chg-1", 777)
+        .await
+        .expect("summary msg id");
+    repo.append_ledger_entry(&LedgerEntry {
+        id: "led-chg-pay".to_string(),
+        plan_id: "pln-chg".to_string(),
+        cycle_id: None,
+        member_user_id: "7202".to_string(),
+        kind: LedgerEntryKind::PaymentConfirmed,
+        amount_cents: 500,
+        note: Some("paid".to_string()),
+        actor_user_id: "7201".to_string(),
+        created_at: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("confirm payment");
+
+    // 1. Single member view for settled Alice exposes Charge Share (S$5.00) and Custom Charge.
+    handle_callback_query(
+        &callback_query(
+            "cb-chg-view",
+            host.clone(),
+            host.id,
+            80,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-chg".to_string(),
+                action: "v".to_string(),
+                user_id: "7202".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("view alice");
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        let last = edits.last().expect("edit");
+        let kb = last.reply_markup.as_ref().expect("kb");
+        let buttons: Vec<_> = kb.inline_keyboard.iter().flatten().collect();
+        assert!(buttons.iter().any(|b| {
+            b.text == "➕ Charge Share (S$5.00)"
+                && b.callback_data.as_deref().and_then(decode_callback)
+                    == Some(CallbackAction::MemberAction {
+                        plan_id: "pln-chg".to_string(),
+                        action: "cs".to_string(),
+                        user_id: "7202".to_string(),
+                    })
+        }));
+        assert!(buttons.iter().any(|b| {
+            b.text == "➕ Custom Charge"
+                && b.callback_data.as_deref().and_then(decode_callback)
+                    == Some(CallbackAction::MemberAction {
+                        plan_id: "pln-chg".to_string(),
+                        action: "cc".to_string(),
+                        user_id: "7202".to_string(),
+                    })
+        }));
+    }
+
+    // 2. Guards: non-host, cross-group, host-self, and IDOR stranger are all rejected!
+    for (cq_id, caller, chat_id, act, target, expected_alert) in [
+        (
+            "cb-chg-nonhost-cs",
+            alice.clone(),
+            group_id,
+            "cs",
+            "7202",
+            "Only the plan host can manage members.",
+        ),
+        (
+            "cb-chg-nonhost-cc",
+            alice.clone(),
+            group_id,
+            "cc",
+            "7202",
+            "Only the plan host can manage members.",
+        ),
+        (
+            "cb-chg-xgrp-cs",
+            host.clone(),
+            other_group_id,
+            "cs",
+            "7202",
+            "Only the plan host can manage members.",
+        ),
+        (
+            "cb-chg-host-cs",
+            host.clone(),
+            host.id,
+            "cs",
+            "7201",
+            "You can't charge yourself.",
+        ),
+        (
+            "cb-chg-host-cc",
+            host.clone(),
+            host.id,
+            "cc",
+            "7201",
+            "You can't charge yourself.",
+        ),
+        (
+            "cb-chg-idor-cs",
+            host.clone(),
+            host.id,
+            "cs",
+            "7299",
+            "Member not found.",
+        ),
+        (
+            "cb-chg-idor-cc",
+            host.clone(),
+            host.id,
+            "cc",
+            "7299",
+            "Member not found.",
+        ),
+    ] {
+        handle_callback_query(
+            &callback_query(
+                cq_id,
+                caller,
+                chat_id,
+                81,
+                &CallbackAction::MemberAction {
+                    plan_id: "pln-chg".to_string(),
+                    action: act.to_string(),
+                    user_id: target.to_string(),
+                },
+            ),
+            &ctx,
+        )
+        .await
+        .expect("guard");
+        let answers = api.answered_callbacks.lock().expect("lock");
+        let ans = answers.last().expect("answer");
+        assert_eq!(ans.text.as_deref(), Some(expected_alert), "case {cq_id}");
+        assert_eq!(ans.show_alert, Some(true), "case {cq_id}");
+    }
+    assert!(
+        !api.all_outbound_text().contains("Secret Stranger"),
+        "IDOR stranger name must never leak"
+    );
+
+    // 3. 1-tap Charge Share ("cs") un-settles Alice by S$5.00, refreshes live group billing card (777),
+    //    and re-renders single member view in-place showing owes S$5.00!
+    api.edited_messages.lock().expect("lock").clear();
+    handle_callback_query(
+        &callback_query(
+            "cb-chg-cs-ok",
+            host.clone(),
+            host.id,
+            80,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-chg".to_string(),
+                action: "cs".to_string(),
+                user_id: "7202".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("charge share");
+    {
+        let bal = compute_member_balances(&repo.list_ledger_entries("pln-chg").await.expect("led"))
+            .expect("bal")
+            .get("7202")
+            .copied();
+        assert_eq!(bal, Some(500));
+        let ans = api
+            .answered_callbacks
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("ans")
+            .clone();
+        assert_eq!(ans.text.as_deref(), Some("Charged S$5.00."));
+        assert_eq!(ans.show_alert, Some(false));
+        let edits = api.edited_messages.lock().expect("lock");
+        assert!(
+            edits.iter().any(|e| e.chat_id == group_id.to_string()
+                && e.message_id == 777
+                && e.text.contains("S$5.00")),
+            "expected live billing card 777 refresh: {edits:?}"
+        );
+        assert!(
+            edits.iter().any(|e| e.chat_id == host.id.to_string()
+                && e.message_id == 80
+                && e.text.contains("owes <b>S$5.00</b>")),
+            "expected in-place member view refresh: {edits:?}"
+        );
+    }
+
+    // 4. Custom Charge ("cc") prompts with ForceReply and replies "3.50" -> charges S$3.50 (total S$8.50),
+    //    refreshes live billing card (777), deletes session, and replies with updated balance!
+    api.edited_messages.lock().expect("lock").clear();
+    handle_callback_query(
+        &callback_query(
+            "cb-chg-cc-ok",
+            host.clone(),
+            host.id,
+            80,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-chg".to_string(),
+                action: "cc".to_string(),
+                user_id: "7202".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("custom charge prompt");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let prompt = msgs.last().expect("prompt");
+        assert!(prompt.text.contains("charge <b>Alice</b>"));
+        assert!(matches!(
+            prompt.reply_markup,
+            Some(ReplyMarkup::ForceReply(_))
+        ));
+    }
+
+    let consumed = handle_setup_text_reply(&ctx, &dm_msg(90, host.clone(), "3.50"))
+        .await
+        .expect("custom charge reply");
+    assert!(consumed);
+    assert!(
+        repo.get_setup_session(&setup_session_key(host.id, host.id), NOW_ISO)
+            .await
+            .expect("sess")
+            .is_none()
+    );
+    let bal_after =
+        compute_member_balances(&repo.list_ledger_entries("pln-chg").await.expect("led"))
+            .expect("bal")
+            .get("7202")
+            .copied();
+    assert_eq!(bal_after, Some(850));
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        assert!(
+            edits.iter().any(|e| e.chat_id == group_id.to_string()
+                && e.message_id == 777
+                && e.text.contains("S$8.50")),
+            "expected live billing card 777 refresh after custom charge: {edits:?}"
+        );
+        let msgs = api.sent_messages.lock().expect("lock");
+        let reply = msgs.last().expect("reply");
+        assert!(reply.text.contains("➕ Charged <b>S$3.50</b>"));
+        assert!(
+            reply
+                .text
+                .contains(r#"<a href="https://t.me/alice7202">Alice</a>"#)
+        );
+        assert!(reply.text.contains("S$8.50"));
+    }
+    let _ = stranger;
+}
+
+#[tokio::test]
+async fn dm_dashboard_navigation_edits_in_place_and_ignores_not_modified() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let host = user(7301, "HostDM", Some("host_dm"));
+    let alice = user(7302, "AliceDM", Some("alice_dm"));
+    repo.upsert_user(
+        "7301",
+        "HostDM",
+        Some("host_dm"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("host");
+    repo.upsert_user(
+        "7302",
+        "AliceDM",
+        Some("alice_dm"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("alice");
+
+    let proxy = PayNowProxy::parse("91234567").expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-dmnav".to_string(),
+        chat_id: "7301".to_string(),
+        chat_title: None,
+        name: "Streaming Pack".to_string(),
+        host_user_id: "7301".to_string(),
+        proxy,
+        total_cents: 1600,
+        cadence: Cadence::Monthly,
+        anchor_day: 1,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        split_seats: Some(2),
+        reminder_days: vec![3, 7],
+        next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create plan");
+    repo.upsert_plan_member("pln-dmnav", "7301", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("host member");
+    repo.upsert_plan_member("pln-dmnav", "7302", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("alice member");
+
+    // 1. All DM dashboard tabs edit message_id = 500 in-place with ZERO sendMessage spam!
+    let actions = [
+        (
+            "cb-dmnav-status",
+            CallbackAction::Nav {
+                target: "status".to_string(),
+            },
+            "Streaming Pack",
+        ),
+        (
+            "cb-dmnav-help",
+            CallbackAction::Nav {
+                target: "help".to_string(),
+            },
+            "<b>Commands</b>",
+        ),
+        (
+            "cb-dmnav-edit",
+            CallbackAction::Edit {
+                plan_id: "pln-dmnav".to_string(),
+                field: "menu".to_string(),
+            },
+            "<b>Edit Plan</b>",
+        ),
+        (
+            "cb-dmnav-members",
+            CallbackAction::MemberAction {
+                plan_id: "pln-dmnav".to_string(),
+                action: "list".to_string(),
+                user_id: "0".to_string(),
+            },
+            "👥 Members",
+        ),
+        (
+            "cb-dmnav-history",
+            CallbackAction::History {
+                plan_id: "pln-dmnav".to_string(),
+            },
+            "Recent Activity",
+        ),
+        (
+            "cb-dmnav-pending",
+            CallbackAction::PendingClaims {
+                plan_id: "pln-dmnav".to_string(),
+            },
+            "No pending claims",
+        ),
+    ];
+
+    for (cq_id, action, expected_text) in &actions {
+        api.sent_messages.lock().expect("lock").clear();
+        api.edited_messages.lock().expect("lock").clear();
+        handle_callback_query(
+            &callback_query(cq_id, host.clone(), host.id, 500, action),
+            &ctx,
+        )
+        .await
+        .expect("dm nav");
+        assert!(
+            api.sent_messages.lock().expect("lock").is_empty(),
+            "{cq_id} should edit in place, not call sendMessage"
+        );
+        let edits = api.edited_messages.lock().expect("lock");
+        assert_eq!(edits.len(), 1, "{cq_id} expected 1 editMessageText");
+        assert_eq!(edits[0].message_id, 500);
+        assert!(
+            edits[0].text.contains(expected_text),
+            "{cq_id} missing {expected_text}: {}",
+            edits[0].text
+        );
+    }
+
+    // 2. When Telegram returns "400 Bad Request: message is not modified", edit_or_send returns Ok(())
+    //    without sending a duplicate sendMessage!
+    api.sent_messages.lock().expect("lock").clear();
+    api.edited_messages.lock().expect("lock").clear();
+    api.fail_edit_not_modified.store(true, Ordering::Relaxed);
+    handle_callback_query(
+        &callback_query(
+            "cb-dmnav-notmod",
+            host.clone(),
+            host.id,
+            500,
+            &CallbackAction::Nav {
+                target: "status".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("not modified must succeed cleanly");
+    assert_eq!(api.edited_messages.lock().expect("lock").len(), 1);
+    assert!(
+        api.sent_messages.lock().expect("lock").is_empty(),
+        "message is not modified must NOT fall back to duplicate sendMessage"
+    );
+    api.fail_edit_not_modified.store(false, Ordering::Relaxed);
+
+    // 3. Tapping Nav:status on a photo message (msg.photo non-empty) does NOT attempt editMessageText.
+    api.sent_messages.lock().expect("lock").clear();
+    api.edited_messages.lock().expect("lock").clear();
+    let mut photo_cq = callback_query(
+        "cb-dmnav-photo",
+        host.clone(),
+        host.id,
+        501,
+        &CallbackAction::Nav {
+            target: "status".to_string(),
+        },
+    );
+    photo_cq
+        .message
+        .as_mut()
+        .expect("msg")
+        .photo
+        .push(telegram_bot::TelegramPhotoSize {
+            file_id: "photo-1".to_string(),
+            file_unique_id: "uniq-1".to_string(),
+            width: 300,
+            height: 300,
+            file_size: Some(1024),
+        });
+    handle_callback_query(&photo_cq, &ctx)
+        .await
+        .expect("photo nav");
+    assert!(api.edited_messages.lock().expect("lock").is_empty());
+    assert_eq!(api.sent_messages.lock().expect("lock").len(), 1);
+    let _ = alice;
+}
+
+#[tokio::test]
+async fn router_backfills_group_chat_title_on_recognized_commands_and_callbacks() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let group_id = -107400;
+    let host = user(7401, "HostTitle", Some("host_title"));
+    let proxy = PayNowProxy::parse("91234567").expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-bf-rtr".to_string(),
+        chat_id: group_id.to_string(),
+        chat_title: None,
+        name: "Legacy Plan".to_string(),
+        host_user_id: "7401".to_string(),
+        proxy,
+        total_cents: 1200,
+        cadence: Cadence::Monthly,
+        anchor_day: 1,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        split_seats: None,
+        reminder_days: vec![3, 7],
+        next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create legacy plan");
+
+    // 1. Unrecognized command does NOT backfill chat_title.
+    let mut unknown_cmd = group_msg(group_id, 1, host.clone(), "/notacommand", None);
+    unknown_cmd.chat.title = Some("Ignored Group".to_string());
+    telegram_bot::handle_telegram_update(
+        &telegram_bot::TelegramUpdate {
+            update_id: 1,
+            message: Some(unknown_cmd),
+            callback_query: None,
+        },
+        &ctx,
+    )
+    .await
+    .expect("unknown cmd");
+    assert_eq!(
+        repo.get_plan("pln-bf-rtr")
+            .await
+            .expect("get")
+            .expect("exists")
+            .chat_title,
+        None
+    );
+
+    // 2. Recognized group command (/help) backfills NULL chat_title.
+    let mut help_cmd = group_msg(group_id, 2, host.clone(), "/help", None);
+    help_cmd.chat.title = Some("Flatmates HQ".to_string());
+    telegram_bot::handle_telegram_update(
+        &telegram_bot::TelegramUpdate {
+            update_id: 2,
+            message: Some(help_cmd),
+            callback_query: None,
+        },
+        &ctx,
+    )
+    .await
+    .expect("help cmd");
+    assert_eq!(
+        repo.get_plan("pln-bf-rtr")
+            .await
+            .expect("get")
+            .expect("exists")
+            .chat_title
+            .as_deref(),
+        Some("Flatmates HQ")
+    );
+
+    // 3. Group callback with renamed chat_title updates chat_title automatically.
+    let mut renamed_cb = callback_query(
+        "cb-bf-rename",
+        host,
+        group_id,
+        3,
+        &CallbackAction::Nav {
+            target: "help".to_string(),
+        },
+    );
+    renamed_cb.message.as_mut().expect("msg").chat.title = Some("Flatmates 2027".to_string());
+    telegram_bot::handle_telegram_update(
+        &telegram_bot::TelegramUpdate {
+            update_id: 3,
+            message: None,
+            callback_query: Some(renamed_cb),
+        },
+        &ctx,
+    )
+    .await
+    .expect("renamed callback");
+    assert_eq!(
+        repo.get_plan("pln-bf-rtr")
+            .await
+            .expect("get")
+            .expect("exists")
+            .chat_title
+            .as_deref(),
+        Some("Flatmates 2027")
     );
 }

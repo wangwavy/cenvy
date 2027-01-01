@@ -3239,16 +3239,21 @@ async fn history_callback_shows_recent_activity_and_enforces_dm_first_privacy_an
         .await
         .expect("alice history");
     {
-        let msgs = api.sent_messages.lock().expect("lock");
-        assert_eq!(msgs.len(), 1);
-        assert!(msgs[0].text.contains("Recent Activity"), "{}", msgs[0].text);
-        assert!(msgs[0].text.contains("2026-04-01"), "{}", msgs[0].text);
-        assert!(msgs[0].text.contains("Alice"), "{}", msgs[0].text);
-        assert!(msgs[0].text.contains("S$10.00"), "{}", msgs[0].text);
+        assert!(api.sent_messages.lock().expect("lock").is_empty());
+        let edits = api.edited_messages.lock().expect("lock");
+        assert_eq!(edits.len(), 1);
         assert!(
-            !msgs[0].text.contains("Bob Secret"),
+            edits[0].text.contains("Recent Activity"),
+            "{}",
+            edits[0].text
+        );
+        assert!(edits[0].text.contains("2026-04-01"), "{}", edits[0].text);
+        assert!(edits[0].text.contains("Alice"), "{}", edits[0].text);
+        assert!(edits[0].text.contains("S$10.00"), "{}", edits[0].text);
+        assert!(
+            !edits[0].text.contains("Bob Secret"),
             "DM-first history leaked another member: {}",
-            msgs[0].text
+            edits[0].text
         );
     }
 
@@ -3271,12 +3276,13 @@ async fn history_callback_shows_recent_activity_and_enforces_dm_first_privacy_an
         .await
         .expect("host history");
     {
-        let msgs = api.sent_messages.lock().expect("lock");
-        assert_eq!(msgs.len(), 1);
-        assert!(msgs[0].text.contains("Alice"), "{}", msgs[0].text);
-        assert!(msgs[0].text.contains("Bob Secret"), "{}", msgs[0].text);
-        assert!(msgs[0].text.contains("2026-04-14"), "{}", msgs[0].text);
-        assert!(msgs[0].text.contains("2026-04-13"), "{}", msgs[0].text);
+        assert!(api.sent_messages.lock().expect("lock").is_empty());
+        let edits = api.edited_messages.lock().expect("lock");
+        assert_eq!(edits.len(), 1);
+        assert!(edits[0].text.contains("Alice"), "{}", edits[0].text);
+        assert!(edits[0].text.contains("Bob Secret"), "{}", edits[0].text);
+        assert!(edits[0].text.contains("2026-04-14"), "{}", edits[0].text);
+        assert!(edits[0].text.contains("2026-04-13"), "{}", edits[0].text);
     }
     let _ = bob;
 }
@@ -4625,7 +4631,7 @@ async fn cross_group_callbacks_reject_foreign_group_and_allow_own_group_and_dm()
     .await
     .expect("dm history");
     assert!(
-        api.sent_messages.lock().expect("lock")[0]
+        api.edited_messages.lock().expect("lock")[0]
             .text
             .contains("Recent Activity")
     );

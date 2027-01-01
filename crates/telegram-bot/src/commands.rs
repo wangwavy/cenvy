@@ -14,13 +14,13 @@ use crate::edit_flow::{
 };
 use crate::formatting::{
     MemberBalanceDisplay, PlanStatusSummary, cadence_label, escape_html, format_billing_card,
-    format_sgd, format_sgd_abs, format_sgd_u64, format_status_text, format_user_mention,
-    parse_sgd_to_cents, truncate_label,
+    format_sgd, format_sgd_abs, format_sgd_u64, format_status_text,
+    format_user_mention_with_username, parse_sgd_to_cents, truncate_label,
 };
 use crate::members::{FLOW_ADD_MEMBER, handle_addmember_command};
 use crate::router::upsert_sender;
 use crate::scheduler::{billing_card_keyboard, enqueue_dm_billing_card};
-use crate::setup_flow::{callback_button, setup_session_key, start_new_plan_flow};
+use crate::setup_flow::{callback_button, edit_or_send, setup_session_key, start_new_plan_flow};
 use crate::telegram_api::{
     EditMessageTextRequest, EphemeralMessageParameters, InlineKeyboardButton, InlineKeyboardMarkup,
     ReplyKeyboardRemove, ReplyMarkup, SendDocumentRequest, SendMessageRequest, SendPhotoRequest,
@@ -88,6 +88,26 @@ pub fn parse_command<'a>(text: &'a str, bot_username: &str) -> Option<(&'a str, 
     }
 
     Some((cmd, rest))
+}
+
+pub(crate) fn is_recognized_command(text: &str, bot_username: &str) -> bool {
+    parse_command(text, bot_username).is_some_and(|(raw_cmd, _)| {
+        matches!(
+            raw_cmd.to_ascii_lowercase().as_str(),
+            "/start"
+                | "/newplan"
+                | "/billnow"
+                | "/status"
+                | "/addmember"
+                | "/credit"
+                | "/editplan"
+                | "/snooze"
+                | "/export"
+                | "/forget"
+                | "/cancel"
+                | "/help"
+        )
+    })
 }
 
 /// Dispatches supported Telegram slash commands.
@@ -763,6 +783,8 @@ async fn build_billing_card_bundle<E: SqlExecutor, A: TelegramApi, I: IdGenerato
     let members = ctx.repo.list_plan_members(&selected.plan.id).await?;
     let entries = ctx.repo.list_ledger_entries(&selected.plan.id).await?;
     let balances = compute_member_balances(&entries)?;
+    let active_ledger_users: BTreeSet<&str> =
+        entries.iter().map(|e| e.member_user_id.as_str()).collect();
     let pending_claims = ctx.repo.list_pending_claims(&selected.plan.id).await?;
     let pending_users: BTreeSet<&str> = pending_claims
         .iter()
@@ -795,15 +817,19 @@ async fn build_billing_card_bundle<E: SqlExecutor, A: TelegramApi, I: IdGenerato
             let display_name = user_rec
                 .map(|u| u.display_name.clone())
                 .unwrap_or_else(|| format!("User {uid}"));
+            let username = user_rec.and_then(|u| u.username.clone());
             let dm_enabled = user_rec.is_some_and(|u| u.dm_enabled);
             let balance_cents = balances.get(&uid).copied().unwrap_or(0);
             let has_pending_claim = pending_users.contains(uid.as_str());
+            let has_ledger_activity = active_ledger_users.contains(uid.as_str());
             let is_paused = paused_users.contains(uid.as_str());
             OwnedMemberDisplay {
                 user_id: uid,
                 display_name,
+                username,
                 balance_cents,
                 has_pending_claim,
+                has_ledger_activity,
                 dm_enabled,
                 is_paused,
             }
@@ -814,8 +840,10 @@ async fn build_billing_card_bundle<E: SqlExecutor, A: TelegramApi, I: IdGenerato
         .map(|row| MemberBalanceDisplay {
             user_id: &row.user_id,
             display_name: &row.display_name,
+            username: row.username.as_deref(),
             balance_cents: row.balance_cents,
             has_pending_claim: row.has_pending_claim,
+            has_ledger_activity: row.has_ledger_activity,
             dm_enabled: row.dm_enabled,
             is_paused: row.is_paused,
         })
@@ -1006,8 +1034,10 @@ pub(crate) async fn execute_billnow_for_plan<E: SqlExecutor, A: TelegramApi, I: 
 struct OwnedMemberDisplay {
     user_id: String,
     display_name: String,
+    username: Option<String>,
     balance_cents: i64,
     has_pending_claim: bool,
+    has_ledger_activity: bool,
     dm_enabled: bool,
     is_paused: bool,
 }
@@ -1016,6 +1046,7 @@ struct PlanStatusInputs {
     user_ids: Vec<String>,
     paused_users: BTreeSet<String>,
     balances: BTreeMap<String, i64>,
+    active_ledger_users: BTreeSet<String>,
     pending_users: BTreeSet<String>,
     pending_count: usize,
     caller_pending_claim_id: Option<String>,
@@ -1044,6 +1075,7 @@ async fn handle_status<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         msg.from.as_ref().map(|u| u.id),
         Some(msg.message_id),
         None,
+        None,
     )
     .await
 }
@@ -1057,6 +1089,7 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
     caller_user_id: Option<i64>,
     reply_to_message_id: Option<i64>,
     callback_query_id: Option<&str>,
+    edit_message_id: Option<i64>,
 ) -> Result<(), BotError> {
     let chat_id_str = chat_id.to_string();
     let caller_id_str = caller_user_id.map(|id| id.to_string());
@@ -1077,23 +1110,32 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
                 target: "new".to_string(),
             },
         )
-        .map(|btn| {
-            ReplyMarkup::InlineKeyboard(InlineKeyboardMarkup {
-                inline_keyboard: vec![vec![btn]],
-            })
+        .map(|btn| InlineKeyboardMarkup {
+            inline_keyboard: vec![vec![btn]],
         });
-        send_private_reply_for_callback(
-            ctx,
-            chat_id,
-            is_private,
-            caller_user_id,
-            callback_query_id,
-            "No active plans yet.",
-            reply_to_message_id,
-            empty_kb,
-            true,
-        )
-        .await?;
+        if let Some(mid) = edit_message_id.filter(|_| is_private) {
+            edit_or_send(
+                ctx,
+                &chat_id_str,
+                mid,
+                "No active plans yet.".to_string(),
+                empty_kb,
+            )
+            .await?;
+        } else {
+            send_private_reply_for_callback(
+                ctx,
+                chat_id,
+                is_private,
+                caller_user_id,
+                callback_query_id,
+                "No active plans yet.",
+                reply_to_message_id,
+                empty_kb.map(ReplyMarkup::InlineKeyboard),
+                true,
+            )
+            .await?;
+        }
         return Ok(());
     }
 
@@ -1129,6 +1171,8 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
         let members = ctx.repo.list_plan_members(&plan_rec.plan.id).await?;
         let entries = ctx.repo.list_ledger_entries(&plan_rec.plan.id).await?;
         let balances = compute_member_balances(&entries)?;
+        let active_ledger_users: BTreeSet<String> =
+            entries.iter().map(|e| e.member_user_id.clone()).collect();
         let pending_claims = ctx.repo.list_pending_claims(&plan_rec.plan.id).await?;
         let pending_count = pending_claims.len();
         let caller_pending_claim_id = caller_id_str.as_deref().and_then(|cid| {
@@ -1190,6 +1234,7 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
             user_ids,
             paused_users,
             balances,
+            active_ledger_users,
             pending_users,
             pending_count,
             caller_pending_claim_id,
@@ -1219,15 +1264,19 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
                 let display_name = user_rec
                     .map(|u| u.display_name.clone())
                     .unwrap_or_else(|| format!("User {uid}"));
+                let username = user_rec.and_then(|u| u.username.clone());
                 let dm_enabled = user_rec.is_some_and(|u| u.dm_enabled);
                 let balance_cents = inputs.balances.get(uid).copied().unwrap_or(0);
                 let has_pending_claim = inputs.pending_users.contains(uid);
+                let has_ledger_activity = inputs.active_ledger_users.contains(uid);
                 let is_paused = inputs.paused_users.contains(uid);
                 OwnedMemberDisplay {
                     user_id: uid.clone(),
                     display_name,
+                    username,
                     balance_cents,
                     has_pending_claim,
+                    has_ledger_activity,
                     dm_enabled,
                     is_paused,
                 }
@@ -1274,8 +1323,10 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
                 .map(|row| MemberBalanceDisplay {
                     user_id: &row.user_id,
                     display_name: &row.display_name,
+                    username: row.username.as_deref(),
                     balance_cents: row.balance_cents,
                     has_pending_claim: row.has_pending_claim,
+                    has_ledger_activity: row.has_ledger_activity,
                     dm_enabled: row.dm_enabled,
                     is_paused: row.is_paused,
                 })
@@ -1328,18 +1379,22 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
         ctx.bot_username,
     );
 
-    send_private_reply_for_callback(
-        ctx,
-        chat_id,
-        is_private,
-        caller_user_id,
-        callback_query_id,
-        &text,
-        reply_to_message_id,
-        Some(ReplyMarkup::InlineKeyboard(keyboard)),
-        true,
-    )
-    .await?;
+    if let Some(mid) = edit_message_id.filter(|_| is_private) {
+        edit_or_send(ctx, &chat_id_str, mid, text, Some(keyboard)).await?;
+    } else {
+        send_private_reply_for_callback(
+            ctx,
+            chat_id,
+            is_private,
+            caller_user_id,
+            callback_query_id,
+            &text,
+            reply_to_message_id,
+            Some(ReplyMarkup::InlineKeyboard(keyboard)),
+            true,
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -1816,7 +1871,11 @@ async fn handle_credit<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     let balances = compute_member_balances(&entries)?;
     let new_balance = balances.get(&target_id_str).copied().unwrap_or(0);
     let balance_summary = format_balance_summary(new_balance);
-    let mention = format_user_mention(&target_id_str, &target_name);
+    let mention = format_user_mention_with_username(
+        &target_id_str,
+        &target_name,
+        target_user.username.as_deref(),
+    );
 
     // Global confirmation visible to the whole group (host & credited member both see the update).
     send_html(
@@ -1848,10 +1907,12 @@ async fn handle_editplan<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         caller.id,
         Some(msg.message_id),
         None,
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_editplan_view<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     chat_id: i64,
@@ -1859,6 +1920,7 @@ pub(crate) async fn send_editplan_view<E: SqlExecutor, A: TelegramApi, I: IdGene
     caller_user_id: i64,
     reply_to_message_id: Option<i64>,
     callback_query_id: Option<&str>,
+    edit_message_id: Option<i64>,
 ) -> Result<(), BotError> {
     let chat_id_str = chat_id.to_string();
     let caller_id_str = caller_user_id.to_string();
@@ -1880,18 +1942,22 @@ pub(crate) async fn send_editplan_view<E: SqlExecutor, A: TelegramApi, I: IdGene
         } else {
             "Only the plan host can edit plans."
         };
-        send_private_reply_for_callback(
-            ctx,
-            chat_id,
-            is_private,
-            Some(caller_user_id),
-            callback_query_id,
-            text,
-            reply_to_message_id,
-            None,
-            true,
-        )
-        .await?;
+        if let Some(mid) = edit_message_id.filter(|_| is_private) {
+            edit_or_send(ctx, &chat_id_str, mid, text.to_string(), None).await?;
+        } else {
+            send_private_reply_for_callback(
+                ctx,
+                chat_id,
+                is_private,
+                Some(caller_user_id),
+                callback_query_id,
+                text,
+                reply_to_message_id,
+                None,
+                true,
+            )
+            .await?;
+        }
         return Ok(());
     }
 
@@ -1900,18 +1966,22 @@ pub(crate) async fn send_editplan_view<E: SqlExecutor, A: TelegramApi, I: IdGene
         let members = ctx.repo.list_plan_members(&single.plan.id).await?;
         let text = render_edit_plan_menu(single, &members);
         let kb = build_single_plan_edit_keyboard(single, ctx.bot_username);
-        send_private_reply_for_callback(
-            ctx,
-            chat_id,
-            is_private,
-            Some(caller_user_id),
-            callback_query_id,
-            &text,
-            reply_to_message_id,
-            Some(ReplyMarkup::InlineKeyboard(kb)),
-            true,
-        )
-        .await?;
+        if let Some(mid) = edit_message_id.filter(|_| is_private) {
+            edit_or_send(ctx, &chat_id_str, mid, text, Some(kb)).await?;
+        } else {
+            send_private_reply_for_callback(
+                ctx,
+                chat_id,
+                is_private,
+                Some(caller_user_id),
+                callback_query_id,
+                &text,
+                reply_to_message_id,
+                Some(ReplyMarkup::InlineKeyboard(kb)),
+                true,
+            )
+            .await?;
+        }
         return Ok(());
     }
 
@@ -1932,18 +2002,22 @@ pub(crate) async fn send_editplan_view<E: SqlExecutor, A: TelegramApi, I: IdGene
     }
 
     let kb = build_edit_plan_keyboard(&hosted, ctx.bot_username);
-    send_private_reply_for_callback(
-        ctx,
-        chat_id,
-        is_private,
-        Some(caller_user_id),
-        callback_query_id,
-        &lines.join("\n"),
-        reply_to_message_id,
-        Some(ReplyMarkup::InlineKeyboard(kb)),
-        true,
-    )
-    .await?;
+    if let Some(mid) = edit_message_id.filter(|_| is_private) {
+        edit_or_send(ctx, &chat_id_str, mid, lines.join("\n"), Some(kb)).await?;
+    } else {
+        send_private_reply_for_callback(
+            ctx,
+            chat_id,
+            is_private,
+            Some(caller_user_id),
+            callback_query_id,
+            &lines.join("\n"),
+            reply_to_message_id,
+            Some(ReplyMarkup::InlineKeyboard(kb)),
+            true,
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -2269,10 +2343,12 @@ async fn handle_help<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         msg.from.as_ref().map(|u| u.id),
         Some(msg.message_id),
         None,
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_help_view<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     chat_id: i64,
@@ -2280,6 +2356,7 @@ pub(crate) async fn send_help_view<E: SqlExecutor, A: TelegramApi, I: IdGenerato
     caller_user_id: Option<i64>,
     reply_to_message_id: Option<i64>,
     callback_query_id: Option<&str>,
+    edit_message_id: Option<i64>,
 ) -> Result<(), BotError> {
     let mut row = Vec::new();
     if let Some(btn) = callback_button(
@@ -2303,19 +2380,10 @@ pub(crate) async fn send_help_view<E: SqlExecutor, A: TelegramApi, I: IdGenerato
     ) {
         row.push(btn);
     }
-    let reply_markup = (!row.is_empty()).then(|| {
-        ReplyMarkup::InlineKeyboard(InlineKeyboardMarkup {
-            inline_keyboard: vec![row],
-        })
+    let kb = (!row.is_empty()).then(|| InlineKeyboardMarkup {
+        inline_keyboard: vec![row],
     });
-
-    send_private_reply_for_callback(
-        ctx,
-        chat_id,
-        is_private,
-        caller_user_id,
-        callback_query_id,
-        "<b>Commands</b>\n\
+    let help_text = "<b>Commands</b>\n\
          /newplan — create a plan (DM or group)\n\
          /billnow — bill this cycle now (host)\n\
          /status — balances &amp; PayNow QR\n\
@@ -2325,12 +2393,24 @@ pub(crate) async fn send_help_view<E: SqlExecutor, A: TelegramApi, I: IdGenerato
          /credit &lt;amt&gt; — log prepayment (reply, host)\n\
          /export — group CSV\n\
          /forget — erase your data\n\
-         /cancel — stop setup",
-        reply_to_message_id,
-        reply_markup,
-        true,
-    )
-    .await?;
+         /cancel — stop setup";
+
+    if let Some(mid) = edit_message_id.filter(|_| is_private) {
+        edit_or_send(ctx, &chat_id.to_string(), mid, help_text.to_string(), kb).await?;
+    } else {
+        send_private_reply_for_callback(
+            ctx,
+            chat_id,
+            is_private,
+            caller_user_id,
+            callback_query_id,
+            help_text,
+            reply_to_message_id,
+            kb.map(ReplyMarkup::InlineKeyboard),
+            true,
+        )
+        .await?;
+    }
     Ok(())
 }
 

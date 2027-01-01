@@ -19,8 +19,8 @@ use crate::formatting::{
 };
 use crate::setup_flow::{
     MAX_PLAN_NAME_CHARS, SETUP_SESSION_TTL_SECS, answer_callback, callback_button,
-    edit_or_send_private, initial_next_bill_date, message_id_opt, parse_cadence_value,
-    send_force_reply_prompt, setup_session_key,
+    dm_edit_message_id, edit_or_send, edit_or_send_private, initial_next_bill_date, message_id_opt,
+    parse_cadence_value, send_force_reply_prompt, setup_session_key,
 };
 use crate::telegram_api::{
     InlineKeyboardButton, InlineKeyboardMarkup, ReplyMarkup, TelegramApi, TelegramCallbackQuery,
@@ -348,40 +348,44 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
             let members = ctx.repo.list_plan_members(plan_id).await?;
             let text = render_edit_plan_menu(&plan_record, &members);
             let kb = build_single_plan_edit_keyboard(&plan_record, ctx.bot_username);
-            let replace_in_place = msg.text.as_deref().is_some_and(|t| {
-                t.contains("Edit Plan")
-                    || t.contains("Cadence for ")
-                    || t.contains("Split Seats for ")
-                    || t.contains("Archive ")
-                    || t.contains(" paused.")
-                    || t.contains(" resumed.")
-                    || t.contains(" archived.")
-            });
-            if replace_in_place {
-                edit_or_send_private(
-                    ctx,
-                    chat_id,
-                    is_private,
-                    query.from.id,
-                    Some(&query.id),
-                    msg.message_id,
-                    text,
-                    Some(kb),
-                )
-                .await?;
+            if let Some(mid) = dm_edit_message_id(msg) {
+                edit_or_send(ctx, &chat_id_str, mid, text, Some(kb)).await?;
             } else {
-                send_private_reply_for_callback(
-                    ctx,
-                    chat_id,
-                    is_private,
-                    Some(query.from.id),
-                    Some(&query.id),
-                    &text,
-                    None,
-                    Some(ReplyMarkup::InlineKeyboard(kb)),
-                    true,
-                )
-                .await?;
+                let replace_in_place = msg.text.as_deref().is_some_and(|t| {
+                    t.contains("Edit Plan")
+                        || t.contains("Cadence for ")
+                        || t.contains("Split Seats for ")
+                        || t.contains("Archive ")
+                        || t.contains(" paused.")
+                        || t.contains(" resumed.")
+                        || t.contains(" archived.")
+                });
+                if replace_in_place {
+                    edit_or_send_private(
+                        ctx,
+                        chat_id,
+                        is_private,
+                        query.from.id,
+                        Some(&query.id),
+                        msg.message_id,
+                        text,
+                        Some(kb),
+                    )
+                    .await?;
+                } else {
+                    send_private_reply_for_callback(
+                        ctx,
+                        chat_id,
+                        is_private,
+                        Some(query.from.id),
+                        Some(&query.id),
+                        &text,
+                        None,
+                        Some(ReplyMarkup::InlineKeyboard(kb)),
+                        true,
+                    )
+                    .await?;
+                }
             }
             answer_callback(ctx, &query.id, "Edit plan", false, answered).await?;
         }

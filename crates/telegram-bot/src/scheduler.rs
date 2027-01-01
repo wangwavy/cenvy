@@ -56,8 +56,10 @@ pub struct TickStats {
 struct OwnedMemberBalance {
     user_id: String,
     display_name: String,
+    username: Option<String>,
     balance_cents: i64,
     has_pending_claim: bool,
+    has_ledger_activity: bool,
     is_paused: bool,
 }
 
@@ -164,21 +166,32 @@ async fn enqueue_due_cycles<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
 
         let entries = ctx.repo.list_ledger_entries(&plan_rec.plan.id).await?;
         let balances = compute_member_balances(&entries)?;
+        let active_ledger_users: BTreeSet<&str> =
+            entries.iter().map(|e| e.member_user_id.as_str()).collect();
         let pending_claims = ctx.repo.list_pending_claims(&plan_rec.plan.id).await?;
         let pending_users: BTreeSet<&str> = pending_claims
             .iter()
             .map(|c| c.member_user_id.as_str())
             .collect();
 
-        let owned_rows =
-            build_member_display_rows(ctx, &members, &balances, &pending_users, user_cache).await?;
+        let owned_rows = build_member_display_rows(
+            ctx,
+            &members,
+            &balances,
+            &active_ledger_users,
+            &pending_users,
+            user_cache,
+        )
+        .await?;
         let display_rows: Vec<MemberBalanceDisplay<'_>> = owned_rows
             .iter()
             .map(|row| MemberBalanceDisplay {
                 user_id: &row.user_id,
                 display_name: &row.display_name,
+                username: row.username.as_deref(),
                 balance_cents: row.balance_cents,
                 has_pending_claim: row.has_pending_claim,
+                has_ledger_activity: row.has_ledger_activity,
                 dm_enabled: false,
                 is_paused: row.is_paused,
             })
@@ -548,6 +561,7 @@ async fn build_member_display_rows<E: SqlExecutor, A: TelegramApi, I: IdGenerato
     ctx: &BotContext<'_, E, A, I>,
     members: &[ledger_core::PlanMember],
     balances: &BTreeMap<String, i64>,
+    active_ledger_users: &BTreeSet<&str>,
     pending_users: &BTreeSet<&str>,
     user_cache: &mut BTreeMap<String, Option<UserRecord>>,
 ) -> Result<Vec<OwnedMemberBalance>, BotError> {
@@ -572,19 +586,22 @@ async fn build_member_display_rows<E: SqlExecutor, A: TelegramApi, I: IdGenerato
 
     let mut rows = Vec::with_capacity(user_ids.len());
     for uid in user_ids {
-        let display_name = user_cache
-            .get(&uid)
-            .and_then(|u| u.as_ref())
+        let user_rec = user_cache.get(&uid).and_then(|u| u.as_ref());
+        let display_name = user_rec
             .map(|u| u.display_name.clone())
             .unwrap_or_else(|| format!("User {uid}"));
+        let username = user_rec.and_then(|u| u.username.clone());
         let balance_cents = balances.get(&uid).copied().unwrap_or(0);
         let has_pending_claim = pending_users.contains(uid.as_str());
+        let has_ledger_activity = active_ledger_users.contains(uid.as_str());
         let is_paused = paused_users.contains(uid.as_str());
         rows.push(OwnedMemberBalance {
             user_id: uid,
             display_name,
+            username,
             balance_cents,
             has_pending_claim,
+            has_ledger_activity,
             is_paused,
         });
     }

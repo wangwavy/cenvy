@@ -9,8 +9,10 @@ const MAX_PARSE_SGD_CENTS: u64 = 99_999_999;
 pub struct MemberBalanceDisplay<'a> {
     pub user_id: &'a str,
     pub display_name: &'a str,
+    pub username: Option<&'a str>,
     pub balance_cents: i64,
     pub has_pending_claim: bool,
+    pub has_ledger_activity: bool,
     pub dm_enabled: bool,
     pub is_paused: bool,
 }
@@ -138,6 +140,25 @@ pub(crate) fn format_user_mention(user_id: &str, display_name: &str) -> String {
     )
 }
 
+pub(crate) fn format_user_mention_with_username(
+    user_id: &str,
+    display_name: &str,
+    username: Option<&str>,
+) -> String {
+    if let Some(clean_username) = username
+        .map(|u| u.trim().trim_start_matches('@'))
+        .filter(|u| !u.is_empty() && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    {
+        format!(
+            r#"<a href="https://t.me/{}">{}</a>"#,
+            escape_html(clean_username),
+            escape_html(display_name)
+        )
+    } else {
+        format_user_mention(user_id, display_name)
+    }
+}
+
 pub(crate) fn truncate_label(s: &str, max_chars: usize) -> String {
     let count = s.chars().count();
     if count <= max_chars {
@@ -171,8 +192,14 @@ fn append_member_balance_line(
     member: &MemberBalanceDisplay<'_>,
     host_user_id_for_dm_badge: Option<&str>,
 ) {
-    let mention = format_user_mention(member.user_id, member.display_name);
+    let mention =
+        format_user_mention_with_username(member.user_id, member.display_name, member.username);
     let paused_tag = if member.is_paused { " ⏸" } else { "" };
+    if host_user_id_for_dm_badge == Some(member.user_id) {
+        let _ = writeln!(out, "• {mention}: host{paused_tag}");
+        return;
+    }
+
     let pending_tag = if member.has_pending_claim { " ⏳" } else { "" };
     let dm_tag = match host_user_id_for_dm_badge {
         Some(host_id) if member.user_id != host_id => {
@@ -196,6 +223,11 @@ fn append_member_balance_line(
             out,
             "• {mention}: credit <b>{}</b>{paused_tag}{pending_tag}{dm_tag}",
             format_sgd_abs(member.balance_cents)
+        );
+    } else if !member.has_ledger_activity {
+        let _ = writeln!(
+            out,
+            "• {mention}: not billed yet{paused_tag}{pending_tag}{dm_tag}"
         );
     } else {
         let _ = writeln!(out, "• {mention}: settled{paused_tag}{pending_tag}{dm_tag}");
@@ -347,4 +379,37 @@ pub fn format_status_text(plans: &[PlanStatusSummary<'_>]) -> String {
     }
 
     out.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_user_mention_with_username_uses_t_me_links_and_falls_back_cleanly() {
+        assert_eq!(
+            format_user_mention_with_username("1001", "Alice <1>", Some("alice_sg")),
+            r#"<a href="https://t.me/alice_sg">Alice &lt;1&gt;</a>"#
+        );
+        assert_eq!(
+            format_user_mention_with_username("1002", "Bob & Co", Some("  @Bob_99  ")),
+            r#"<a href="https://t.me/Bob_99">Bob &amp; Co</a>"#
+        );
+        for invalid in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("@@@"),
+            Some("bad name"),
+            Some("foo/bar"),
+            Some("bad-dash"),
+            Some("x\"y"),
+        ] {
+            assert_eq!(
+                format_user_mention_with_username("1003", "Cara", invalid),
+                r#"<a href="tg://user?id=1003">Cara</a>"#,
+                "expected fallback for {invalid:?}"
+            );
+        }
+    }
 }

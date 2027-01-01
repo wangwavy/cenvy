@@ -20,16 +20,16 @@ use crate::context::{BotContext, BotError, IdGenerator};
 use crate::edit_flow::handle_edit_callback_with_answered;
 use crate::formatting::{
     ReminderMember, escape_html, format_reminder_text, format_sgd, format_sgd_abs, format_sgd_u64,
-    format_user_mention, parse_sgd_to_cents, truncate_label,
+    format_user_mention, format_user_mention_with_username, parse_sgd_to_cents, truncate_label,
 };
 use crate::members::{handle_leave_plan_callback, handle_member_action_callback};
 use crate::proof_flow::{clear_proof_session_for_claim, handle_attach_proof_callback};
 use crate::router::upsert_sender;
 use crate::scheduler::reminder_keyboard;
 use crate::setup_flow::{
-    SETUP_SESSION_TTL_SECS, callback_button, edit_or_send, edit_or_send_private,
-    handle_setup_callback_with_answered, matches_group_prompt, message_id_opt,
-    send_force_reply_prompt, setup_session_key, start_new_plan_for_user,
+    SETUP_SESSION_TTL_SECS, callback_button, dm_edit_message_id, edit_or_send,
+    edit_or_send_private, handle_setup_callback_with_answered, matches_group_prompt,
+    message_id_opt, send_force_reply_prompt, setup_session_key, start_new_plan_for_user,
 };
 use crate::telegram_api::{
     AnswerCallbackQueryRequest, EphemeralMessageParameters, InlineKeyboardButton,
@@ -411,7 +411,8 @@ pub async fn handle_callback_query<E: SqlExecutor, A: TelegramApi, I: IdGenerato
             handle_bulk_confirm_step2(cq, ctx, &plan_id, &mut answered).await
         }
         CallbackAction::PendingClaims { plan_id } => {
-            handle_pending_claims(cq, ctx, &plan_id, &mut answered).await
+            let edit_mid = cq.message.as_ref().and_then(dm_edit_message_id);
+            handle_pending_claims(cq, ctx, &plan_id, edit_mid, &mut answered).await
         }
         CallbackAction::MemberAction {
             plan_id,
@@ -438,7 +439,8 @@ pub async fn handle_callback_query<E: SqlExecutor, A: TelegramApi, I: IdGenerato
             handle_billnow_callback(cq, ctx, &plan_id, true, &mut answered).await
         }
         CallbackAction::History { plan_id } => {
-            handle_history_callback(cq, ctx, &plan_id, &mut answered).await
+            let edit_mid = cq.message.as_ref().and_then(dm_edit_message_id);
+            handle_history_callback(cq, ctx, &plan_id, edit_mid, &mut answered).await
         }
         CallbackAction::RemindNow { plan_id } => {
             handle_remind_now_callback(cq, ctx, &plan_id, &mut answered).await
@@ -1600,6 +1602,7 @@ async fn handle_pending_claims<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     cq: &TelegramCallbackQuery,
     ctx: &BotContext<'_, E, A, I>,
     plan_id: &str,
+    edit_message_id: Option<i64>,
     answered: &mut bool,
 ) -> Result<(), BotError> {
     let Some(plan_record) = ctx.repo.get_plan(plan_id).await? else {
@@ -1653,11 +1656,15 @@ async fn handle_pending_claims<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         let mut rows = Vec::new();
 
         for (idx, claim) in pending.iter().enumerate() {
-            let name = users_by_id
-                .get(&claim.member_user_id)
+            let user_rec = users_by_id.get(&claim.member_user_id);
+            let name = user_rec
                 .map(|u| u.display_name.clone())
                 .unwrap_or_else(|| format!("User {}", claim.member_user_id));
-            let mention = format_user_mention(&claim.member_user_id, &name);
+            let mention = format_user_mention_with_username(
+                &claim.member_user_id,
+                &name,
+                user_rec.and_then(|u| u.username.as_deref()),
+            );
             let amt = format_sgd_u64(claim.amount_cents);
             let proof_badge = if claim.proof_file_id.is_some() {
                 " · 📸 proof"
@@ -1730,7 +1737,9 @@ async fn handle_pending_claims<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         None => (cq.from.id, true, 0, false),
     };
 
-    if replace_in_place {
+    if let Some(mid) = edit_message_id.filter(|_| tap_is_private) {
+        edit_or_send(ctx, &tap_chat_id.to_string(), mid, text, Some(kb)).await?;
+    } else if replace_in_place {
         edit_or_send_private(
             ctx,
             tap_chat_id,
@@ -2260,6 +2269,7 @@ async fn handle_nav<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
 
     let chat_id = msg.chat.id;
     let is_private = msg.chat.chat_type == "private";
+    let edit_mid = dm_edit_message_id(msg);
 
     match target {
         "new" => {
@@ -2283,6 +2293,7 @@ async fn handle_nav<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 Some(cq.from.id),
                 None,
                 Some(&cq.id),
+                edit_mid,
             )
             .await?;
             answer_callback(ctx, &cq.id, "Loading plans...", false, answered).await
@@ -2295,12 +2306,22 @@ async fn handle_nav<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 Some(cq.from.id),
                 None,
                 Some(&cq.id),
+                edit_mid,
             )
             .await?;
             answer_callback(ctx, &cq.id, "Help", false, answered).await
         }
         "edit" => {
-            send_editplan_view(ctx, chat_id, is_private, cq.from.id, None, Some(&cq.id)).await?;
+            send_editplan_view(
+                ctx,
+                chat_id,
+                is_private,
+                cq.from.id,
+                None,
+                Some(&cq.id),
+                edit_mid,
+            )
+            .await?;
             answer_callback(ctx, &cq.id, "Edit plan", false, answered).await
         }
         "cancel" => {
@@ -2428,6 +2449,7 @@ async fn handle_history_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
     cq: &TelegramCallbackQuery,
     ctx: &BotContext<'_, E, A, I>,
     plan_id: &str,
+    edit_message_id: Option<i64>,
     answered: &mut bool,
 ) -> Result<(), BotError> {
     let Some(plan_record) = ctx.repo.get_plan(plan_id).await? else {
@@ -2519,18 +2541,38 @@ async fn handle_history_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
         Some(m) => (m.chat.id, m.chat.chat_type == "private"),
         None => (cq.from.id, true),
     };
-    send_private_reply_for_callback(
-        ctx,
-        tap_chat_id,
-        tap_is_private,
-        Some(cq.from.id),
-        Some(&cq.id),
-        &lines.join("\n"),
-        None,
-        None,
-        true,
+    let back_kb = callback_button(
+        "📊 My Plans",
+        &CallbackAction::Nav {
+            target: "status".to_string(),
+        },
     )
-    .await?;
+    .map(|btn| InlineKeyboardMarkup {
+        inline_keyboard: vec![vec![btn]],
+    });
+    if let Some(mid) = edit_message_id.filter(|_| tap_is_private) {
+        edit_or_send(
+            ctx,
+            &tap_chat_id.to_string(),
+            mid,
+            lines.join("\n"),
+            back_kb,
+        )
+        .await?;
+    } else {
+        send_private_reply_for_callback(
+            ctx,
+            tap_chat_id,
+            tap_is_private,
+            Some(cq.from.id),
+            Some(&cq.id),
+            &lines.join("\n"),
+            None,
+            back_kb.map(ReplyMarkup::InlineKeyboard),
+            true,
+        )
+        .await?;
+    }
     answer_callback(ctx, &cq.id, "Recent activity", false, answered).await
 }
 

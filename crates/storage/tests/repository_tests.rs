@@ -2045,3 +2045,103 @@ async fn mark_member_paid_atomic_prevents_double_settlement_and_cancels_pending_
         1
     );
 }
+
+#[tokio::test]
+async fn backfill_chat_title_updates_null_and_renamed_titles_idempotently() {
+    let repo = setup_repo().await;
+
+    let make_plan = |id: &str, chat_id: &str, title: Option<&str>| CreatePlanInput {
+        id: id.to_owned(),
+        chat_id: chat_id.to_owned(),
+        chat_title: title.map(str::to_owned),
+        name: format!("Plan {id}"),
+        host_user_id: "host_1".to_owned(),
+        proxy: PayNowProxy::parse("91234567").expect("valid proxy"),
+        total_cents: 1200,
+        cadence: Cadence::Monthly,
+        anchor_day: 1,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        split_seats: None,
+        reminder_days: vec![3, 7],
+        next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
+        now_iso: "2026-04-01T00:00:00Z".to_owned(),
+    };
+
+    repo.create_plan(&make_plan("pln_bf_1", "-100500", None))
+        .await
+        .expect("create null-title plan");
+    repo.create_plan(&make_plan("pln_bf_2", "-100500", Some("Old Name")))
+        .await
+        .expect("create old-title plan");
+    repo.create_plan(&make_plan("pln_bf_other", "-100600", None))
+        .await
+        .expect("create other-group plan");
+
+    // Blank / whitespace-only title is a clean no-op.
+    assert_eq!(
+        repo.backfill_chat_title("-100500", "   ", "2026-04-02T00:00:00Z")
+            .await
+            .expect("blank title noop"),
+        0
+    );
+
+    // Backfills NULL and outdated titles for target chat only.
+    assert_eq!(
+        repo.backfill_chat_title("-100500", "  SG Flatmates  ", "2026-04-02T00:00:00Z")
+            .await
+            .expect("backfill target group"),
+        2
+    );
+    assert_eq!(
+        repo.get_plan("pln_bf_1")
+            .await
+            .expect("get 1")
+            .expect("exists")
+            .chat_title
+            .as_deref(),
+        Some("SG Flatmates")
+    );
+    assert_eq!(
+        repo.get_plan("pln_bf_2")
+            .await
+            .expect("get 2")
+            .expect("exists")
+            .chat_title
+            .as_deref(),
+        Some("SG Flatmates")
+    );
+    assert_eq!(
+        repo.get_plan("pln_bf_other")
+            .await
+            .expect("get other")
+            .expect("exists")
+            .chat_title,
+        None
+    );
+
+    // Repeat call with identical title is idempotent (0 rows updated).
+    assert_eq!(
+        repo.backfill_chat_title("-100500", "SG Flatmates", "2026-04-03T00:00:00Z")
+            .await
+            .expect("idempotent repeat"),
+        0
+    );
+
+    // Renamed group updates both plans.
+    assert_eq!(
+        repo.backfill_chat_title("-100500", "SG Flatmates 2027", "2026-04-04T00:00:00Z")
+            .await
+            .expect("rename group"),
+        2
+    );
+    assert_eq!(
+        repo.get_plan("pln_bf_1")
+            .await
+            .expect("get 1")
+            .expect("exists")
+            .chat_title
+            .as_deref(),
+        Some("SG Flatmates 2027")
+    );
+}

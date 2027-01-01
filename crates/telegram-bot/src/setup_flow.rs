@@ -15,12 +15,14 @@ use crate::edit_flow::{
 use crate::formatting::{
     cadence_label, escape_html, format_sgd_u64, format_user_mention, parse_sgd_to_cents,
 };
-use crate::members::{FLOW_ADD_MEMBER, FLOW_MEMBER_CREDIT, handle_member_text_reply_with_record};
+use crate::members::{
+    FLOW_ADD_MEMBER, FLOW_MEMBER_CHARGE, FLOW_MEMBER_CREDIT, handle_member_text_reply_with_record,
+};
 use crate::router::upsert_sender;
 use crate::telegram_api::{
     AnswerCallbackQueryRequest, EditMessageTextRequest, ForceReply, InlineKeyboardButton,
-    InlineKeyboardMarkup, ReplyMarkup, SendMessageRequest, TelegramApi, TelegramCallbackQuery,
-    TelegramMessage, TelegramUser,
+    InlineKeyboardMarkup, ReplyMarkup, SendMessageRequest, TelegramApi, TelegramApiError,
+    TelegramCallbackQuery, TelegramMessage, TelegramUser,
 };
 
 /// TTL (15 minutes) for interactive `/newplan` and `/editplan` sessions.
@@ -171,7 +173,7 @@ pub async fn handle_setup_text_reply<E: SqlExecutor, A: TelegramApi, I: IdGenera
             upsert_sender(ctx, from).await?;
             handle_editplan_text_step(ctx, msg, from.id, &key, edit_session, text).await
         }
-        FLOW_ADD_MEMBER | FLOW_MEMBER_CREDIT => {
+        FLOW_ADD_MEMBER | FLOW_MEMBER_CREDIT | FLOW_MEMBER_CHARGE => {
             handle_member_text_reply_with_record(ctx, msg, from, &key, &record, text).await
         }
         FLOW_CONFIRM_CUSTOM_AMT => {
@@ -738,6 +740,17 @@ pub(crate) async fn send_force_reply_prompt<E: SqlExecutor, A: TelegramApi, I: I
     Ok(sent)
 }
 
+pub(crate) fn dm_edit_message_id(msg: &TelegramMessage) -> Option<i64> {
+    (msg.chat.chat_type == "private" && msg.message_id > 0 && msg.photo.is_empty())
+        .then_some(msg.message_id)
+}
+
+fn is_message_not_modified(err: &TelegramApiError) -> bool {
+    err.description
+        .to_ascii_lowercase()
+        .contains("message is not modified")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn edit_or_send_private<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
@@ -750,7 +763,7 @@ pub(crate) async fn edit_or_send_private<E: SqlExecutor, A: TelegramApi, I: IdGe
     reply_markup: Option<InlineKeyboardMarkup>,
 ) -> Result<(), BotError> {
     if message_id > 0 {
-        let edit_res = ctx
+        match ctx
             .api
             .edit_message_text(EditMessageTextRequest {
                 chat_id: chat_id.to_string(),
@@ -759,10 +772,11 @@ pub(crate) async fn edit_or_send_private<E: SqlExecutor, A: TelegramApi, I: IdGe
                 parse_mode: Some("HTML"),
                 reply_markup: reply_markup.clone(),
             })
-            .await;
-
-        if edit_res.is_ok() {
-            return Ok(());
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(ref err) if is_message_not_modified(err) => return Ok(()),
+            Err(_) => {}
         }
     }
 
@@ -800,20 +814,23 @@ pub(crate) async fn edit_or_send<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
         })
         .await;
 
-    if edit_res.is_err() {
-        ctx.api
-            .send_message(SendMessageRequest {
-                chat_id: Some(chat_id.to_owned()),
-                text,
-                parse_mode: Some("HTML"),
-                reply_to_message_id: None,
-                reply_markup: reply_markup.map(ReplyMarkup::InlineKeyboard),
-                ephemeral: None,
-            })
-            .await?;
+    match edit_res {
+        Ok(_) => Ok(()),
+        Err(ref err) if is_message_not_modified(err) => Ok(()),
+        Err(_) => {
+            ctx.api
+                .send_message(SendMessageRequest {
+                    chat_id: Some(chat_id.to_owned()),
+                    text,
+                    parse_mode: Some("HTML"),
+                    reply_to_message_id: None,
+                    reply_markup: reply_markup.map(ReplyMarkup::InlineKeyboard),
+                    ephemeral: None,
+                })
+                .await?;
+            Ok(())
+        }
     }
-
-    Ok(())
 }
 
 async fn save_newplan_session<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(

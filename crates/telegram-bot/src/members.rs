@@ -17,12 +17,13 @@ use crate::commands::{
 use crate::context::{BotContext, BotError, IdGenerator};
 use crate::formatting::{
     escape_html, format_sgd, format_sgd_abs, format_sgd_u64, format_user_mention,
-    parse_sgd_to_cents, truncate_label,
+    format_user_mention_with_username, parse_sgd_to_cents, truncate_label,
 };
 use crate::router::upsert_sender;
 use crate::setup_flow::{
-    SETUP_SESSION_TTL_SECS, answer_callback, callback_button, edit_or_send_private,
-    matches_group_prompt, message_id_opt, send_force_reply_prompt, setup_session_key,
+    SETUP_SESSION_TTL_SECS, answer_callback, callback_button, dm_edit_message_id, edit_or_send,
+    edit_or_send_private, matches_group_prompt, message_id_opt, send_force_reply_prompt,
+    setup_session_key,
 };
 use crate::telegram_api::{
     InlineKeyboardMarkup, KeyboardButton, KeyboardButtonRequestUsers, ReplyKeyboardMarkup,
@@ -32,6 +33,7 @@ use crate::telegram_api::{
 
 pub(crate) const FLOW_ADD_MEMBER: &str = "add_member";
 pub(crate) const FLOW_MEMBER_CREDIT: &str = "member_credit";
+pub(crate) const FLOW_MEMBER_CHARGE: &str = "member_charge";
 
 const MAX_MEMBER_LIST_BUTTONS: usize = 12;
 
@@ -275,34 +277,38 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
     match action {
         "list" => {
             let (text, kb) = render_members_list(ctx, &plan_record).await?;
-            let replace_in_place = msg.text.as_deref().is_some_and(|t| {
-                t.contains("👥 Members") || t.contains("Edit Plan") || t.starts_with("👤 ")
-            });
-            if replace_in_place {
-                edit_or_send_private(
-                    ctx,
-                    chat_id,
-                    is_private,
-                    cq.from.id,
-                    Some(&cq.id),
-                    msg.message_id,
-                    text,
-                    Some(kb),
-                )
-                .await?;
+            if let Some(mid) = dm_edit_message_id(msg) {
+                edit_or_send(ctx, &chat_id_str, mid, text, Some(kb)).await?;
             } else {
-                send_private_reply_for_callback(
-                    ctx,
-                    chat_id,
-                    is_private,
-                    Some(cq.from.id),
-                    Some(&cq.id),
-                    &text,
-                    None,
-                    Some(ReplyMarkup::InlineKeyboard(kb)),
-                    true,
-                )
-                .await?;
+                let replace_in_place = msg.text.as_deref().is_some_and(|t| {
+                    t.contains("👥 Members") || t.contains("Edit Plan") || t.starts_with("👤 ")
+                });
+                if replace_in_place {
+                    edit_or_send_private(
+                        ctx,
+                        chat_id,
+                        is_private,
+                        cq.from.id,
+                        Some(&cq.id),
+                        msg.message_id,
+                        text,
+                        Some(kb),
+                    )
+                    .await?;
+                } else {
+                    send_private_reply_for_callback(
+                        ctx,
+                        chat_id,
+                        is_private,
+                        Some(cq.from.id),
+                        Some(&cq.id),
+                        &text,
+                        None,
+                        Some(ReplyMarkup::InlineKeyboard(kb)),
+                        true,
+                    )
+                    .await?;
+                }
             }
             answer_callback(ctx, &cq.id, "Members", false, answered).await?;
         }
@@ -312,17 +318,26 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
                 answer_callback(ctx, &cq.id, "Member not found.", true, answered).await?;
                 return Ok(());
             };
-            edit_or_send_private(
-                ctx,
-                chat_id,
-                is_private,
-                cq.from.id,
-                Some(&cq.id),
-                msg.message_id,
-                text,
-                Some(kb),
-            )
-            .await?;
+            if let Some(mid) = dm_edit_message_id(msg) {
+                edit_or_send(ctx, &chat_id_str, mid, text, Some(kb)).await?;
+            } else {
+                let edit_mid = if msg.photo.is_empty() {
+                    msg.message_id
+                } else {
+                    0
+                };
+                edit_or_send_private(
+                    ctx,
+                    chat_id,
+                    is_private,
+                    cq.from.id,
+                    Some(&cq.id),
+                    edit_mid,
+                    text,
+                    Some(kb),
+                )
+                .await?;
+            }
             answer_callback(ctx, &cq.id, "Member details", false, answered).await?;
         }
         "mp" => {
@@ -371,17 +386,21 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
             if let Some((text, kb)) =
                 render_single_member_view(ctx, &plan_record, target_uid).await?
             {
-                edit_or_send_private(
-                    ctx,
-                    chat_id,
-                    is_private,
-                    cq.from.id,
-                    Some(&cq.id),
-                    msg.message_id,
-                    text,
-                    Some(kb),
-                )
-                .await?;
+                if let Some(mid) = dm_edit_message_id(msg) {
+                    edit_or_send(ctx, &chat_id_str, mid, text, Some(kb)).await?;
+                } else {
+                    edit_or_send_private(
+                        ctx,
+                        chat_id,
+                        is_private,
+                        cq.from.id,
+                        Some(&cq.id),
+                        msg.message_id,
+                        text,
+                        Some(kb),
+                    )
+                    .await?;
+                }
             }
             answer_callback(
                 ctx,
@@ -389,6 +408,119 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
                 &format!("Marked {} paid!", format_sgd(bal)),
                 false,
                 answered,
+            )
+            .await?;
+        }
+        "cs" => {
+            if target_uid == plan_record.plan.host_user_id {
+                answer_callback(ctx, &cq.id, "You can't charge yourself.", true, answered).await?;
+                return Ok(());
+            }
+            if !is_member_associated_with_plan(ctx, plan_id, target_uid).await? {
+                answer_callback(ctx, &cq.id, "Member not found.", true, answered).await?;
+                return Ok(());
+            }
+            let members = ctx.repo.list_plan_members(plan_id).await?;
+            let Some(share_cents) = preview_member_share_cents(&plan_record.plan, &members) else {
+                answer_callback(ctx, &cq.id, "Cannot compute share amount.", true, answered)
+                    .await?;
+                return Ok(());
+            };
+            let Ok(share_i64) = i64::try_from(share_cents) else {
+                answer_callback(ctx, &cq.id, "Cannot compute share amount.", true, answered)
+                    .await?;
+                return Ok(());
+            };
+
+            let entry = LedgerEntry {
+                id: ctx.ids.next_id("led"),
+                plan_id: plan_id.to_owned(),
+                cycle_id: None,
+                member_user_id: target_uid.to_owned(),
+                kind: LedgerEntryKind::Adjustment,
+                amount_cents: share_i64,
+                note: Some("Charged 1 share by host".to_string()),
+                actor_user_id: caller_id.clone(),
+                created_at: ctx.now_iso.to_owned(),
+            };
+            ctx.repo.append_ledger_entry(&entry).await?;
+            let _ = refresh_cycle_summary_card(ctx, &plan_record).await;
+
+            if let Some((text, kb)) =
+                render_single_member_view(ctx, &plan_record, target_uid).await?
+            {
+                if let Some(mid) = dm_edit_message_id(msg) {
+                    edit_or_send(ctx, &chat_id_str, mid, text, Some(kb)).await?;
+                } else {
+                    edit_or_send_private(
+                        ctx,
+                        chat_id,
+                        is_private,
+                        cq.from.id,
+                        Some(&cq.id),
+                        msg.message_id,
+                        text,
+                        Some(kb),
+                    )
+                    .await?;
+                }
+            }
+            answer_callback(
+                ctx,
+                &cq.id,
+                &format!("Charged {}.", format_sgd_u64(share_cents)),
+                false,
+                answered,
+            )
+            .await?;
+        }
+        "cc" => {
+            if target_uid == plan_record.plan.host_user_id {
+                answer_callback(ctx, &cq.id, "You can't charge yourself.", true, answered).await?;
+                return Ok(());
+            }
+            if !is_member_associated_with_plan(ctx, plan_id, target_uid).await? {
+                answer_callback(ctx, &cq.id, "Member not found.", true, answered).await?;
+                return Ok(());
+            }
+            let member_name = ctx
+                .repo
+                .get_user(target_uid)
+                .await?
+                .map(|u| u.display_name)
+                .unwrap_or_else(|| format!("User {target_uid}"));
+            answer_callback(
+                ctx,
+                &cq.id,
+                "Reply with SGD charge amount.",
+                false,
+                answered,
+            )
+            .await?;
+
+            let prompt = if is_private {
+                format!(
+                    "Reply with SGD amount to charge <b>{}</b> (e.g. <code>3.50</code>).",
+                    escape_html(&member_name)
+                )
+            } else {
+                let mention = format_user_mention(&caller_id, &cq.from.display_name());
+                format!(
+                    "{mention}, reply with SGD amount to charge <b>{}</b> (e.g. <code>3.50</code>).",
+                    escape_html(&member_name)
+                )
+            };
+
+            let sent = send_force_reply_prompt(ctx, chat_id, &prompt, None).await?;
+            let sess_key = setup_session_key(chat_id, cq.from.id);
+            save_member_charge_session(
+                ctx,
+                &sess_key,
+                &MemberCreditSession {
+                    plan_id: plan_id.to_owned(),
+                    target_user_id: target_uid.to_owned(),
+                    prompt_message_id: message_id_opt(&sent),
+                },
             )
             .await?;
         }
@@ -856,6 +988,14 @@ pub(crate) async fn handle_member_text_reply_with_record<
             upsert_sender(ctx, from).await?;
             handle_member_credit_text_step(ctx, msg, from, session_key, session, text).await
         }
+        FLOW_MEMBER_CHARGE => {
+            let session: MemberCreditSession = serde_json::from_str(&record.state_json)?;
+            if !matches_group_prompt(msg, session.prompt_message_id) {
+                return Ok(false);
+            }
+            upsert_sender(ctx, from).await?;
+            handle_member_charge_text_step(ctx, msg, from, session_key, session, text).await
+        }
         _ => Ok(false),
     }
 }
@@ -1085,13 +1225,16 @@ async fn handle_member_credit_text_step<E: SqlExecutor, A: TelegramApi, I: IdGen
     let balances = compute_member_balances(&entries)?;
     let new_balance = balances.get(&session.target_user_id).copied().unwrap_or(0);
     let balance_summary = format_balance_summary(new_balance);
-    let target_name = ctx
-        .repo
-        .get_user(&session.target_user_id)
-        .await?
-        .map(|u| u.display_name)
+    let target_user = ctx.repo.get_user(&session.target_user_id).await?;
+    let target_name = target_user
+        .as_ref()
+        .map(|u| u.display_name.clone())
         .unwrap_or_else(|| format!("User {}", session.target_user_id));
-    let mention = format_user_mention(&session.target_user_id, &target_name);
+    let mention = format_user_mention_with_username(
+        &session.target_user_id,
+        &target_name,
+        target_user.as_ref().and_then(|u| u.username.as_deref()),
+    );
 
     send_private_reply(
         ctx,
@@ -1100,6 +1243,164 @@ async fn handle_member_credit_text_step<E: SqlExecutor, A: TelegramApi, I: IdGen
         Some(from.id),
         &format!(
             "💳 Credited <b>{}</b> to {mention} on <b>{}</b> ({balance_summary}).",
+            format_sgd(amount_i64),
+            escape_html(&plan_record.plan.name),
+        ),
+        Some(msg.message_id),
+        None,
+        true,
+    )
+    .await?;
+
+    Ok(true)
+}
+
+async fn handle_member_charge_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    msg: &TelegramMessage,
+    from: &TelegramUser,
+    session_key: &str,
+    mut session: MemberCreditSession,
+    text: &str,
+) -> Result<bool, BotError> {
+    let chat_id = msg.chat.id;
+    let chat_id_str = chat_id.to_string();
+    let is_private = msg.chat.chat_type == "private";
+    let caller_id = from.id.to_string();
+
+    let Some(plan_record) = ctx.repo.get_plan(&session.plan_id).await? else {
+        ctx.repo.delete_setup_session(session_key).await?;
+        send_private_reply(
+            ctx,
+            chat_id,
+            is_private,
+            Some(from.id),
+            "Plan not found.",
+            Some(msg.message_id),
+            None,
+            true,
+        )
+        .await?;
+        return Ok(true);
+    };
+
+    if plan_record.plan.host_user_id != caller_id
+        || (!is_private && plan_record.plan.chat_id != chat_id_str)
+    {
+        ctx.repo.delete_setup_session(session_key).await?;
+        send_private_reply(
+            ctx,
+            chat_id,
+            is_private,
+            Some(from.id),
+            "Only the plan host can charge members.",
+            Some(msg.message_id),
+            None,
+            true,
+        )
+        .await?;
+        return Ok(true);
+    }
+
+    if plan_record.plan.status == PlanStatus::Archived {
+        ctx.repo.delete_setup_session(session_key).await?;
+        send_private_reply(
+            ctx,
+            chat_id,
+            is_private,
+            Some(from.id),
+            "Plan is archived.",
+            Some(msg.message_id),
+            None,
+            true,
+        )
+        .await?;
+        return Ok(true);
+    }
+
+    if session.target_user_id == plan_record.plan.host_user_id
+        || !is_member_associated_with_plan(ctx, &plan_record.plan.id, &session.target_user_id)
+            .await?
+    {
+        ctx.repo.delete_setup_session(session_key).await?;
+        send_private_reply(
+            ctx,
+            chat_id,
+            is_private,
+            Some(from.id),
+            "Member not found.",
+            Some(msg.message_id),
+            None,
+            true,
+        )
+        .await?;
+        return Ok(true);
+    }
+
+    let Some(amount_cents) = parse_sgd_to_cents(text) else {
+        let sent = send_force_reply_prompt(
+            ctx,
+            chat_id,
+            "Invalid SGD amount. Reply with a number like <code>3.50</code> (or /cancel).",
+            Some(msg.message_id),
+        )
+        .await?;
+        session.prompt_message_id = message_id_opt(&sent);
+        save_member_charge_session(ctx, session_key, &session).await?;
+        return Ok(true);
+    };
+
+    let Ok(amount_i64) = i64::try_from(amount_cents) else {
+        let sent = send_force_reply_prompt(
+            ctx,
+            chat_id,
+            "Amount is too large. Reply with a valid SGD amount (or /cancel).",
+            Some(msg.message_id),
+        )
+        .await?;
+        session.prompt_message_id = message_id_opt(&sent);
+        save_member_charge_session(ctx, session_key, &session).await?;
+        return Ok(true);
+    };
+
+    let entry = LedgerEntry {
+        id: ctx.ids.next_id("led"),
+        plan_id: plan_record.plan.id.clone(),
+        cycle_id: None,
+        member_user_id: session.target_user_id.clone(),
+        kind: LedgerEntryKind::Adjustment,
+        amount_cents: amount_i64,
+        note: Some("Charged by host".to_string()),
+        actor_user_id: caller_id,
+        created_at: ctx.now_iso.to_owned(),
+    };
+    ctx.repo.append_ledger_entry(&entry).await?;
+    ctx.repo.delete_setup_session(session_key).await?;
+
+    let _ = refresh_cycle_summary_card(ctx, &plan_record).await;
+
+    let entries = ctx.repo.list_ledger_entries(&plan_record.plan.id).await?;
+    let balances = compute_member_balances(&entries)?;
+    let new_balance = balances.get(&session.target_user_id).copied().unwrap_or(0);
+    let balance_summary = format_balance_summary(new_balance);
+    let target_user = ctx.repo.get_user(&session.target_user_id).await?;
+    let target_name = target_user
+        .as_ref()
+        .map(|u| u.display_name.clone())
+        .unwrap_or_else(|| format!("User {}", session.target_user_id));
+    let mention = format_user_mention_with_username(
+        &session.target_user_id,
+        &target_name,
+        target_user.as_ref().and_then(|u| u.username.as_deref()),
+    );
+
+    send_private_reply(
+        ctx,
+        chat_id,
+        is_private,
+        Some(from.id),
+        &format!(
+            "➕ Charged <b>{}</b> to {mention} on <b>{}</b> ({balance_summary}).",
             format_sgd(amount_i64),
             escape_html(&plan_record.plan.name),
         ),
@@ -1201,6 +1502,8 @@ async fn render_members_list<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     let members = ctx.repo.list_plan_members(&plan.id).await?;
     let entries = ctx.repo.list_ledger_entries(&plan.id).await?;
     let balances = compute_member_balances(&entries)?;
+    let active_ledger_users: BTreeSet<&str> =
+        entries.iter().map(|e| e.member_user_id.as_str()).collect();
 
     let non_removed: Vec<&PlanMember> = members
         .iter()
@@ -1227,31 +1530,40 @@ async fn render_members_list<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
             let display_name = user_rec
                 .map(|u| u.display_name.clone())
                 .unwrap_or_else(|| format!("User {}", member.user_id));
+            let username = user_rec.and_then(|u| u.username.as_deref());
             let dm_enabled = user_rec.is_some_and(|u| u.dm_enabled);
             let bal = balances.get(&member.user_id).copied().unwrap_or(0);
+            let has_ledger_activity = active_ledger_users.contains(member.user_id.as_str());
             let is_paused = member.status == MemberStatus::Paused;
             let is_host = member.user_id == plan.host_user_id;
 
-            let mention = format_user_mention(&member.user_id, &display_name);
+            let mention =
+                format_user_mention_with_username(&member.user_id, &display_name, username);
             let paused_tag = if is_paused { " ⏸" } else { "" };
-            let dm_tag = if is_host {
-                " · Host"
-            } else if dm_enabled {
-                " · 🔔 DM"
+            if is_host {
+                let _ = writeln!(text, "• {mention}: host{paused_tag}");
             } else {
-                " · group only"
-            };
-            let bal_text = format_balance_summary(bal);
-            let _ = writeln!(text, "• {mention}: {bal_text}{paused_tag}{dm_tag}");
+                let dm_tag = if dm_enabled {
+                    " · 🔔 DM"
+                } else {
+                    " · group only"
+                };
+                let bal_text = format_member_balance_label(bal, false, has_ledger_activity);
+                let _ = writeln!(text, "• {mention}: {bal_text}{paused_tag}{dm_tag}");
+            }
 
             if idx < MAX_MEMBER_LIST_BUTTONS {
                 let short_name = truncate_label(&display_name, 16);
-                let bal_or_status = if is_paused {
+                let bal_or_status = if is_host {
+                    "host".to_string()
+                } else if is_paused {
                     "⏸ paused".to_string()
                 } else if bal > 0 {
                     format_sgd(bal)
                 } else if bal < 0 {
                     format!("credit {}", format_sgd_abs(bal))
+                } else if !has_ledger_activity {
+                    "not billed yet".to_string()
                 } else {
                     "settled".to_string()
                 };
@@ -1333,7 +1645,12 @@ async fn render_single_member_view<E: SqlExecutor, A: TelegramApi, I: IdGenerato
         .as_ref()
         .map(|u| u.display_name.clone())
         .unwrap_or_else(|| format!("User {target_uid}"));
+    let username = user_rec.as_ref().and_then(|u| u.username.as_deref());
     let dm_enabled = user_rec.as_ref().is_some_and(|u| u.dm_enabled);
+    let has_ledger_activity = entries.iter().any(|e| e.member_user_id == target_uid);
+
+    let is_archived = plan.status == PlanStatus::Archived;
+    let is_host = target_uid == plan.host_user_id;
 
     let status_label = match member.map(|m| m.status) {
         Some(MemberStatus::Active) => "Active",
@@ -1346,20 +1663,18 @@ async fn render_single_member_view<E: SqlExecutor, A: TelegramApi, I: IdGenerato
     } else {
         "Group only (no DM)"
     };
-    let bal_summary = format_balance_summary(bal);
+    let bal_summary = format_member_balance_label(bal, is_host, has_ledger_activity);
+    let mention = format_user_mention_with_username(target_uid, &display_name, username);
 
     let text = format!(
-        "👤 <b>{}</b> — <b>{}</b>\n\
+        "👤 <b>{mention}</b> — <b>{}</b>\n\
          Status: {status_label}\n\
          Balance: {bal_summary}\n\
          Delivery: {dm_label}",
-        escape_html(&display_name),
         escape_html(&plan.name),
     );
 
     let mut rows = Vec::new();
-    let is_archived = plan.status == PlanStatus::Archived;
-    let is_host = target_uid == plan.host_user_id;
 
     if !is_archived {
         if bal > 0
@@ -1376,6 +1691,34 @@ async fn render_single_member_view<E: SqlExecutor, A: TelegramApi, I: IdGenerato
         }
 
         if !is_host {
+            let share_cents = preview_member_share_cents(plan, &members);
+            let mut charge_row = Vec::new();
+            if let Some(share) = share_cents
+                && let Some(btn) = callback_button(
+                    format!("➕ Charge Share ({})", format_sgd_u64(share)),
+                    &CallbackAction::MemberAction {
+                        plan_id: plan.id.clone(),
+                        action: "cs".to_string(),
+                        user_id: target_uid.to_owned(),
+                    },
+                )
+            {
+                charge_row.push(btn);
+            }
+            if let Some(btn) = callback_button(
+                "➕ Custom Charge",
+                &CallbackAction::MemberAction {
+                    plan_id: plan.id.clone(),
+                    action: "cc".to_string(),
+                    user_id: target_uid.to_owned(),
+                },
+            ) {
+                charge_row.push(btn);
+            }
+            if !charge_row.is_empty() {
+                rows.push(charge_row);
+            }
+
             let mut action_row = Vec::new();
             if let Some(btn) = callback_button(
                 "💳 Add Credit",
@@ -1708,6 +2051,20 @@ async fn save_add_member_session<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
     Ok(())
 }
 
+fn format_member_balance_label(bal: i64, is_host: bool, has_ledger_activity: bool) -> String {
+    if is_host {
+        "host".to_string()
+    } else if bal > 0 {
+        format!("owes <b>{}</b>", format_sgd(bal))
+    } else if bal < 0 {
+        format!("credit <b>{}</b>", format_sgd_abs(bal))
+    } else if !has_ledger_activity {
+        "not billed yet".to_string()
+    } else {
+        "settled".to_string()
+    }
+}
+
 async fn save_member_credit_session<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     session_key: &str,
@@ -1717,6 +2074,19 @@ async fn save_member_credit_session<E: SqlExecutor, A: TelegramApi, I: IdGenerat
     let expires_at = ctx.iso_plus_secs(SETUP_SESSION_TTL_SECS);
     ctx.repo
         .save_setup_session(session_key, FLOW_MEMBER_CREDIT, &state_json, &expires_at)
+        .await?;
+    Ok(())
+}
+
+async fn save_member_charge_session<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    session_key: &str,
+    state: &MemberCreditSession,
+) -> Result<(), BotError> {
+    let state_json = serde_json::to_string(state)?;
+    let expires_at = ctx.iso_plus_secs(SETUP_SESSION_TTL_SECS);
+    ctx.repo
+        .save_setup_session(session_key, FLOW_MEMBER_CHARGE, &state_json, &expires_at)
         .await?;
     Ok(())
 }

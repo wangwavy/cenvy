@@ -1,7 +1,7 @@
 use storage::SqlExecutor;
 
 use crate::callbacks_handler::handle_callback_query;
-use crate::commands::handle_command;
+use crate::commands::{handle_command, is_recognized_command};
 use crate::context::{BotContext, BotError, IdGenerator};
 use crate::members::handle_users_shared;
 use crate::proof_flow::handle_proof_photo_upload;
@@ -29,6 +29,15 @@ pub async fn handle_telegram_update<E: SqlExecutor, A: TelegramApi, I: IdGenerat
                 .await;
             return Err(err);
         }
+        if let Some(msg) = &cq.message
+            && msg.chat.chat_type != "private"
+            && let Some(title) = msg.chat.title.as_deref()
+        {
+            let _ = ctx
+                .repo
+                .backfill_chat_title(&msg.chat.id.to_string(), title, ctx.now_iso)
+                .await;
+        }
         handle_callback_query(cq, ctx).await?;
         return Ok(());
     }
@@ -50,6 +59,18 @@ pub async fn handle_telegram_update<E: SqlExecutor, A: TelegramApi, I: IdGenerat
             .is_some_and(|text| text.starts_with('/'));
 
         if is_command {
+            if msg.chat.chat_type != "private"
+                && let Some(title) = msg.chat.title.as_deref()
+                && msg
+                    .text
+                    .as_deref()
+                    .is_some_and(|t| is_recognized_command(t, ctx.bot_username))
+            {
+                let _ = ctx
+                    .repo
+                    .backfill_chat_title(&msg.chat.id.to_string(), title, ctx.now_iso)
+                    .await;
+            }
             handle_command(ctx, msg).await?;
         } else {
             handle_setup_text_reply(ctx, msg).await?;
