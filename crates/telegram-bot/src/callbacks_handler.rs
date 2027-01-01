@@ -1648,6 +1648,7 @@ async fn handle_pending_claims<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     } else {
         let uid_refs: Vec<&str> = pending.iter().map(|c| c.member_user_id.as_str()).collect();
         let users_by_id = ctx.repo.get_users_by_ids(&uid_refs).await?;
+        let nicknames = ctx.repo.list_plan_member_nicknames(plan_id).await?;
 
         let mut text = format!(
             "<b>⏳ Pending Claims — {escaped_plan}</b> ({})\n\n",
@@ -1657,8 +1658,10 @@ async fn handle_pending_claims<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
 
         for (idx, claim) in pending.iter().enumerate() {
             let user_rec = users_by_id.get(&claim.member_user_id);
-            let name = user_rec
-                .map(|u| u.display_name.clone())
+            let name = nicknames
+                .get(&claim.member_user_id)
+                .cloned()
+                .or_else(|| user_rec.map(|u| u.display_name.clone()))
                 .unwrap_or_else(|| format!("User {}", claim.member_user_id));
             let mention = format_user_mention_with_username(
                 &claim.member_user_id,

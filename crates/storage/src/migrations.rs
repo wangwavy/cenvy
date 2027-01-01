@@ -155,6 +155,20 @@ pub async fn run_migrations<E: SqlExecutor>(exec: &E) -> Result<(), StorageError
         ));
     }
 
+    let member_columns = exec
+        .query_all("PRAGMA table_info(plan_members)", &[])
+        .await?;
+    let existing_member_cols: BTreeSet<String> = member_columns
+        .iter()
+        .map(|row| row.get_str(1).map(str::to_owned))
+        .collect::<Result<_, _>>()?;
+    if !existing_member_cols.contains("nickname") {
+        additive_statements.push(SqlStatement::new(
+            "ALTER TABLE plan_members ADD COLUMN nickname TEXT",
+            Vec::new(),
+        ));
+    }
+
     if !additive_statements.is_empty() {
         exec.batch(&additive_statements).await?;
     }

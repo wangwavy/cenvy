@@ -10,12 +10,13 @@ use storage::{PlanPatch, PlanRecord, SqlExecutor};
 
 use crate::callbacks::CallbackAction;
 use crate::commands::{
-    count_active_slots, plan_location_label, send_private_reply, send_private_reply_for_callback,
+    count_active_slots, invite_button_row, plan_location_label, send_private_reply,
+    send_private_reply_for_callback,
 };
 use crate::context::{BotContext, BotError, IdGenerator};
 use crate::formatting::{
-    cadence_label, escape_html, format_sgd_u64, format_user_mention, parse_sgd_to_cents,
-    plan_status_label, truncate_label,
+    cadence_label, escape_html, format_sgd_u64, format_short_date, format_user_mention,
+    parse_sgd_to_cents, plan_status_label, truncate_label,
 };
 use crate::setup_flow::{
     MAX_PLAN_NAME_CHARS, SETUP_SESSION_TTL_SECS, answer_callback, callback_button,
@@ -23,8 +24,7 @@ use crate::setup_flow::{
     parse_cadence_value, send_force_reply_prompt, setup_session_key,
 };
 use crate::telegram_api::{
-    InlineKeyboardButton, InlineKeyboardMarkup, ReplyMarkup, TelegramApi, TelegramCallbackQuery,
-    TelegramMessage,
+    InlineKeyboardMarkup, ReplyMarkup, TelegramApi, TelegramCallbackQuery, TelegramMessage,
 };
 
 pub(crate) const FLOW_EDITPLAN: &str = "editplan";
@@ -55,22 +55,19 @@ pub(crate) struct EditPlanSession {
     pub(crate) prompt_message_id: Option<i64>,
 }
 
-/// Renders the compact single-plan `⚙️ Edit Plan` summary card in Telegram HTML.
+/// Renders the compact single-plan `⚙️ Manage` hub summary card in Telegram HTML.
 pub fn render_edit_plan_menu(plan_record: &PlanRecord, members: &[PlanMember]) -> String {
     let plan = &plan_record.plan;
     let location = plan_location_label(plan_record);
     let active_slots = count_active_slots(plan, members);
     let share_and_seats = match (preview_member_share_cents(plan, members), plan.split_seats) {
         (Some(share), Some(target)) => format!(
-            " · <b>{}</b>/person ({active_slots}/{target} seats)",
+            " ({} ea · {active_slots}/{target} seats)",
             format_sgd_u64(share)
         ),
         (Some(share), None) => {
             let unit = if active_slots == 1 { "seat" } else { "seats" };
-            format!(
-                " · <b>{}</b>/person ({active_slots} {unit} · Auto)",
-                format_sgd_u64(share)
-            )
+            format!(" ({} ea · {active_slots} {unit})", format_sgd_u64(share))
         }
         (None, Some(target)) => format!(" ({active_slots}/{target} seats)"),
         (None, None) => " (Auto seats)".to_string(),
@@ -85,33 +82,33 @@ pub fn render_edit_plan_menu(plan_record: &PlanRecord, members: &[PlanMember]) -
         RoundingMode::FairRotation => "Rotate 1¢",
     };
     let reminders = format_reminder_days_summary(&plan.reminder_days);
+    let next_short = format_short_date(plan.next_bill_date);
 
     format!(
-        "<b>Edit Plan</b> — <b>{}</b> [{}]\n\
+        "<b>Manage Plan</b> — <b>{}</b> [{}]\n\
          📍 {}\n\
          Total: <b>{}</b>{share_and_seats}\n\
-         Schedule: {} · Day {} · Next: <code>{}</code>\n\
+         Next bill: {next_short} (Day {}, {})\n\
+         PayNow: <code>{}</code>\n\
          Host split: {host_split} · Odd cents: {odd_cents}\n\
-         Reminders: {reminders}\n\
-         PayNow: <code>{}</code>",
+         Reminders: {reminders}",
         escape_html(&plan.name),
         plan_status_label(plan.status),
         escape_html(&location),
         format_sgd_u64(plan.total_cents),
-        cadence_label(plan.cadence),
         plan.anchor_day,
-        plan.next_bill_date,
+        cadence_label(plan.cadence),
         escape_html(&plan_record.paynow_proxy_mask),
     )
 }
 
-/// Builds the full 12-control inline keyboard for editing a single plan.
+/// Builds the decluttered `⚙️ Manage` hub inline keyboard for a single plan.
 pub fn build_single_plan_edit_keyboard(
     record: &PlanRecord,
     bot_username: &str,
 ) -> InlineKeyboardMarkup {
     let plan_id = &record.plan.id;
-    let mut rows = Vec::with_capacity(7);
+    let mut rows = Vec::with_capacity(5);
 
     let edit_btn = |label: &str, field: &str| {
         callback_button(
@@ -123,109 +120,117 @@ pub fn build_single_plan_edit_keyboard(
         )
     };
 
-    // Row 1: Name, Price
+    // Row 1: Skip Next Bill (Active only) + Remind
     let mut row1 = Vec::new();
-    if let Some(btn) = edit_btn("✏️ Name", "name") {
+    if record.plan.status == PlanStatus::Active
+        && let Some(btn) = edit_btn("⏭ Skip Next Bill", "skip")
+    {
         row1.push(btn);
     }
-    if let Some(btn) = edit_btn("💰 Price", "price") {
+    if let Some(btn) = callback_button(
+        "🔔 Remind",
+        &CallbackAction::RemindNow {
+            plan_id: plan_id.clone(),
+        },
+    ) {
         row1.push(btn);
     }
     if !row1.is_empty() {
         rows.push(row1);
     }
 
-    // Row 2: Bill Day, Cadence
+    // Row 2: Edit Details + Activity
     let mut row2 = Vec::new();
-    if let Some(btn) = edit_btn("📅 Bill Day", "day") {
+    if let Some(btn) = edit_btn("✏️ Edit Details", "fields") {
         row2.push(btn);
     }
-    if let Some(btn) = edit_btn("🔁 Cadence", "cad") {
+    if let Some(btn) = callback_button(
+        "📜 Activity",
+        &CallbackAction::History {
+            plan_id: plan_id.clone(),
+        },
+    ) {
         row2.push(btn);
     }
     if !row2.is_empty() {
         rows.push(row2);
     }
 
-    // Row 3: Split Seats, Members
-    let mut row3 = Vec::new();
-    if let Some(btn) = edit_btn("🎯 Split Seats", "seats") {
-        row3.push(btn);
-    }
-    if let Some(btn) = callback_button(
-        "👥 Members",
-        &CallbackAction::MemberAction {
-            plan_id: plan_id.clone(),
-            action: "list".to_string(),
-            user_id: "0".to_string(),
-        },
-    ) {
-        row3.push(btn);
-    }
-    if !row3.is_empty() {
-        rows.push(row3);
+    // Row 3: Copy Invite + Share
+    if record.plan.status != PlanStatus::Archived {
+        rows.push(invite_button_row(
+            bot_username,
+            plan_id,
+            &record.plan.name,
+            "📋 Copy Invite",
+            "📤 Share",
+        ));
     }
 
-    // Row 4: PayNow, Host Split
+    // Row 4: Pause/Resume + Archive
     let mut row4 = Vec::new();
-    if let Some(btn) = edit_btn("💳 PayNow", "paynow") {
-        row4.push(btn);
-    }
-    if let Some(btn) = edit_btn("👤 Host Split", "seat") {
-        row4.push(btn);
-    }
-    if !row4.is_empty() {
-        rows.push(row4);
-    }
-
-    // Row 5: Odd Cents, Reminders
-    let mut row5 = Vec::new();
-    if let Some(btn) = edit_btn("⚖️ Odd Cents", "rnd") {
-        row5.push(btn);
-    }
-    if let Some(btn) = edit_btn("🔔 Reminders", "rem") {
-        row5.push(btn);
-    }
-    if !row5.is_empty() {
-        rows.push(row5);
-    }
-
-    // Row 6: Pause/Resume, Archive
-    let mut row6 = Vec::new();
     let (toggle_label, toggle_field) = if record.plan.status == PlanStatus::Paused {
         ("▶️ Resume", "resume")
     } else {
         ("⏸ Pause", "pause")
     };
     if let Some(btn) = edit_btn(toggle_label, toggle_field) {
-        row6.push(btn);
+        row4.push(btn);
     }
     if let Some(btn) = edit_btn("🗄 Archive", "arch") {
-        row6.push(btn);
+        row4.push(btn);
     }
-    if !row6.is_empty() {
-        rows.push(row6);
+    if !row4.is_empty() {
+        rows.push(row4);
     }
 
-    // Row 7: Copy Invite, My Plans
-    let mut row7 = Vec::new();
-    if record.plan.status != PlanStatus::Archived {
-        let invite_url = format!("https://t.me/{bot_username}?start=join_{plan_id}");
-        row7.push(InlineKeyboardButton::copy_text(
-            "📋 Copy Invite",
-            invite_url,
-        ));
-    }
+    // Row 5: Back
     if let Some(btn) = callback_button(
-        "📊 My Plans",
+        "⬅️ Back",
         &CallbackAction::Nav {
             target: "status".to_string(),
         },
     ) {
-        row7.push(btn);
+        rows.push(vec![btn]);
     }
-    if !row7.is_empty() {
-        rows.push(row7);
+
+    InlineKeyboardMarkup {
+        inline_keyboard: rows,
+    }
+}
+
+/// Builds the 2-column `✏️ Edit Details` sub-menu keyboard for a single plan.
+fn build_edit_details_keyboard(plan_id: &str) -> InlineKeyboardMarkup {
+    let edit_btn = |label: &str, field: &str| {
+        callback_button(
+            label,
+            &CallbackAction::Edit {
+                plan_id: plan_id.to_owned(),
+                field: field.to_string(),
+            },
+        )
+    };
+
+    let pairs = [
+        ("✏️ Name", "name", "💰 Price", "price"),
+        ("📅 Bill Day", "day", "🔁 Cadence", "cad"),
+        ("🎯 Split Seats", "seats", "💳 PayNow", "paynow"),
+        ("👤 Host Split", "seat", "⚖️ Odd Cents", "rnd"),
+        ("🔔 Reminders", "rem", "⬅️ Manage", "menu"),
+    ];
+
+    let mut rows = Vec::with_capacity(pairs.len());
+    for (left_label, left_field, right_label, right_field) in pairs {
+        let mut row = Vec::with_capacity(2);
+        if let Some(btn) = edit_btn(left_label, left_field) {
+            row.push(btn);
+        }
+        if let Some(btn) = edit_btn(right_label, right_field) {
+            row.push(btn);
+        }
+        if !row.is_empty() {
+            rows.push(row);
+        }
     }
 
     InlineKeyboardMarkup {
@@ -352,7 +357,9 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                 edit_or_send(ctx, &chat_id_str, mid, text, Some(kb)).await?;
             } else {
                 let replace_in_place = msg.text.as_deref().is_some_and(|t| {
-                    t.contains("Edit Plan")
+                    t.contains("Manage Plan")
+                        || t.contains("Edit Plan")
+                        || t.contains("Edit Details")
                         || t.contains("Cadence for ")
                         || t.contains("Split Seats for ")
                         || t.contains("Archive ")
@@ -387,7 +394,74 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                     .await?;
                 }
             }
-            answer_callback(ctx, &query.id, "Edit plan", false, answered).await?;
+            answer_callback(ctx, &query.id, "Manage plan", false, answered).await?;
+        }
+        "fields" => {
+            let text =
+                format!("<b>✏️ Edit Details — {escaped_name}</b>\nChoose a setting to update:");
+            let kb = build_edit_details_keyboard(plan_id);
+            if let Some(mid) = dm_edit_message_id(msg) {
+                edit_or_send(ctx, &chat_id_str, mid, text, Some(kb)).await?;
+            } else {
+                edit_or_send_private(
+                    ctx,
+                    chat_id,
+                    is_private,
+                    query.from.id,
+                    Some(&query.id),
+                    msg.message_id,
+                    text,
+                    Some(kb),
+                )
+                .await?;
+            }
+            answer_callback(ctx, &query.id, "Edit details", false, answered).await?;
+        }
+        "skip" => {
+            if plan_record.plan.status != PlanStatus::Active {
+                answer_callback(
+                    ctx,
+                    &query.id,
+                    "Only active plans can skip the next bill.",
+                    true,
+                    answered,
+                )
+                .await?;
+                return Ok(());
+            }
+            let old_date = plan_record.plan.next_bill_date;
+            let new_date = advance_cycle_date(
+                plan_record.plan.anchor_day,
+                old_date,
+                plan_record.plan.cadence,
+            )?;
+            ctx.repo
+                .update_plan(
+                    plan_id,
+                    &PlanPatch {
+                        next_bill_date: Some(new_date),
+                        ..PlanPatch::default()
+                    },
+                    ctx.now_iso,
+                )
+                .await?;
+            let toast = format!(
+                "Skipped {} → next bill {}.",
+                format_short_date(old_date),
+                format_short_date(new_date),
+            );
+            rerender_single_plan_edit(
+                ctx,
+                chat_id,
+                is_private,
+                query.from.id,
+                &query.id,
+                msg.message_id,
+                plan_id,
+                &toast,
+                answered,
+            )
+            .await?;
         }
         "name" => {
             answer_callback(ctx, &query.id, "Reply with new plan name.", false, answered).await?;
@@ -1320,7 +1394,7 @@ fn edit_cadence_keyboard(plan_id: &str) -> InlineKeyboardMarkup {
         row2.push(b);
     }
     let mut rows = vec![row1, row2];
-    if let Some(back) = btn("↩️ Back", "menu") {
+    if let Some(back) = btn("↩️ Back", "fields") {
         rows.push(vec![back]);
     }
     InlineKeyboardMarkup {
@@ -1355,7 +1429,7 @@ fn edit_seats_keyboard(plan_id: &str) -> InlineKeyboardMarkup {
     if let Some(custom) = btn("⌨️ Custom (1–50)", "seats_custom") {
         bottom.push(custom);
     }
-    if let Some(back) = btn("↩️ Back", "menu") {
+    if let Some(back) = btn("↩️ Back", "fields") {
         bottom.push(back);
     }
     if !bottom.is_empty() {

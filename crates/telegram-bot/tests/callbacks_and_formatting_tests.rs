@@ -369,8 +369,8 @@ fn billing_card_and_status_text_escape_html_and_render_masked_proxy() {
     assert!(card.contains("Bob &amp; Co"));
     assert!(card.contains("S$7.00"));
     assert!(card.contains("+65 **** 4567"));
-    assert!(!card.contains("🔔 DM"));
-    assert!(!card.contains("group only"));
+    assert!(!card.contains("✓"));
+    assert!(!card.contains("⚠"));
 
     let host_status = format_status_text(&[PlanStatusSummary {
         plan_name: "Family <Plan>",
@@ -383,30 +383,31 @@ fn billing_card_and_status_text_escape_html_and_render_masked_proxy() {
         per_person_cents: Some(700),
         active_slots: 2,
         split_seats: Some(3),
-        latest_cycle_summary: Some("2026-04: billed 2 (1 DM, 1 group)"),
+        latest_cycle_summary: Some("2026-04 (2 billed)"),
         host_user_id: Some("1001"),
         members: &members,
     }]);
-    assert!(host_status.contains("Family &lt;Plan&gt;"));
-    assert!(host_status.contains("📍 Group: Flatmates &amp; Co"));
-    assert!(host_status.contains("S$7.00</b>/person"));
-    assert!(host_status.contains("2/3 seats"));
-    assert!(host_status.contains("2026-04: billed 2 (1 DM, 1 group)"));
-    assert!(host_status.contains("+65 **** 4567"));
+    assert!(host_status.contains("<b>Family &lt;Plan&gt;</b> · Monthly"));
+    assert!(host_status.contains("<b>S$21.00</b> (S$7.00 ea · 2/3 seats)"));
+    assert!(host_status.contains("Next: 1 May 2026 · 📍 Group: Flatmates &amp; Co"));
+    assert!(host_status.contains("Last bill: 2026-04 (2 billed)"));
+    assert!(
+        !host_status.contains("+65 **** 4567"),
+        "/status omits PayNow mask (lives in Manage & QRs): {host_status}"
+    );
     assert!(host_status.contains("Bob &amp; Co"));
-    assert!(host_status.contains("S$7.00"));
-    assert!(host_status.contains("S$3.50"));
-    assert!(host_status.contains("· 🔔 DM"));
-    assert!(host_status.contains("· group only"));
-    assert!(host_status.contains("⏸"));
-    // Host's own row should not carry a DM/group-only tag.
+    assert!(host_status.contains("<b>S$7.00</b> ⏳ ✓"));
+    assert!(host_status.contains("+S$3.50 ⏸ ⚠"));
+    assert!(host_status.contains("<i>✓ Bot DM on · ⚠ Not registered</i>"));
+    // Host's own row should show `host` and not carry a registration badge.
     let alice_line = host_status
         .lines()
         .find(|l| l.contains("Alice &lt;Host&gt;"))
         .expect("alice line");
-    assert!(!alice_line.contains("group only") && !alice_line.contains("🔔 DM"));
+    assert!(alice_line.contains("— host"));
+    assert!(!alice_line.contains('✓') && !alice_line.contains('⚠'));
 
-    // Non-host view omits DM/group-only indicators.
+    // Non-host view omits registration badges and legend.
     let member_status = format_status_text(&[PlanStatusSummary {
         plan_name: "Family <Plan>",
         status: PlanStatus::Active,
@@ -422,9 +423,10 @@ fn billing_card_and_status_text_escape_html_and_render_masked_proxy() {
         host_user_id: None,
         members: &members,
     }]);
-    assert!(member_status.contains("📍 DM only"));
-    assert!(!member_status.contains("🔔 DM"));
-    assert!(!member_status.contains("group only"));
+    assert!(member_status.contains("Next: 1 May 2026 · 📍 DM only"));
+    assert!(!member_status.contains("✓"));
+    assert!(!member_status.contains("⚠"));
+    assert!(!member_status.contains("Bot DM on"));
 }
 
 #[cfg(feature = "http-client")]

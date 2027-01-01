@@ -16,7 +16,8 @@ use crate::formatting::{
     cadence_label, escape_html, format_sgd_u64, format_user_mention, parse_sgd_to_cents,
 };
 use crate::members::{
-    FLOW_ADD_MEMBER, FLOW_MEMBER_CHARGE, FLOW_MEMBER_CREDIT, handle_member_text_reply_with_record,
+    FLOW_ADD_MEMBER, FLOW_MEMBER_CHARGE, FLOW_MEMBER_CREDIT, FLOW_MEMBER_NICKNAME,
+    handle_member_text_reply_with_record,
 };
 use crate::router::upsert_sender;
 use crate::telegram_api::{
@@ -173,7 +174,7 @@ pub async fn handle_setup_text_reply<E: SqlExecutor, A: TelegramApi, I: IdGenera
             upsert_sender(ctx, from).await?;
             handle_editplan_text_step(ctx, msg, from.id, &key, edit_session, text).await
         }
-        FLOW_ADD_MEMBER | FLOW_MEMBER_CREDIT | FLOW_MEMBER_CHARGE => {
+        FLOW_ADD_MEMBER | FLOW_MEMBER_CREDIT | FLOW_MEMBER_CHARGE | FLOW_MEMBER_NICKNAME => {
             handle_member_text_reply_with_record(ctx, msg, from, &key, &record, text).await
         }
         FLOW_CONFIRM_CUSTOM_AMT => {

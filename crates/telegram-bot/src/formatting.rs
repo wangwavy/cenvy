@@ -3,6 +3,15 @@ use std::fmt::Write as _;
 use ledger_core::{Cadence, CivilDate, PlanStatus, ReminderTone};
 
 const MAX_PARSE_SGD_CENTS: u64 = 99_999_999;
+const SHORT_MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Formats a [`CivilDate`] in compact mobile-friendly notation (e.g., `2027-01-03` -> `"3 Jan 2027"`).
+pub(crate) fn format_short_date(date: CivilDate) -> String {
+    let month = SHORT_MONTHS[usize::from(date.month().saturating_sub(1)).min(11)];
+    format!("{} {month} {}", date.day(), date.year())
+}
 
 /// Member balance row rendered inside billing and status cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,17 +205,17 @@ fn append_member_balance_line(
         format_user_mention_with_username(member.user_id, member.display_name, member.username);
     let paused_tag = if member.is_paused { " ⏸" } else { "" };
     if host_user_id_for_dm_badge == Some(member.user_id) {
-        let _ = writeln!(out, "• {mention}: host{paused_tag}");
+        let _ = writeln!(out, "• {mention} — host{paused_tag}");
         return;
     }
 
     let pending_tag = if member.has_pending_claim { " ⏳" } else { "" };
-    let dm_tag = match host_user_id_for_dm_badge {
+    let reg_badge = match host_user_id_for_dm_badge {
         Some(host_id) if member.user_id != host_id => {
             if member.dm_enabled {
-                " · 🔔 DM"
+                " ✓"
             } else {
-                " · group only"
+                " ⚠"
             }
         }
         _ => "",
@@ -215,22 +224,25 @@ fn append_member_balance_line(
     if member.balance_cents > 0 {
         let _ = writeln!(
             out,
-            "• {mention}: owes <b>{}</b>{paused_tag}{pending_tag}{dm_tag}",
+            "• {mention} — <b>{}</b>{paused_tag}{pending_tag}{reg_badge}",
             format_sgd(member.balance_cents)
         );
     } else if member.balance_cents < 0 {
         let _ = writeln!(
             out,
-            "• {mention}: credit <b>{}</b>{paused_tag}{pending_tag}{dm_tag}",
+            "• {mention} — +{}{paused_tag}{pending_tag}{reg_badge}",
             format_sgd_abs(member.balance_cents)
         );
     } else if !member.has_ledger_activity {
         let _ = writeln!(
             out,
-            "• {mention}: not billed yet{paused_tag}{pending_tag}{dm_tag}"
+            "• {mention} — unbilled{paused_tag}{pending_tag}{reg_badge}"
         );
     } else {
-        let _ = writeln!(out, "• {mention}: settled{paused_tag}{pending_tag}{dm_tag}");
+        let _ = writeln!(
+            out,
+            "• {mention} — paid{paused_tag}{pending_tag}{reg_badge}"
+        );
     }
 }
 
@@ -320,70 +332,101 @@ pub fn format_status_text(plans: &[PlanStatusSummary<'_>]) -> String {
     }
 
     let mut out = String::new();
+    let mut show_reg_legend = false;
+
     for (idx, plan) in plans.iter().enumerate() {
         if idx > 0 {
             out.push_str("\n\n");
         }
+        let status_suffix = match plan.status {
+            PlanStatus::Active => "",
+            PlanStatus::Paused => " [Paused]",
+            PlanStatus::Archived => " [Archived]",
+        };
         let _ = writeln!(
             out,
-            "<b>{}</b> [{} • {}]",
+            "<b>{}</b> · {}{status_suffix}",
             escape_html(plan.plan_name),
-            plan_status_label(plan.status),
-            cadence_label(plan.cadence)
+            cadence_label(plan.cadence),
         );
-        if !plan.location_label.is_empty() {
-            let _ = writeln!(out, "📍 {}", escape_html(plan.location_label));
+
+        match plan.per_person_cents {
+            Some(share) => {
+                let seats = match plan.split_seats {
+                    Some(target) => format!("{}/{target} seats", plan.active_slots),
+                    None => {
+                        let unit = if plan.active_slots == 1 {
+                            "seat"
+                        } else {
+                            "seats"
+                        };
+                        format!("{} {unit}", plan.active_slots)
+                    }
+                };
+                let _ = writeln!(
+                    out,
+                    "<b>{}</b> ({} ea · {seats})",
+                    format_sgd_u64(plan.total_cents),
+                    format_sgd_u64(share),
+                );
+            }
+            None => {
+                let _ = writeln!(out, "<b>{}</b>", format_sgd_u64(plan.total_cents));
+            }
         }
 
-        let share_and_seats = match (plan.per_person_cents, plan.split_seats) {
-            (Some(share), Some(target)) => format!(
-                " (<b>{}</b>/person · {}/{} seats)",
-                format_sgd_u64(share),
-                plan.active_slots,
-                target
-            ),
-            (Some(share), None) => {
-                let unit = if plan.active_slots == 1 {
-                    "seat"
-                } else {
-                    "seats"
-                };
-                format!(
-                    " (<b>{}</b>/person · {} {unit})",
-                    format_sgd_u64(share),
-                    plan.active_slots
-                )
-            }
-            (None, Some(target)) => format!(" ({}/{} seats)", plan.active_slots, target),
-            (None, None) => String::new(),
-        };
+        let short_date = format_short_date(plan.next_bill_date);
+        if !plan.location_label.is_empty() {
+            let _ = writeln!(
+                out,
+                "Next: {short_date} · 📍 {}",
+                escape_html(plan.location_label)
+            );
+        } else {
+            let _ = writeln!(out, "Next: {short_date}");
+        }
 
-        let _ = writeln!(
-            out,
-            "Total: <b>{}</b>{share_and_seats} • Next bill: <code>{}</code>",
-            format_sgd_u64(plan.total_cents),
-            plan.next_bill_date
-        );
-        let _ = writeln!(out, "PayNow: <code>{}</code>", escape_html(plan.proxy_mask));
         if let Some(cycle_summary) = plan.latest_cycle_summary {
-            let _ = writeln!(out, "🧾 {}", escape_html(cycle_summary));
+            let _ = writeln!(out, "Last bill: {}", escape_html(cycle_summary));
         }
 
         if plan.members.is_empty() {
             out.push_str("• No members joined yet.");
         } else {
             for member in plan.members {
+                if plan
+                    .host_user_id
+                    .is_some_and(|host_id| member.user_id != host_id)
+                {
+                    show_reg_legend = true;
+                }
                 append_member_balance_line(&mut out, member, plan.host_user_id);
             }
         }
     }
 
-    out.trim_end().to_string()
+    let mut result = out.trim_end().to_string();
+    if show_reg_legend {
+        result.push_str("\n\n<i>✓ Bot DM on · ⚠ Not registered</i>");
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_short_date_formats_day_month_year() {
+        assert_eq!(
+            format_short_date(CivilDate::new(2027, 1, 3).expect("valid date")),
+            "3 Jan 2027"
+        );
+        assert_eq!(
+            format_short_date(CivilDate::new(2026, 12, 25).expect("valid date")),
+            "25 Dec 2026"
+        );
+    }
 
     #[test]
     fn format_user_mention_with_username_uses_t_me_links_and_falls_back_cleanly() {

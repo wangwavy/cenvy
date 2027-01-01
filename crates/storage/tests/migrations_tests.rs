@@ -403,6 +403,19 @@ async fn migrations_upgrade_legacy_v1_plans_table_idempotently_and_preserve_rows
         "plans table missing split_seats column: {col_names:?}"
     );
 
+    let member_pragma_rows = exec
+        .query_all("PRAGMA table_info(plan_members)", &[])
+        .await
+        .expect("query plan_members table_info");
+    let member_col_names: BTreeSet<String> = member_pragma_rows
+        .iter()
+        .map(|row| row.get_str(1).expect("column name").to_owned())
+        .collect();
+    assert!(
+        member_col_names.contains("nickname"),
+        "plan_members table missing nickname column: {member_col_names:?}"
+    );
+
     let repo = storage::CenvyRepository::new(exec, cipher);
     let record = repo
         .get_plan("pln_v1")

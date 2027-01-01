@@ -1409,14 +1409,14 @@ async fn status_editplan_snooze_export_forget_and_cancel_workflows() {
         assert!(status_msg.text.contains("Alice &lt;SG&gt;"));
         assert!(status_msg.text.contains("S$11.99"));
         assert!(status_msg.text.contains("⏳"));
-        assert!(status_msg.text.contains("+65 **** 5678"));
+        assert!(!status_msg.text.contains(raw_mobile));
         let Some(ReplyMarkup::InlineKeyboard(kb)) = &status_msg.reply_markup else {
             panic!("expected inline keyboard on /status");
         };
         let buttons: Vec<_> = kb.inline_keyboard.iter().flatten().collect();
         assert!(buttons.iter().any(|b| b.text.contains("Attach Proof")));
         assert!(buttons.iter().any(|b| b.text.contains("Cancel Claim")));
-        assert!(buttons.iter().any(|b| b.text.contains("DM Reminders")));
+        assert!(buttons.iter().any(|b| b.text.contains("DM On")));
         assert!(buttons.iter().any(|b| b.text.contains("New Plan")));
     }
 
@@ -1931,7 +1931,7 @@ async fn resume_paused_plan_advances_stale_next_bill_date() {
         .text
         .clone();
     assert!(
-        edited.contains("2026-04-15"),
+        edited.contains("15 Apr 2026"),
         "expected upcoming bill date in resume message, got: {edited}"
     );
 }
@@ -2842,7 +2842,7 @@ async fn dm_status_snooze_and_billnow_multi_plan_guards() {
         }
     }
 
-    // 1. `/status` in DM shows ALL 3 plans with native Copy Invite + Share + Bill Now + Edit buttons ONLY for hosted plans (zero raw https://t.me/ text).
+    // 1. `/status` in DM shows ALL 3 plans with decluttered host buttons (Bill Now, Members, Manage) and zero raw https://t.me/ text.
     handle_command(&ctx, &dm_msg(1, alice.clone(), "/status"))
         .await
         .expect("dm status");
@@ -2860,39 +2860,37 @@ async fn dm_status_snooze_and_billnow_multi_plan_guards() {
         assert!(
             status
                 .text
-                .contains(r#"<a href="https://t.me/alice3001">Alice</a>: host"#)
+                .contains(r#"<a href="https://t.me/alice3001">Alice</a> — host"#)
         );
         assert!(
             status
                 .text
-                .contains(r#"<a href="https://t.me/bob3002">Bob</a>: not billed yet"#)
+                .contains(r#"<a href="https://t.me/bob3002">Bob</a> — unbilled"#)
         );
         let Some(ReplyMarkup::InlineKeyboard(kb)) = &status.reply_markup else {
             panic!("expected keyboard on dm /status");
         };
         let btns: Vec<_> = kb.inline_keyboard.iter().flatten().collect();
         assert!(btns.iter().any(|b| {
-            b.copy_text
-                == Some(CopyTextButton {
-                    text: "https://t.me/CenvyBot?start=join_pln-dm-a".to_string(),
+            b.callback_data.as_deref().and_then(decode_callback)
+                == Some(CallbackAction::Edit {
+                    plan_id: "pln-dm-a".to_string(),
+                    field: "menu".to_string(),
                 })
         }));
         assert!(btns.iter().any(|b| {
-            b.copy_text
-                == Some(CopyTextButton {
-                    text: "https://t.me/CenvyBot?start=join_pln-dm-b".to_string(),
+            b.callback_data.as_deref().and_then(decode_callback)
+                == Some(CallbackAction::Edit {
+                    plan_id: "pln-dm-b".to_string(),
+                    field: "menu".to_string(),
                 })
         }));
         assert!(!btns.iter().any(|b| {
-            b.copy_text
-                == Some(CopyTextButton {
-                    text: "https://t.me/CenvyBot?start=join_pln-grp-c".to_string(),
+            b.callback_data.as_deref().and_then(decode_callback)
+                == Some(CallbackAction::Edit {
+                    plan_id: "pln-grp-c".to_string(),
+                    field: "menu".to_string(),
                 })
-        }));
-        assert!(btns.iter().any(|b| {
-            b.url
-                .as_deref()
-                .is_some_and(|u| u.starts_with("https://t.me/share/url?url="))
         }));
         assert!(btns.iter().any(|b| {
             b.callback_data.as_deref().and_then(decode_callback)
@@ -2901,8 +2899,8 @@ async fn dm_status_snooze_and_billnow_multi_plan_guards() {
                 })
         }));
         assert!(
-            !btns.iter().any(|b| b.text.contains("DM Reminders")),
-            "DM /status should omit group DM Reminders button"
+            !btns.iter().any(|b| b.text.contains("DM On")),
+            "DM /status should omit group DM On button"
         );
     }
 
@@ -3610,7 +3608,7 @@ async fn nav_and_billnow_callbacks_work_end_to_end_including_non_host_rejection(
     // 6. Nav::help and Nav::edit both reply privately in group!
     for (cq_id, target, expected_snippet) in [
         ("cb-nav-help", "help", "<b>Commands</b>"),
-        ("cb-nav-edit", "edit", "<b>Edit Plan</b>"),
+        ("cb-nav-edit", "edit", "<b>Manage Plan</b>"),
     ] {
         let q = callback_query(
             cq_id,
@@ -3675,7 +3673,7 @@ async fn dm_edit_group_plan_end_to_end_and_cross_group_blocked() {
     .await
     .expect("create group plan");
 
-    // 1. DM `/status` renders `⚙️ Edit` pointing directly to `Edit { plan_id, field: "menu" }`
+    // 1. DM `/status` renders `⚙️ Manage` pointing directly to `Edit { plan_id, field: "menu" }`
     //    and omits dead `✅ I Paid` for the host!
     handle_command(&ctx, &dm_msg(1, host.clone(), "/status"))
         .await
@@ -3688,7 +3686,7 @@ async fn dm_edit_group_plan_end_to_end_and_cross_group_blocked() {
         };
         let btns: Vec<_> = kb.inline_keyboard.iter().flatten().collect();
         assert!(btns.iter().any(|b| {
-            b.text == "⚙️ Edit"
+            b.text == "⚙️ Manage"
                 && b.callback_data.as_deref().and_then(decode_callback)
                     == Some(CallbackAction::Edit {
                         plan_id: "pln-grp-edit".to_string(),
@@ -3699,7 +3697,7 @@ async fn dm_edit_group_plan_end_to_end_and_cross_group_blocked() {
         assert!(!btns.iter().any(|b| b.text.contains("I Paid")));
     }
 
-    // 2. Tapping `⚙️ Edit` (`field: "menu"`) in DM opens that group plan's edit menu!
+    // 2. Tapping `⚙️ Manage` (`field: "menu"`) in DM opens that group plan's manage hub!
     let edit_menu_q = callback_query(
         "cb-dm-edit-menu",
         host.clone(),
@@ -3716,7 +3714,7 @@ async fn dm_edit_group_plan_end_to_end_and_cross_group_blocked() {
     {
         let edits = api.edited_messages.lock().expect("lock");
         let last = edits.last().expect("edit menu edited in place");
-        assert!(last.text.contains("<b>Edit Plan</b>"));
+        assert!(last.text.contains("<b>Manage Plan</b>"));
         assert!(last.text.contains("Family Plan"));
         assert!(last.text.contains("S$18.00"));
     }
@@ -4224,8 +4222,10 @@ async fn multi_plan_editplan_preserves_other_plans_and_scopes_archive_session_cl
         sent_last.text
     );
     assert!(
-        sent_last.text.contains("<b>Edit Plan</b> — <b>Plan B</b>"),
-        "expected Plan B single-plan edit menu header above its controls: {}",
+        sent_last
+            .text
+            .contains("<b>Manage Plan</b> — <b>Plan B</b>"),
+        "expected Plan B single-plan manage menu header above its controls: {}",
         sent_last.text
     );
     let sent_kb = match &sent_last.reply_markup {
@@ -4969,16 +4969,24 @@ async fn rich_status_renders_location_share_seats_cycle_summary_dm_badges_and_ac
         let msgs = api.sent_messages.lock().expect("lock");
         let last = msgs.last().expect("msg");
         assert!(last.text.contains("📍 Group: Flatmates"), "{}", last.text);
-        assert!(last.text.contains("S$5.25</b>/person"), "{}", last.text);
-        assert!(last.text.contains("3/4 seats"), "{}", last.text);
         assert!(
-            last.text.contains("2026-04: billed 2 (1 DM, 1 group)"),
+            last.text.contains("<b>S$21.00</b> (S$5.25 ea · 3/4 seats)"),
             "{}",
             last.text
         );
-        assert!(last.text.contains("· 🔔 DM"), "{}", last.text);
-        assert!(last.text.contains("· group only"), "{}", last.text);
+        assert!(
+            last.text.contains("Last bill: 2026-04 (2 billed)"),
+            "{}",
+            last.text
+        );
+        assert!(last.text.contains(" ✓"), "{}", last.text);
+        assert!(last.text.contains(" ⚠"), "{}", last.text);
         assert!(last.text.contains("⏸"), "{}", last.text);
+        assert!(
+            last.text.contains("<i>✓ Bot DM on · ⚠ Not registered</i>"),
+            "{}",
+            last.text
+        );
 
         let Some(ReplyMarkup::InlineKeyboard(kb)) = &last.reply_markup else {
             panic!("expected inline keyboard");
@@ -5001,12 +5009,6 @@ async fn rich_status_renders_location_share_seats_cycle_summary_dm_badges_and_ac
             plan_id: "pln-rich".to_string(),
             field: "menu".to_string(),
         }));
-        assert!(cbs.contains(&CallbackAction::History {
-            plan_id: "pln-rich".to_string(),
-        }));
-        assert!(cbs.contains(&CallbackAction::RemindNow {
-            plan_id: "pln-rich".to_string(),
-        }));
         assert!(
             kb.inline_keyboard
                 .iter()
@@ -5015,15 +5017,15 @@ async fn rich_status_renders_location_share_seats_cycle_summary_dm_badges_and_ac
         );
     }
 
-    // 2. Non-host with pending claim (Alice) sees Attach Proof + Cancel Claim + Snooze + Activity + Leave.
+    // 2. Non-host with pending claim (Alice) sees Attach Proof + Cancel Claim + Snooze + Leave.
     handle_command(&ctx, &group_msg(chat_id, 2, alice, "/status", None))
         .await
         .expect("alice status");
     {
         let msgs = api.sent_messages.lock().expect("lock");
         let last = msgs.last().expect("msg");
-        assert!(!last.text.contains("· 🔔 DM"));
-        assert!(!last.text.contains("· group only"));
+        assert!(!last.text.contains(" ✓"));
+        assert!(!last.text.contains(" ⚠"));
         let Some(ReplyMarkup::InlineKeyboard(kb)) = &last.reply_markup else {
             panic!("expected inline keyboard");
         };
@@ -5040,9 +5042,6 @@ async fn rich_status_renders_location_share_seats_cycle_summary_dm_badges_and_ac
             claim_id: "clm-r1".to_string(),
         }));
         assert!(cbs.contains(&CallbackAction::Snooze {
-            plan_id: "pln-rich".to_string(),
-        }));
-        assert!(cbs.contains(&CallbackAction::History {
             plan_id: "pln-rich".to_string(),
         }));
         assert!(cbs.contains(&CallbackAction::LeavePlan {
@@ -5123,7 +5122,8 @@ async fn full_twelve_control_edit_plan_hub_from_group_and_dm_blocks_cross_group(
         .await
         .expect("host member");
 
-    // 1. `/editplan` with 1 plan renders the full 12-control single-plan hub directly!
+    // 1. `/editplan` with 1 plan renders the progressive-disclosure Manage hub, and tapping
+    //    `✏️ Edit Details` (`field: "fields"`) opens the 2-column grid of all 9 editable fields!
     handle_command(
         &ctx,
         &group_msg(group_a, 1, host.clone(), "/editplan", None),
@@ -5134,8 +5134,9 @@ async fn full_twelve_control_edit_plan_hub_from_group_and_dm_blocks_cross_group(
         let msgs = api.sent_messages.lock().expect("lock");
         let hub = msgs.last().expect("hub");
         assert!(hub.text.contains("📍 Group: Flatmates"), "{}", hub.text);
+        assert!(hub.text.contains("PayNow: <code>"), "{}", hub.text);
         let Some(ReplyMarkup::InlineKeyboard(kb)) = &hub.reply_markup else {
-            panic!("expected 12-control keyboard");
+            panic!("expected manage hub keyboard");
         };
         let cbs: Vec<_> = kb
             .inline_keyboard
@@ -5143,22 +5144,70 @@ async fn full_twelve_control_edit_plan_hub_from_group_and_dm_blocks_cross_group(
             .flatten()
             .filter_map(|b| b.callback_data.as_deref().and_then(decode_callback))
             .collect();
+        for field in ["skip", "fields", "pause", "arch"] {
+            assert!(
+                cbs.contains(&CallbackAction::Edit {
+                    plan_id: "pln-e12".to_string(),
+                    field: field.to_string(),
+                }),
+                "missing manage hub control ed:pln-e12:{field}"
+            );
+        }
+        assert!(cbs.contains(&CallbackAction::RemindNow {
+            plan_id: "pln-e12".to_string(),
+        }));
+        assert!(cbs.contains(&CallbackAction::History {
+            plan_id: "pln-e12".to_string(),
+        }));
+        assert!(kb.inline_keyboard.iter().flatten().any(|b| {
+            b.copy_text
+                == Some(CopyTextButton {
+                    text: "https://t.me/CenvyBot?start=join_pln-e12".to_string(),
+                })
+        }));
+    }
+
+    handle_edit_callback(
+        &ctx,
+        &callback_query(
+            "cb-e-fields",
+            host.clone(),
+            group_a,
+            99,
+            &CallbackAction::Edit {
+                plan_id: "pln-e12".to_string(),
+                field: "fields".to_string(),
+            },
+        ),
+        "pln-e12",
+        "fields",
+    )
+    .await
+    .expect("fields submenu");
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        let fields_msg = edits.last().expect("fields submenu");
+        let kb = fields_msg
+            .reply_markup
+            .as_ref()
+            .expect("fields submenu keyboard");
+        let cbs: Vec<_> = kb
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .filter_map(|b| b.callback_data.as_deref().and_then(decode_callback))
+            .collect();
         for field in [
-            "name", "price", "day", "cad", "seats", "paynow", "seat", "rnd", "rem", "pause", "arch",
+            "name", "price", "day", "cad", "seats", "paynow", "seat", "rnd", "rem", "menu",
         ] {
             assert!(
                 cbs.contains(&CallbackAction::Edit {
                     plan_id: "pln-e12".to_string(),
                     field: field.to_string(),
                 }),
-                "missing control ed:pln-e12:{field}"
+                "missing edit details control ed:pln-e12:{field}"
             );
         }
-        assert!(cbs.contains(&CallbackAction::MemberAction {
-            plan_id: "pln-e12".to_string(),
-            action: "list".to_string(),
-            user_id: "0".to_string(),
-        }));
     }
 
     // 2. Edit Name (in group)
@@ -5845,8 +5894,8 @@ async fn billnow_unfilled_seats_warning_billnow_confirm_and_live_billing_card_re
         .find(|e| e.message_id == saved_msg_id)
         .expect("expected live billing card edit on summary_message_id");
     assert!(
-        live_edit.text.contains("Alice") && live_edit.text.contains("settled"),
-        "live billing card should reflect settled balance: {}",
+        live_edit.text.contains("Alice") && live_edit.text.contains("paid"),
+        "live billing card should reflect paid balance: {}",
         live_edit.text
     );
 }
@@ -7274,7 +7323,7 @@ async fn status_and_members_render_host_not_billed_yet_settled_and_username_link
             .expect("member");
     }
 
-    // 1. Before any billing cycle: host shows `host`, Alice & Bob show `not billed yet`,
+    // 1. Before any billing cycle: host shows `host`, Alice & Bob show `unbilled`,
     //    Alice has https://t.me/alice_u and Bob falls back to tg://user?id=7103.
     handle_command(&ctx, &dm_msg(1, host.clone(), "/status"))
         .await
@@ -7283,24 +7332,24 @@ async fn status_and_members_render_host_not_billed_yet_settled_and_username_link
         let msgs = api.sent_messages.lock().expect("lock");
         let text = &msgs.last().expect("status").text;
         assert!(
-            text.contains(r#"• <a href="https://t.me/host_one">HostOne</a>: host"#),
+            text.contains(r#"• <a href="https://t.me/host_one">HostOne</a> — host"#),
             "expected host label: {text}"
         );
         assert!(
-            !text.contains("HostOne</a>: settled"),
-            "host must not be labelled settled: {text}"
+            !text.contains("HostOne</a> — paid"),
+            "host must not be labelled paid: {text}"
         );
         assert!(
-            text.contains(r#"• <a href="https://t.me/alice_u">Alice</a>: not billed yet"#),
-            "expected Alice not billed yet with t.me link: {text}"
+            text.contains(r#"• <a href="https://t.me/alice_u">Alice</a> — unbilled ✓"#),
+            "expected Alice unbilled with t.me link: {text}"
         );
         assert!(
-            text.contains(r#"• <a href="tg://user?id=7103">Bob NoHandle</a>: not billed yet"#),
-            "expected Bob not billed yet with tg:// fallback: {text}"
+            text.contains(r#"• <a href="tg://user?id=7103">Bob NoHandle</a> — unbilled ⚠"#),
+            "expected Bob unbilled with tg:// fallback: {text}"
         );
     }
 
-    // 2. Members list & single member view also show `host` / `not billed yet` and @username links.
+    // 2. Members list & single member view also show `host` / `unbilled` and @username links.
     handle_callback_query(
         &callback_query(
             "cb-lbl-list",
@@ -7320,16 +7369,14 @@ async fn status_and_members_render_host_not_billed_yet_settled_and_username_link
     {
         let edits = api.edited_messages.lock().expect("lock");
         let list_text = &edits.last().expect("list edit").text;
-        assert!(list_text.contains(r#"• <a href="https://t.me/host_one">HostOne</a>: host"#));
+        assert!(list_text.contains(r#"• <a href="https://t.me/host_one">HostOne</a> — host"#));
+        assert!(list_text.contains(r#"• <a href="https://t.me/alice_u">Alice</a> — unbilled ✓"#));
         assert!(
-            list_text.contains(r#"• <a href="https://t.me/alice_u">Alice</a>: not billed yet"#)
-        );
-        assert!(
-            list_text.contains(r#"• <a href="tg://user?id=7103">Bob NoHandle</a>: not billed yet"#)
+            list_text.contains(r#"• <a href="tg://user?id=7103">Bob NoHandle</a> — unbilled ⚠"#)
         );
     }
 
-    // 3. After billing Alice and confirming her payment, Alice shows `settled` while Bob still shows `not billed yet`!
+    // 3. After billing Alice and confirming her payment, Alice shows `paid` while Bob still shows `unbilled`!
     repo.append_ledger_entry(&LedgerEntry {
         id: "led-lbl-1".to_string(),
         plan_id: "pln-ux-lbl".to_string(),
@@ -7364,14 +7411,14 @@ async fn status_and_members_render_host_not_billed_yet_settled_and_username_link
         let msgs = api.sent_messages.lock().expect("lock");
         let text = &msgs.last().expect("status").text;
         assert!(
-            text.contains(r#"• <a href="https://t.me/alice_u">Alice</a>: settled"#),
-            "expected Alice settled after payment: {text}"
+            text.contains(r#"• <a href="https://t.me/alice_u">Alice</a> — paid ✓"#),
+            "expected Alice paid after payment: {text}"
         );
         assert!(
-            text.contains(r#"• <a href="tg://user?id=7103">Bob NoHandle</a>: not billed yet"#),
-            "expected Bob still not billed yet: {text}"
+            text.contains(r#"• <a href="tg://user?id=7103">Bob NoHandle</a> — unbilled ⚠"#),
+            "expected Bob still unbilled: {text}"
         );
-        assert!(text.contains(r#"• <a href="https://t.me/host_one">HostOne</a>: host"#));
+        assert!(text.contains(r#"• <a href="https://t.me/host_one">HostOne</a> — host"#));
     }
 
     handle_callback_query(
@@ -7394,7 +7441,8 @@ async fn status_and_members_render_host_not_billed_yet_settled_and_username_link
         let edits = api.edited_messages.lock().expect("lock");
         let text = &edits.last().expect("view edit").text;
         assert!(text.contains(r#"<a href="https://t.me/alice_u">Alice</a>"#));
-        assert!(text.contains("Balance: settled"), "got: {text}");
+        assert!(text.contains("Balance: paid"), "got: {text}");
+        assert!(text.contains("Bot DM: ✓ Registered"), "got: {text}");
     }
     let _ = (alice, bob);
 }
@@ -7541,7 +7589,7 @@ async fn member_charge_share_and_custom_charge_unsettle_with_guards_and_card_ref
         let kb = last.reply_markup.as_ref().expect("kb");
         let buttons: Vec<_> = kb.inline_keyboard.iter().flatten().collect();
         assert!(buttons.iter().any(|b| {
-            b.text == "➕ Charge Share (S$5.00)"
+            b.text == "➕ Charge (S$5.00)"
                 && b.callback_data.as_deref().and_then(decode_callback)
                     == Some(CallbackAction::MemberAction {
                         plan_id: "pln-chg".to_string(),
@@ -7846,7 +7894,7 @@ async fn dm_dashboard_navigation_edits_in_place_and_ignores_not_modified() {
                 plan_id: "pln-dmnav".to_string(),
                 field: "menu".to_string(),
             },
-            "<b>Edit Plan</b>",
+            "<b>Manage Plan</b>",
         ),
         (
             "cb-dmnav-members",
@@ -8066,4 +8114,735 @@ async fn router_backfills_group_chat_title_on_recognized_commands_and_callbacks(
             .as_deref(),
         Some("Flatmates 2027")
     );
+}
+
+#[tokio::test]
+async fn skip_next_bill_advances_date_without_billing_and_enforces_guards() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let group_a = -108100;
+    let group_b = -108199;
+    let host = user(8101, "Host", Some("host8101"));
+    let member = user(8102, "Alice", Some("alice8102"));
+
+    let proxy = PayNowProxy::parse("91234567").expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-skip".to_string(),
+        chat_id: group_a.to_string(),
+        chat_title: Some("Skip Squad".to_string()),
+        name: "Cloud Storage".to_string(),
+        host_user_id: "8101".to_string(),
+        proxy,
+        total_cents: 1200,
+        cadence: Cadence::Monthly,
+        anchor_day: 3,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        split_seats: Some(2),
+        reminder_days: vec![3, 7],
+        next_bill_date: CivilDate::new(2027, 1, 3).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create plan");
+    repo.upsert_plan_member("pln-skip", "8101", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("host member");
+    repo.upsert_plan_member("pln-skip", "8102", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("alice member");
+
+    // 1. Guards: non-host and cross-group are rejected without advancing next_bill_date.
+    for (cq_id, caller, chat_id) in [
+        ("cb-skip-nonhost", member.clone(), group_a),
+        ("cb-skip-xgrp", host.clone(), group_b),
+    ] {
+        handle_callback_query(
+            &callback_query(
+                cq_id,
+                caller,
+                chat_id,
+                50,
+                &CallbackAction::Edit {
+                    plan_id: "pln-skip".to_string(),
+                    field: "skip".to_string(),
+                },
+            ),
+            &ctx,
+        )
+        .await
+        .expect("guard");
+        let ans = api
+            .answered_callbacks
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("ans")
+            .clone();
+        assert_eq!(ans.show_alert, Some(true), "case {cq_id}");
+        assert_eq!(
+            repo.get_plan("pln-skip")
+                .await
+                .expect("get")
+                .expect("plan")
+                .plan
+                .next_bill_date,
+            CivilDate::new(2027, 1, 3).expect("unchanged")
+        );
+    }
+
+    // 2. Host taps Skip Next Bill in DM -> advances next_bill_date by 1 cycle, NO cycle/debits,
+    //    answers "Skipped 3 Jan 2027 → next bill 3 Feb 2027.", and refreshes Manage hub in-place!
+    handle_callback_query(
+        &callback_query(
+            "cb-skip-ok",
+            host.clone(),
+            host.id,
+            77,
+            &CallbackAction::Edit {
+                plan_id: "pln-skip".to_string(),
+                field: "skip".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("host skip");
+
+    let updated = repo.get_plan("pln-skip").await.expect("get").expect("plan");
+    assert_eq!(
+        updated.plan.next_bill_date,
+        CivilDate::new(2027, 2, 3).expect("feb 3")
+    );
+    assert_eq!(updated.plan.cycle_count, 0);
+    assert!(
+        repo.get_latest_cycle("pln-skip")
+            .await
+            .expect("cyc")
+            .is_none()
+    );
+    assert!(
+        repo.list_ledger_entries("pln-skip")
+            .await
+            .expect("led")
+            .is_empty()
+    );
+
+    {
+        let ans = api
+            .answered_callbacks
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("ans")
+            .clone();
+        assert_eq!(
+            ans.text.as_deref(),
+            Some("Skipped 3 Jan 2027 → next bill 3 Feb 2027.")
+        );
+        assert_eq!(ans.show_alert, Some(false));
+        let edits = api.edited_messages.lock().expect("lock");
+        let last_edit = edits.last().expect("manage hub refreshed");
+        assert_eq!(last_edit.message_id, 77);
+        assert!(last_edit.text.contains("<b>Manage Plan</b>"));
+        assert!(last_edit.text.contains("3 Feb 2027"));
+    }
+
+    // 3. Paused and archived plans reject Skip Next Bill.
+    for (status, expected_msg) in [
+        (
+            PlanStatus::Paused,
+            "Only active plans can skip the next bill.",
+        ),
+        (PlanStatus::Archived, "Plan is archived."),
+    ] {
+        repo.update_plan(
+            "pln-skip",
+            &PlanPatch {
+                status: Some(status),
+                ..PlanPatch::default()
+            },
+            NOW_ISO,
+        )
+        .await
+        .expect("update status");
+        handle_callback_query(
+            &callback_query(
+                "cb-skip-blocked",
+                host.clone(),
+                host.id,
+                77,
+                &CallbackAction::Edit {
+                    plan_id: "pln-skip".to_string(),
+                    field: "skip".to_string(),
+                },
+            ),
+            &ctx,
+        )
+        .await
+        .expect("blocked skip");
+        let ans = api
+            .answered_callbacks
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("ans")
+            .clone();
+        assert_eq!(ans.text.as_deref(), Some(expected_msg));
+        assert_eq!(ans.show_alert, Some(true));
+        assert_eq!(
+            repo.get_plan("pln-skip")
+                .await
+                .expect("get")
+                .expect("plan")
+                .plan
+                .next_bill_date,
+            CivilDate::new(2027, 2, 3).expect("unchanged")
+        );
+    }
+}
+
+#[tokio::test]
+async fn member_nickname_set_clear_renders_in_status_members_pending_and_blocks_idor() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let group_id = -108200;
+    let other_group = -108299;
+    let host = user(8201, "Host", Some("host8201"));
+    let emoji_member = user(8202, "1️⃣", None);
+    let stranger = user(8299, "Secret Outsider", Some("outsider8299"));
+
+    repo.upsert_user(
+        "8201",
+        "Host",
+        Some("host8201"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("host");
+    repo.upsert_user("8202", "1️⃣", None, Some(false), None, NOW_ISO)
+        .await
+        .expect("emoji user");
+    repo.upsert_user(
+        "8299",
+        "Secret Outsider",
+        Some("outsider8299"),
+        Some(false),
+        None,
+        NOW_ISO,
+    )
+    .await
+    .expect("stranger");
+
+    let proxy = PayNowProxy::parse("91234567").expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-nick".to_string(),
+        chat_id: group_id.to_string(),
+        chat_title: Some("Flatmates".to_string()),
+        name: "Music Family".to_string(),
+        host_user_id: "8201".to_string(),
+        proxy,
+        total_cents: 1200,
+        cadence: Cadence::Monthly,
+        anchor_day: 3,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        split_seats: Some(2),
+        reminder_days: vec![3, 7],
+        next_bill_date: CivilDate::new(2027, 1, 3).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create plan");
+    repo.upsert_plan_member("pln-nick", "8201", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("host member");
+    repo.upsert_plan_member("pln-nick", "8202", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("emoji member");
+
+    // 1. Guards: stranger IDOR (never leaks "Secret Outsider"), host-self, non-host, cross-group.
+    for (cq_id, caller, chat_id, target, expected) in [
+        (
+            "cb-nn-idor",
+            host.clone(),
+            host.id,
+            "8299",
+            "Member not found.",
+        ),
+        (
+            "cb-nn-self",
+            host.clone(),
+            host.id,
+            "8201",
+            "You can't set a nickname for yourself.",
+        ),
+        (
+            "cb-nn-nonhost",
+            emoji_member.clone(),
+            group_id,
+            "8202",
+            "Only the plan host can manage members.",
+        ),
+        (
+            "cb-nn-xgrp",
+            host.clone(),
+            other_group,
+            "8202",
+            "Only the plan host can manage members.",
+        ),
+    ] {
+        handle_callback_query(
+            &callback_query(
+                cq_id,
+                caller,
+                chat_id,
+                60,
+                &CallbackAction::MemberAction {
+                    plan_id: "pln-nick".to_string(),
+                    action: "nn".to_string(),
+                    user_id: target.to_string(),
+                },
+            ),
+            &ctx,
+        )
+        .await
+        .expect("guard");
+        let ans = api
+            .answered_callbacks
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("ans")
+            .clone();
+        assert_eq!(ans.text.as_deref(), Some(expected), "case {cq_id}");
+        assert_eq!(ans.show_alert, Some(true), "case {cq_id}");
+    }
+    assert!(
+        !api.all_outbound_text().contains("Secret Outsider"),
+        "IDOR stranger name must never leak"
+    );
+
+    // 2. Host taps 🏷 Nickname ("nn") on emoji user `1️⃣` -> ForceReply prompt -> >40 chars re-prompts -> "Marcus" saves!
+    handle_callback_query(
+        &callback_query(
+            "cb-nn-ok",
+            host.clone(),
+            host.id,
+            60,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-nick".to_string(),
+                action: "nn".to_string(),
+                user_id: "8202".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("nn prompt");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let prompt = msgs.last().expect("prompt");
+        assert!(prompt.text.contains("1️⃣"));
+        assert!(prompt.text.contains("<code>clear</code>"));
+        assert!(matches!(
+            prompt.reply_markup,
+            Some(ReplyMarkup::ForceReply(_))
+        ));
+    }
+
+    // Too long (> 40 chars) re-prompts without closing session.
+    let too_long = "A".repeat(41);
+    assert!(
+        handle_setup_text_reply(&ctx, &dm_msg(61, host.clone(), &too_long))
+            .await
+            .expect("too long")
+    );
+    assert!(
+        repo.get_setup_session(&setup_session_key(host.id, host.id), NOW_ISO)
+            .await
+            .expect("sess")
+            .is_some()
+    );
+
+    // Valid nickname "Marcus" updates plan_members.nickname and clears session.
+    assert!(
+        handle_setup_text_reply(&ctx, &dm_msg(62, host.clone(), "Marcus"))
+            .await
+            .expect("set marcus")
+    );
+    assert!(
+        repo.get_setup_session(&setup_session_key(host.id, host.id), NOW_ISO)
+            .await
+            .expect("sess")
+            .is_none()
+    );
+    assert_eq!(
+        api.sent_messages
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("reply")
+            .text,
+        "🏷 Nickname updated to <b>Marcus</b>."
+    );
+
+    // 3. `/status`, `👥 Members`, single member view, and `PendingClaims` all render "Marcus"!
+    handle_command(&ctx, &dm_msg(63, host.clone(), "/status"))
+        .await
+        .expect("status with nickname");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let text = &msgs.last().expect("status").text;
+        assert!(
+            text.contains(r#"• <a href="tg://user?id=8202">Marcus</a> — unbilled ⚠"#),
+            "expected Marcus in /status: {text}"
+        );
+        assert!(
+            !text.contains("1️⃣"),
+            "raw emoji should be replaced in /status: {text}"
+        );
+    }
+
+    handle_callback_query(
+        &callback_query(
+            "cb-nn-list",
+            host.clone(),
+            host.id,
+            64,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-nick".to_string(),
+                action: "list".to_string(),
+                user_id: "0".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("members list with nickname");
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        let edit = edits.last().expect("list edit");
+        assert!(
+            edit.text
+                .contains(r#"• <a href="tg://user?id=8202">Marcus</a> — unbilled ⚠"#)
+        );
+        let kb = edit.reply_markup.as_ref().expect("kb");
+        assert!(
+            kb.inline_keyboard
+                .iter()
+                .flatten()
+                .any(|b| b.text.contains("Marcus"))
+        );
+    }
+
+    handle_callback_query(
+        &callback_query(
+            "cb-nn-view",
+            host.clone(),
+            host.id,
+            64,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-nick".to_string(),
+                action: "v".to_string(),
+                user_id: "8202".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("single member view with nickname");
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        let edit = edits.last().expect("view edit");
+        assert!(
+            edit.text
+                .contains(r#"<a href="tg://user?id=8202">Marcus</a>"#)
+        );
+        assert!(edit.text.contains("Telegram: 1️⃣"), "got: {}", edit.text);
+        assert!(
+            edit.text
+                .contains("Bot DM: ⚠ Not registered (share invite link)"),
+            "got: {}",
+            edit.text
+        );
+    }
+
+    repo.create_pending_claim(&PaymentClaim {
+        id: "clm-nn-1".to_string(),
+        plan_id: "pln-nick".to_string(),
+        member_user_id: "8202".to_string(),
+        amount_cents: 600,
+        proof_file_id: None,
+        status: ClaimStatus::Pending,
+        reviewed_by: None,
+        created_at: NOW_ISO.to_string(),
+        reviewed_at: None,
+    })
+    .await
+    .expect("pending claim");
+    handle_callback_query(
+        &callback_query(
+            "cb-nn-pnd",
+            host.clone(),
+            host.id,
+            64,
+            &CallbackAction::PendingClaims {
+                plan_id: "pln-nick".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("pending claims with nickname");
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        let edit = edits.last().expect("pending edit");
+        assert!(
+            edit.text.contains("Marcus"),
+            "expected Marcus in pending claims: {}",
+            edit.text
+        );
+    }
+
+    // 4. Clearing nickname via "clear" restores `1️⃣`.
+    handle_callback_query(
+        &callback_query(
+            "cb-nn-clear-prompt",
+            host.clone(),
+            host.id,
+            64,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-nick".to_string(),
+                action: "nn".to_string(),
+                user_id: "8202".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("clear prompt");
+    assert!(
+        handle_setup_text_reply(&ctx, &dm_msg(65, host.clone(), "CLEAR"))
+            .await
+            .expect("clear reply")
+    );
+    assert_eq!(
+        api.sent_messages
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("clear msg")
+            .text,
+        "🏷 Nickname cleared."
+    );
+    handle_command(&ctx, &dm_msg(66, host, "/status"))
+        .await
+        .expect("status after clear");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let text = &msgs.last().expect("status").text;
+        assert!(
+            text.contains(r#"• <a href="tg://user?id=8202">1️⃣</a> — unbilled ⏳ ⚠"#),
+            "expected restored emoji display name: {text}"
+        );
+        assert!(!text.contains("Marcus"), "nickname must be cleared: {text}");
+    }
+    let _ = stranger;
+}
+
+#[tokio::test]
+async fn mobile_status_layout_badges_short_date_labels_and_four_button_cap() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let host = user(8301, "Host", Some("host8301"));
+    repo.upsert_user(
+        "8301",
+        "Host",
+        Some("host8301"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("host");
+    repo.upsert_user(
+        "8302",
+        "PaidFriend",
+        Some("paid8302"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("paid friend");
+    repo.upsert_user("8303", "NewFriend", None, Some(false), None, NOW_ISO)
+        .await
+        .expect("new friend");
+
+    let proxy = PayNowProxy::parse("91234567").expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-mob".to_string(),
+        chat_id: "8301".to_string(),
+        chat_title: None,
+        name: "Streaming".to_string(),
+        host_user_id: "8301".to_string(),
+        proxy,
+        total_cents: 1500,
+        cadence: Cadence::Monthly,
+        anchor_day: 3,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        split_seats: Some(3),
+        reminder_days: vec![3, 7],
+        next_bill_date: CivilDate::new(2027, 1, 3).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create plan");
+    for uid in ["8301", "8302", "8303"] {
+        repo.upsert_plan_member("pln-mob", uid, MemberStatus::Active, NOW_ISO)
+            .await
+            .expect("member");
+    }
+    repo.append_ledger_entry(&LedgerEntry {
+        id: "led-mob-1".to_string(),
+        plan_id: "pln-mob".to_string(),
+        cycle_id: None,
+        member_user_id: "8302".to_string(),
+        kind: LedgerEntryKind::Debit,
+        amount_cents: 500,
+        note: None,
+        actor_user_id: "8301".to_string(),
+        created_at: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("debit");
+    repo.append_ledger_entry(&LedgerEntry {
+        id: "led-mob-2".to_string(),
+        plan_id: "pln-mob".to_string(),
+        cycle_id: None,
+        member_user_id: "8302".to_string(),
+        kind: LedgerEntryKind::PaymentConfirmed,
+        amount_cents: 500,
+        note: None,
+        actor_user_id: "8301".to_string(),
+        created_at: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("pay");
+
+    handle_command(&ctx, &dm_msg(1, host, "/status"))
+        .await
+        .expect("mobile status");
+    let msgs = api.sent_messages.lock().expect("lock");
+    let status = msgs.last().expect("status msg");
+
+    // Clean mobile formatting assertions
+    assert!(
+        status.text.contains("<b>Streaming</b> · Monthly"),
+        "{}",
+        status.text
+    );
+    assert!(
+        status
+            .text
+            .contains("<b>S$15.00</b> (S$5.00 ea · 3/3 seats)"),
+        "{}",
+        status.text
+    );
+    assert!(
+        status.text.contains("Next: 3 Jan 2027 · 📍 DM only"),
+        "{}",
+        status.text
+    );
+    assert!(
+        !status.text.contains("+65 **** 4567"),
+        "PayNow mask omitted on /status: {}",
+        status.text
+    );
+    assert!(
+        status
+            .text
+            .contains(r#"• <a href="https://t.me/host8301">Host</a> — host"#),
+        "{}",
+        status.text
+    );
+    assert!(
+        status
+            .text
+            .contains(r#"• <a href="https://t.me/paid8302">PaidFriend</a> — paid ✓"#),
+        "{}",
+        status.text
+    );
+    assert!(
+        status
+            .text
+            .contains(r#"• <a href="tg://user?id=8303">NewFriend</a> — unbilled ⚠"#),
+        "{}",
+        status.text
+    );
+    assert!(
+        status
+            .text
+            .contains("\n\n<i>✓ Bot DM on · ⚠ Not registered</i>"),
+        "{}",
+        status.text
+    );
+
+    // <= 4 plan buttons for a hosted plan (excluding the bottom footer `+ New Plan` row)
+    let Some(ReplyMarkup::InlineKeyboard(kb)) = &status.reply_markup else {
+        panic!("expected inline keyboard");
+    };
+    assert_eq!(
+        kb.inline_keyboard.len(),
+        3,
+        "expected 2 plan rows + 1 footer row: {:?}",
+        kb.inline_keyboard
+    );
+    let plan_buttons: Vec<_> = kb.inline_keyboard[..2].iter().flatten().collect();
+    assert_eq!(
+        plan_buttons.len(),
+        4,
+        "expected exactly 4 plan buttons: {plan_buttons:?}"
+    );
+    let labels: Vec<&str> = plan_buttons.iter().map(|b| b.text.as_str()).collect();
+    assert_eq!(
+        labels,
+        vec!["💳 Preview QR", "🧾 Bill Now", "👥 Members", "⚙️ Manage"]
+    );
+    assert_eq!(kb.inline_keyboard[2].len(), 1);
+    assert_eq!(kb.inline_keyboard[2][0].text, "➕ New Plan");
 }

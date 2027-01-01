@@ -11,8 +11,8 @@ use storage::{PlanRecord, SetupSessionRecord, SqlExecutor};
 use crate::callbacks::CallbackAction;
 use crate::callbacks_handler::notify_member_dm_best_effort;
 use crate::commands::{
-    count_active_slots, format_balance_summary, refresh_cycle_summary_card, send_private_reply,
-    send_private_reply_for_callback,
+    count_active_slots, format_balance_summary, invite_button_row, refresh_cycle_summary_card,
+    send_private_reply, send_private_reply_for_callback,
 };
 use crate::context::{BotContext, BotError, IdGenerator};
 use crate::formatting::{
@@ -34,8 +34,10 @@ use crate::telegram_api::{
 pub(crate) const FLOW_ADD_MEMBER: &str = "add_member";
 pub(crate) const FLOW_MEMBER_CREDIT: &str = "member_credit";
 pub(crate) const FLOW_MEMBER_CHARGE: &str = "member_charge";
+pub(crate) const FLOW_MEMBER_NICKNAME: &str = "member_nickname";
 
 const MAX_MEMBER_LIST_BUTTONS: usize = 12;
+const MAX_NICKNAME_CHARS: usize = 40;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AddMemberSession {
@@ -281,7 +283,10 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
                 edit_or_send(ctx, &chat_id_str, mid, text, Some(kb)).await?;
             } else {
                 let replace_in_place = msg.text.as_deref().is_some_and(|t| {
-                    t.contains("👥 Members") || t.contains("Edit Plan") || t.starts_with("👤 ")
+                    t.contains("👥 Members")
+                        || t.contains("Manage Plan")
+                        || t.contains("Edit Plan")
+                        || t.starts_with("👤 ")
                 });
                 if replace_in_place {
                     edit_or_send_private(
@@ -564,6 +569,60 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
             let sent = send_force_reply_prompt(ctx, chat_id, &prompt, None).await?;
             let sess_key = setup_session_key(chat_id, cq.from.id);
             save_member_credit_session(
+                ctx,
+                &sess_key,
+                &MemberCreditSession {
+                    plan_id: plan_id.to_owned(),
+                    target_user_id: target_uid.to_owned(),
+                    prompt_message_id: message_id_opt(&sent),
+                },
+            )
+            .await?;
+        }
+        "nn" => {
+            if target_uid == plan_record.plan.host_user_id {
+                answer_callback(
+                    ctx,
+                    &cq.id,
+                    "You can't set a nickname for yourself.",
+                    true,
+                    answered,
+                )
+                .await?;
+                return Ok(());
+            }
+            if !is_member_associated_with_plan(ctx, plan_id, target_uid).await? {
+                answer_callback(ctx, &cq.id, "Member not found.", true, answered).await?;
+                return Ok(());
+            }
+            let nicknames = ctx.repo.list_plan_member_nicknames(plan_id).await?;
+            let member_name = match nicknames.get(target_uid) {
+                Some(nick) => nick.clone(),
+                None => ctx
+                    .repo
+                    .get_user(target_uid)
+                    .await?
+                    .map(|u| u.display_name)
+                    .unwrap_or_else(|| format!("User {target_uid}")),
+            };
+            answer_callback(ctx, &cq.id, "Reply with a nickname.", false, answered).await?;
+
+            let prompt = if is_private {
+                format!(
+                    "Reply with a nickname for <b>{}</b> (max {MAX_NICKNAME_CHARS} chars, or <code>clear</code> to reset).",
+                    escape_html(&member_name)
+                )
+            } else {
+                let mention = format_user_mention(&caller_id, &cq.from.display_name());
+                format!(
+                    "{mention}, reply with a nickname for <b>{}</b> (max {MAX_NICKNAME_CHARS} chars, or <code>clear</code> to reset).",
+                    escape_html(&member_name)
+                )
+            };
+
+            let sent = send_force_reply_prompt(ctx, chat_id, &prompt, None).await?;
+            let sess_key = setup_session_key(chat_id, cq.from.id);
+            save_member_nickname_session(
                 ctx,
                 &sess_key,
                 &MemberCreditSession {
@@ -996,6 +1055,14 @@ pub(crate) async fn handle_member_text_reply_with_record<
             upsert_sender(ctx, from).await?;
             handle_member_charge_text_step(ctx, msg, from, session_key, session, text).await
         }
+        FLOW_MEMBER_NICKNAME => {
+            let session: MemberCreditSession = serde_json::from_str(&record.state_json)?;
+            if !matches_group_prompt(msg, session.prompt_message_id) {
+                return Ok(false);
+            }
+            upsert_sender(ctx, from).await?;
+            handle_member_nickname_text_step(ctx, msg, from, session_key, session, text).await
+        }
         _ => Ok(false),
     }
 }
@@ -1413,6 +1480,185 @@ async fn handle_member_charge_text_step<E: SqlExecutor, A: TelegramApi, I: IdGen
     Ok(true)
 }
 
+async fn handle_member_nickname_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    msg: &TelegramMessage,
+    from: &TelegramUser,
+    session_key: &str,
+    mut session: MemberCreditSession,
+    text: &str,
+) -> Result<bool, BotError> {
+    let chat_id = msg.chat.id;
+    let chat_id_str = chat_id.to_string();
+    let is_private = msg.chat.chat_type == "private";
+    let caller_id = from.id.to_string();
+
+    let Some(plan_record) = ctx.repo.get_plan(&session.plan_id).await? else {
+        ctx.repo.delete_setup_session(session_key).await?;
+        send_private_reply(
+            ctx,
+            chat_id,
+            is_private,
+            Some(from.id),
+            "Plan not found.",
+            Some(msg.message_id),
+            None,
+            true,
+        )
+        .await?;
+        return Ok(true);
+    };
+
+    if plan_record.plan.host_user_id != caller_id
+        || (!is_private && plan_record.plan.chat_id != chat_id_str)
+    {
+        ctx.repo.delete_setup_session(session_key).await?;
+        send_private_reply(
+            ctx,
+            chat_id,
+            is_private,
+            Some(from.id),
+            "Only the plan host can manage members.",
+            Some(msg.message_id),
+            None,
+            true,
+        )
+        .await?;
+        return Ok(true);
+    }
+
+    if plan_record.plan.status == PlanStatus::Archived {
+        ctx.repo.delete_setup_session(session_key).await?;
+        send_private_reply(
+            ctx,
+            chat_id,
+            is_private,
+            Some(from.id),
+            "Plan is archived.",
+            Some(msg.message_id),
+            None,
+            true,
+        )
+        .await?;
+        return Ok(true);
+    }
+
+    if session.target_user_id == plan_record.plan.host_user_id
+        || !is_member_associated_with_plan(ctx, &plan_record.plan.id, &session.target_user_id)
+            .await?
+    {
+        ctx.repo.delete_setup_session(session_key).await?;
+        send_private_reply(
+            ctx,
+            chat_id,
+            is_private,
+            Some(from.id),
+            "Member not found.",
+            Some(msg.message_id),
+            None,
+            true,
+        )
+        .await?;
+        return Ok(true);
+    }
+
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("clear") || trimmed == "-" {
+        let updated = ctx
+            .repo
+            .set_member_nickname(
+                &plan_record.plan.id,
+                &session.target_user_id,
+                None,
+                ctx.now_iso,
+            )
+            .await?;
+        ctx.repo.delete_setup_session(session_key).await?;
+        if updated {
+            let _ = refresh_cycle_summary_card(ctx, &plan_record).await;
+            send_private_reply(
+                ctx,
+                chat_id,
+                is_private,
+                Some(from.id),
+                "🏷 Nickname cleared.",
+                Some(msg.message_id),
+                None,
+                true,
+            )
+            .await?;
+        } else {
+            send_private_reply(
+                ctx,
+                chat_id,
+                is_private,
+                Some(from.id),
+                "Member not found.",
+                Some(msg.message_id),
+                None,
+                true,
+            )
+            .await?;
+        }
+        return Ok(true);
+    }
+
+    let char_count = trimmed.chars().count();
+    if char_count == 0 || char_count > MAX_NICKNAME_CHARS {
+        let sent = send_force_reply_prompt(
+            ctx,
+            chat_id,
+            &format!(
+                "Nickname must be 1–{MAX_NICKNAME_CHARS} chars (or reply <code>clear</code> to reset, /cancel to stop)."
+            ),
+            Some(msg.message_id),
+        )
+        .await?;
+        session.prompt_message_id = message_id_opt(&sent);
+        save_member_nickname_session(ctx, session_key, &session).await?;
+        return Ok(true);
+    }
+
+    let updated = ctx
+        .repo
+        .set_member_nickname(
+            &plan_record.plan.id,
+            &session.target_user_id,
+            Some(trimmed),
+            ctx.now_iso,
+        )
+        .await?;
+    ctx.repo.delete_setup_session(session_key).await?;
+    if updated {
+        let _ = refresh_cycle_summary_card(ctx, &plan_record).await;
+        send_private_reply(
+            ctx,
+            chat_id,
+            is_private,
+            Some(from.id),
+            &format!("🏷 Nickname updated to <b>{}</b>.", escape_html(trimmed)),
+            Some(msg.message_id),
+            None,
+            true,
+        )
+        .await?;
+    } else {
+        send_private_reply(
+            ctx,
+            chat_id,
+            is_private,
+            Some(from.id),
+            "Member not found.",
+            Some(msg.message_id),
+            None,
+            true,
+        )
+        .await?;
+    }
+
+    Ok(true)
+}
+
 async fn is_member_associated_with_plan<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     plan_id: &str,
@@ -1500,6 +1746,7 @@ async fn render_members_list<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
 ) -> Result<(String, InlineKeyboardMarkup), BotError> {
     let plan = &plan_record.plan;
     let members = ctx.repo.list_plan_members(&plan.id).await?;
+    let nicknames = ctx.repo.list_plan_member_nicknames(&plan.id).await?;
     let entries = ctx.repo.list_ledger_entries(&plan.id).await?;
     let balances = compute_member_balances(&entries)?;
     let active_ledger_users: BTreeSet<&str> =
@@ -1520,6 +1767,7 @@ async fn render_members_list<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     );
 
     let mut rows = Vec::new();
+    let mut has_non_host = false;
 
     if non_removed.is_empty() {
         text.push_str("\n• No members yet.");
@@ -1527,8 +1775,10 @@ async fn render_members_list<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         text.push('\n');
         for (idx, member) in non_removed.iter().enumerate() {
             let user_rec = users_by_id.get(&member.user_id);
-            let display_name = user_rec
-                .map(|u| u.display_name.clone())
+            let display_name = nicknames
+                .get(&member.user_id)
+                .cloned()
+                .or_else(|| user_rec.map(|u| u.display_name.clone()))
                 .unwrap_or_else(|| format!("User {}", member.user_id));
             let username = user_rec.and_then(|u| u.username.as_deref());
             let dm_enabled = user_rec.is_some_and(|u| u.dm_enabled);
@@ -1541,15 +1791,12 @@ async fn render_members_list<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 format_user_mention_with_username(&member.user_id, &display_name, username);
             let paused_tag = if is_paused { " ⏸" } else { "" };
             if is_host {
-                let _ = writeln!(text, "• {mention}: host{paused_tag}");
+                let _ = writeln!(text, "• {mention} — host{paused_tag}");
             } else {
-                let dm_tag = if dm_enabled {
-                    " · 🔔 DM"
-                } else {
-                    " · group only"
-                };
-                let bal_text = format_member_balance_label(bal, false, has_ledger_activity);
-                let _ = writeln!(text, "• {mention}: {bal_text}{paused_tag}{dm_tag}");
+                has_non_host = true;
+                let reg_badge = if dm_enabled { " ✓" } else { " ⚠" };
+                let bal_text = format_member_compact_status(bal, has_ledger_activity);
+                let _ = writeln!(text, "• {mention} — {bal_text}{paused_tag}{reg_badge}");
             }
 
             if idx < MAX_MEMBER_LIST_BUTTONS {
@@ -1561,11 +1808,11 @@ async fn render_members_list<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 } else if bal > 0 {
                     format_sgd(bal)
                 } else if bal < 0 {
-                    format!("credit {}", format_sgd_abs(bal))
+                    format!("+{}", format_sgd_abs(bal))
                 } else if !has_ledger_activity {
-                    "not billed yet".to_string()
+                    "unbilled".to_string()
                 } else {
-                    "settled".to_string()
+                    "paid".to_string()
                 };
                 if let Some(btn) = callback_button(
                     format!("👤 {short_name} ({bal_or_status})"),
@@ -1581,43 +1828,43 @@ async fn render_members_list<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         }
     }
 
-    if plan.status != PlanStatus::Archived
-        && let Some(btn) = callback_button(
+    if plan.status != PlanStatus::Archived {
+        if let Some(btn) = callback_button(
             "➕ Add Member",
             &CallbackAction::MemberAction {
                 plan_id: plan.id.clone(),
                 action: "add".to_string(),
                 user_id: "0".to_string(),
             },
-        )
-    {
-        rows.push(vec![btn]);
+        ) {
+            rows.push(vec![btn]);
+        }
+
+        rows.push(invite_button_row(
+            ctx.bot_username,
+            &plan.id,
+            &plan.name,
+            "📋 Copy Invite",
+            "📤 Share",
+        ));
     }
 
-    let mut nav_row = Vec::new();
     if let Some(btn) = callback_button(
-        "⚙️ Edit Plan",
-        &CallbackAction::Edit {
-            plan_id: plan.id.clone(),
-            field: "menu".to_string(),
-        },
-    ) {
-        nav_row.push(btn);
-    }
-    if let Some(btn) = callback_button(
-        "📊 My Plans",
+        "⬅️ Back",
         &CallbackAction::Nav {
             target: "status".to_string(),
         },
     ) {
-        nav_row.push(btn);
+        rows.push(vec![btn]);
     }
-    if !nav_row.is_empty() {
-        rows.push(nav_row);
+
+    let mut rendered = text.trim_end().to_string();
+    if has_non_host {
+        rendered.push_str("\n\n<i>✓ Bot DM on · ⚠ Not registered</i>");
     }
 
     Ok((
-        text.trim_end().to_string(),
+        rendered,
         InlineKeyboardMarkup {
             inline_keyboard: rows,
         },
@@ -1631,6 +1878,7 @@ async fn render_single_member_view<E: SqlExecutor, A: TelegramApi, I: IdGenerato
 ) -> Result<Option<(String, InlineKeyboardMarkup)>, BotError> {
     let plan = &plan_record.plan;
     let members = ctx.repo.list_plan_members(&plan.id).await?;
+    let nicknames = ctx.repo.list_plan_member_nicknames(&plan.id).await?;
     let entries = ctx.repo.list_ledger_entries(&plan.id).await?;
     let balances = compute_member_balances(&entries)?;
 
@@ -1641,10 +1889,12 @@ async fn render_single_member_view<E: SqlExecutor, A: TelegramApi, I: IdGenerato
     }
 
     let user_rec = ctx.repo.get_user(target_uid).await?;
-    let display_name = user_rec
+    let orig_name = user_rec
         .as_ref()
         .map(|u| u.display_name.clone())
         .unwrap_or_else(|| format!("User {target_uid}"));
+    let nickname = nicknames.get(target_uid);
+    let display_name = nickname.cloned().unwrap_or_else(|| orig_name.clone());
     let username = user_rec.as_ref().and_then(|u| u.username.as_deref());
     let dm_enabled = user_rec.as_ref().is_some_and(|u| u.dm_enabled);
     let has_ledger_activity = entries.iter().any(|e| e.member_user_id == target_uid);
@@ -1659,24 +1909,31 @@ async fn render_single_member_view<E: SqlExecutor, A: TelegramApi, I: IdGenerato
         None => "Not enrolled",
     };
     let dm_label = if dm_enabled {
-        "🔔 DM reminders ON"
+        "✓ Registered"
     } else {
-        "Group only (no DM)"
+        "⚠ Not registered (share invite link)"
     };
     let bal_summary = format_member_balance_label(bal, is_host, has_ledger_activity);
     let mention = format_user_mention_with_username(target_uid, &display_name, username);
+    let telegram_line = if nickname.is_some() {
+        format!("\nTelegram: {}", escape_html(&orig_name))
+    } else {
+        String::new()
+    };
 
     let text = format!(
-        "👤 <b>{mention}</b> — <b>{}</b>\n\
+        "👤 <b>{mention}</b> — <b>{}</b>{telegram_line}\n\
          Status: {status_label}\n\
          Balance: {bal_summary}\n\
-         Delivery: {dm_label}",
+         Bot DM: {dm_label}",
         escape_html(&plan.name),
     );
 
     let mut rows = Vec::new();
 
     if !is_archived {
+        // Row 1: Mark Paid (when bal > 0) + Charge (share) (when !is_host and share known)
+        let mut row1 = Vec::new();
         if bal > 0
             && let Some(btn) = callback_button(
                 format!("✅ Mark Paid ({})", format_sgd(bal)),
@@ -1687,23 +1944,38 @@ async fn render_single_member_view<E: SqlExecutor, A: TelegramApi, I: IdGenerato
                 },
             )
         {
-            rows.push(vec![btn]);
+            row1.push(btn);
+        }
+
+        if !is_host
+            && let Some(share) = preview_member_share_cents(plan, &members)
+            && let Some(btn) = callback_button(
+                format!("➕ Charge ({})", format_sgd_u64(share)),
+                &CallbackAction::MemberAction {
+                    plan_id: plan.id.clone(),
+                    action: "cs".to_string(),
+                    user_id: target_uid.to_owned(),
+                },
+            )
+        {
+            row1.push(btn);
+        }
+        if !row1.is_empty() {
+            rows.push(row1);
         }
 
         if !is_host {
-            let share_cents = preview_member_share_cents(plan, &members);
-            let mut charge_row = Vec::new();
-            if let Some(share) = share_cents
-                && let Some(btn) = callback_button(
-                    format!("➕ Charge Share ({})", format_sgd_u64(share)),
-                    &CallbackAction::MemberAction {
-                        plan_id: plan.id.clone(),
-                        action: "cs".to_string(),
-                        user_id: target_uid.to_owned(),
-                    },
-                )
-            {
-                charge_row.push(btn);
+            // Row 2: Credit + Custom Charge
+            let mut row2 = Vec::new();
+            if let Some(btn) = callback_button(
+                "💳 Credit",
+                &CallbackAction::MemberAction {
+                    plan_id: plan.id.clone(),
+                    action: "cr".to_string(),
+                    user_id: target_uid.to_owned(),
+                },
+            ) {
+                row2.push(btn);
             }
             if let Some(btn) = callback_button(
                 "➕ Custom Charge",
@@ -1713,22 +1985,23 @@ async fn render_single_member_view<E: SqlExecutor, A: TelegramApi, I: IdGenerato
                     user_id: target_uid.to_owned(),
                 },
             ) {
-                charge_row.push(btn);
+                row2.push(btn);
             }
-            if !charge_row.is_empty() {
-                rows.push(charge_row);
+            if !row2.is_empty() {
+                rows.push(row2);
             }
 
-            let mut action_row = Vec::new();
+            // Row 3: Nickname + Pause/Resume
+            let mut row3 = Vec::new();
             if let Some(btn) = callback_button(
-                "💳 Add Credit",
+                "🏷 Nickname",
                 &CallbackAction::MemberAction {
                     plan_id: plan.id.clone(),
-                    action: "cr".to_string(),
+                    action: "nn".to_string(),
                     user_id: target_uid.to_owned(),
                 },
             ) {
-                action_row.push(btn);
+                row3.push(btn);
             }
             match member.map(|m| m.status) {
                 Some(MemberStatus::Active) => {
@@ -1740,7 +2013,7 @@ async fn render_single_member_view<E: SqlExecutor, A: TelegramApi, I: IdGenerato
                             user_id: target_uid.to_owned(),
                         },
                     ) {
-                        action_row.push(btn);
+                        row3.push(btn);
                     }
                 }
                 Some(MemberStatus::Paused) => {
@@ -1752,30 +2025,33 @@ async fn render_single_member_view<E: SqlExecutor, A: TelegramApi, I: IdGenerato
                             user_id: target_uid.to_owned(),
                         },
                     ) {
-                        action_row.push(btn);
+                        row3.push(btn);
                     }
                 }
                 _ => {}
             }
-            if !action_row.is_empty() {
-                rows.push(action_row);
-            }
-
-            if member.is_some_and(|m| m.status != MemberStatus::Removed)
-                && let Some(btn) = callback_button(
-                    "❌ Remove",
-                    &CallbackAction::MemberAction {
-                        plan_id: plan.id.clone(),
-                        action: "rm".to_string(),
-                        user_id: target_uid.to_owned(),
-                    },
-                )
-            {
-                rows.push(vec![btn]);
+            if !row3.is_empty() {
+                rows.push(row3);
             }
         }
     }
 
+    // Row 4: Remove (when !is_archived && !is_host && not removed) + Members
+    let mut row4 = Vec::new();
+    if !is_archived
+        && !is_host
+        && member.is_some_and(|m| m.status != MemberStatus::Removed)
+        && let Some(btn) = callback_button(
+            "❌ Remove",
+            &CallbackAction::MemberAction {
+                plan_id: plan.id.clone(),
+                action: "rm".to_string(),
+                user_id: target_uid.to_owned(),
+            },
+        )
+    {
+        row4.push(btn);
+    }
     if let Some(btn) = callback_button(
         "⬅️ Members",
         &CallbackAction::MemberAction {
@@ -1784,7 +2060,10 @@ async fn render_single_member_view<E: SqlExecutor, A: TelegramApi, I: IdGenerato
             user_id: "0".to_string(),
         },
     ) {
-        rows.push(vec![btn]);
+        row4.push(btn);
+    }
+    if !row4.is_empty() {
+        rows.push(row4);
     }
 
     Ok(Some((
@@ -2051,6 +2330,18 @@ async fn save_add_member_session<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
     Ok(())
 }
 
+fn format_member_compact_status(bal: i64, has_ledger_activity: bool) -> String {
+    if bal > 0 {
+        format!("<b>{}</b>", format_sgd(bal))
+    } else if bal < 0 {
+        format!("+{}", format_sgd_abs(bal))
+    } else if !has_ledger_activity {
+        "unbilled".to_string()
+    } else {
+        "paid".to_string()
+    }
+}
+
 fn format_member_balance_label(bal: i64, is_host: bool, has_ledger_activity: bool) -> String {
     if is_host {
         "host".to_string()
@@ -2059,9 +2350,9 @@ fn format_member_balance_label(bal: i64, is_host: bool, has_ledger_activity: boo
     } else if bal < 0 {
         format!("credit <b>{}</b>", format_sgd_abs(bal))
     } else if !has_ledger_activity {
-        "not billed yet".to_string()
+        "unbilled".to_string()
     } else {
-        "settled".to_string()
+        "paid".to_string()
     }
 }
 
@@ -2087,6 +2378,19 @@ async fn save_member_charge_session<E: SqlExecutor, A: TelegramApi, I: IdGenerat
     let expires_at = ctx.iso_plus_secs(SETUP_SESSION_TTL_SECS);
     ctx.repo
         .save_setup_session(session_key, FLOW_MEMBER_CHARGE, &state_json, &expires_at)
+        .await?;
+    Ok(())
+}
+
+async fn save_member_nickname_session<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    session_key: &str,
+    state: &MemberCreditSession,
+) -> Result<(), BotError> {
+    let state_json = serde_json::to_string(state)?;
+    let expires_at = ctx.iso_plus_secs(SETUP_SESSION_TTL_SECS);
+    ctx.repo
+        .save_setup_session(session_key, FLOW_MEMBER_NICKNAME, &state_json, &expires_at)
         .await?;
     Ok(())
 }

@@ -906,6 +906,59 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         rows.iter().map(parse_plan_member_row).collect()
     }
 
+    /// Sets or clears a host-assigned display nickname for a non-removed plan member.
+    ///
+    /// Trims non-empty nicknames and maps blank/whitespace-only inputs to `NULL`.
+    /// Returns `Ok(true)` if a non-removed membership row was updated, or `Ok(false)` otherwise.
+    pub async fn set_member_nickname(
+        &self,
+        plan_id: &str,
+        user_id: &str,
+        nickname: Option<&str>,
+        now_iso: &str,
+    ) -> Result<bool, StorageError> {
+        let normalized = nickname.and_then(normalize_non_empty);
+        let affected = self
+            .exec
+            .execute(
+                "UPDATE plan_members
+                 SET nickname = ?, updated_at = ?
+                 WHERE plan_id = ? AND user_id = ? AND status != 'removed'",
+                &[
+                    opt_str_value(normalized.as_deref()),
+                    SqlValue::Text(now_iso.to_owned()),
+                    SqlValue::Text(plan_id.to_owned()),
+                    SqlValue::Text(user_id.to_owned()),
+                ],
+            )
+            .await?;
+        Ok(affected > 0)
+    }
+
+    /// Lists host-assigned nicknames for all non-removed members of a plan.
+    pub async fn list_plan_member_nicknames(
+        &self,
+        plan_id: &str,
+    ) -> Result<BTreeMap<String, String>, StorageError> {
+        let rows = self
+            .exec
+            .query_all(
+                "SELECT user_id, nickname
+                 FROM plan_members
+                 WHERE plan_id = ? AND nickname IS NOT NULL AND status != 'removed'",
+                &[SqlValue::Text(plan_id.to_owned())],
+            )
+            .await?;
+        let mut nicknames = BTreeMap::new();
+        for row in &rows {
+            let user_id = row.get_str(0)?.to_owned();
+            if let Some(nick) = normalize_non_empty(row.get_str(1)?) {
+                nicknames.insert(user_id, nick);
+            }
+        }
+        Ok(nicknames)
+    }
+
     /// Atomically inserts a billing cycle, its member debit ledger entries, and advances the plan schedule.
     ///
     /// Returns `Ok(true)` if the cycle was newly created, or `Ok(false)` if a cycle with the same
@@ -1746,7 +1799,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
             ),
             SqlStatement::new(
                 "UPDATE plan_members
-                 SET status = 'removed', updated_at = ?
+                 SET status = 'removed', nickname = NULL, updated_at = ?
                  WHERE user_id = ?
                    AND NOT EXISTS (SELECT 1 FROM plans WHERE host_user_id = ? AND status != 'archived')",
                 vec![

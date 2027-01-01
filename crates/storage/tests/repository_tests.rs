@@ -2145,3 +2145,120 @@ async fn backfill_chat_title_updates_null_and_renamed_titles_idempotently() {
         Some("SG Flatmates 2027")
     );
 }
+
+#[tokio::test]
+async fn member_nickname_set_clear_list_and_forget_user_wipes_nickname() {
+    let repo = setup_repo().await;
+    let due = CivilDate::new(2027, 1, 3).expect("date");
+    repo.create_plan(&sample_plan_input("pln_nn", "-100700", due))
+        .await
+        .expect("create plan");
+
+    repo.upsert_user(
+        "u_emoji",
+        "1️⃣",
+        None,
+        Some(false),
+        None,
+        "2027-01-01T00:00:00Z",
+    )
+    .await
+    .expect("upsert u_emoji");
+    repo.upsert_user(
+        "u_bob",
+        "Bob",
+        None,
+        Some(true),
+        None,
+        "2027-01-01T00:00:00Z",
+    )
+    .await
+    .expect("upsert u_bob");
+    repo.upsert_plan_member(
+        "pln_nn",
+        "u_emoji",
+        MemberStatus::Active,
+        "2027-01-01T00:00:00Z",
+    )
+    .await
+    .expect("add u_emoji");
+    repo.upsert_plan_member(
+        "pln_nn",
+        "u_bob",
+        MemberStatus::Removed,
+        "2027-01-01T00:00:00Z",
+    )
+    .await
+    .expect("add removed u_bob");
+
+    // Non-existent and removed members return Ok(false).
+    assert!(
+        !repo
+            .set_member_nickname("pln_nn", "u_missing", Some("Ghost"), "2027-01-01T00:01:00Z")
+            .await
+            .expect("missing member")
+    );
+    assert!(
+        !repo
+            .set_member_nickname("pln_nn", "u_bob", Some("Bobby"), "2027-01-01T00:01:00Z")
+            .await
+            .expect("removed member")
+    );
+
+    // Setting trims whitespace and persists in list_plan_member_nicknames.
+    assert!(
+        repo.set_member_nickname(
+            "pln_nn",
+            "u_emoji",
+            Some("  Marcus  "),
+            "2027-01-01T00:02:00Z"
+        )
+        .await
+        .expect("set nickname")
+    );
+    let map = repo
+        .list_plan_member_nicknames("pln_nn")
+        .await
+        .expect("list nicknames");
+    assert_eq!(map.get("u_emoji").map(String::as_str), Some("Marcus"));
+    assert_eq!(map.len(), 1);
+
+    // Blank/whitespace maps to NULL (clears nickname).
+    assert!(
+        repo.set_member_nickname("pln_nn", "u_emoji", Some("   "), "2027-01-01T00:03:00Z")
+            .await
+            .expect("blank clears nickname")
+    );
+    assert!(
+        repo.list_plan_member_nicknames("pln_nn")
+            .await
+            .expect("list empty")
+            .is_empty()
+    );
+
+    // Re-set nickname, then verify forget_user clears nickname = NULL in raw table.
+    assert!(
+        repo.set_member_nickname("pln_nn", "u_emoji", Some("Marcus"), "2027-01-01T00:04:00Z")
+            .await
+            .expect("re-set nickname")
+    );
+    let forget = repo
+        .forget_user("u_emoji", "2027-01-01T00:05:00Z")
+        .await
+        .expect("forget u_emoji");
+    assert_eq!(forget, storage::ForgetResult::Forgotten);
+    let raw_nick = repo
+        .executor()
+        .query_one(
+            "SELECT status, nickname FROM plan_members WHERE plan_id = ? AND user_id = ?",
+            &[
+                SqlValue::Text("pln_nn".into()),
+                SqlValue::Text("u_emoji".into()),
+            ],
+        )
+        .await
+        .expect("query raw")
+        .expect("row exists");
+    assert_eq!(raw_nick.get_str(0).expect("status"), "removed");
+    assert_eq!(raw_nick.get_opt_str(1).expect("nickname"), None);
+}
