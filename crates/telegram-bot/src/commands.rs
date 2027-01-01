@@ -1,14 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ledger_core::{
-    CycleDebitRequest, LedgerEntry, LedgerEntryKind, MemberStatus, PlanStatus, advance_cycle_date,
-    build_cycle_debits, compute_member_balances,
+    CycleDebitRequest, LedgerEntry, LedgerEntryKind, MemberStatus, Plan, PlanMember, PlanStatus,
+    advance_cycle_date, build_cycle_debits, compute_member_balances, preview_member_share_cents,
 };
-use storage::{ForgetResult, PlanRecord, RecordCycleInput, SqlExecutor};
+use storage::{ForgetResult, PlanPatch, PlanRecord, RecordCycleInput, SqlExecutor};
 
 use crate::callbacks::CallbackAction;
 use crate::callbacks_handler::{MemberQrOutcome, build_member_qr_artifact, prepare_member_qr};
 use crate::context::{BotContext, BotError, IdGenerator};
+use crate::edit_flow::{
+    build_edit_plan_keyboard, build_single_plan_edit_keyboard, render_edit_plan_menu,
+};
 use crate::formatting::{
     MemberBalanceDisplay, PlanStatusSummary, cadence_label, escape_html, format_billing_card,
     format_sgd, format_sgd_abs, format_sgd_u64, format_status_text, format_user_mention,
@@ -16,18 +19,44 @@ use crate::formatting::{
 };
 use crate::router::upsert_sender;
 use crate::scheduler::{billing_card_keyboard, enqueue_dm_billing_card};
-use crate::setup_flow::{
-    build_edit_plan_keyboard, callback_button, setup_session_key, start_new_plan_flow,
-};
+use crate::setup_flow::{callback_button, setup_session_key, start_new_plan_flow};
 use crate::telegram_api::{
-    EphemeralMessageParameters, InlineKeyboardButton, InlineKeyboardMarkup, ReplyMarkup,
-    SendDocumentRequest, SendMessageRequest, SendPhotoRequest, TelegramApi, TelegramMessage,
-    TelegramUser, telegram_share_url,
+    EditMessageTextRequest, EphemeralMessageParameters, InlineKeyboardButton, InlineKeyboardMarkup,
+    ReplyMarkup, SendDocumentRequest, SendMessageRequest, SendPhotoRequest, TelegramApi,
+    TelegramMessage, TelegramUser, telegram_share_url,
 };
 
 const MAX_SYNC_BILLNOW_DM_PHOTOS: usize = 10;
-const MAX_STATUS_PLANS: usize = 10;
+const MAX_STATUS_PLANS: usize = 8;
 const MAX_STATUS_HTML_CHARS: usize = 4_000;
+
+pub(crate) fn count_active_slots(plan: &Plan, members: &[PlanMember]) -> u64 {
+    let unique_billable: BTreeSet<&str> = members
+        .iter()
+        .filter(|m| {
+            m.plan_id == plan.id
+                && m.status == MemberStatus::Active
+                && m.user_id != plan.host_user_id
+        })
+        .map(|m| m.user_id.as_str())
+        .collect();
+    (unique_billable.len() as u64).saturating_add(u64::from(plan.host_participates))
+}
+
+pub(crate) fn plan_location_label(record: &PlanRecord) -> String {
+    if !record.plan.chat_id.starts_with('-') {
+        "DM only".to_string()
+    } else if let Some(title) = record
+        .chat_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("Group: {title}")
+    } else {
+        "Group".to_string()
+    }
+}
 
 /// Parses a Telegram slash command, stripping an optional `@bot_username` suffix.
 ///
@@ -546,6 +575,21 @@ async fn handle_billnow<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         return Ok(());
     };
 
+    if let Some((warn_text, warn_kb)) = check_unfilled_seats_warning(ctx, selected).await? {
+        send_private_reply(
+            ctx,
+            msg.chat.id,
+            is_private,
+            Some(caller.id),
+            &warn_text,
+            Some(msg.message_id),
+            Some(ReplyMarkup::InlineKeyboard(warn_kb)),
+            true,
+        )
+        .await?;
+        return Ok(());
+    }
+
     let reply_to_message_id = (selected.plan.chat_id == chat_id_str).then_some(msg.message_id);
     match execute_billnow_for_plan(ctx, selected, reply_to_message_id).await? {
         BillNowOutcome::NoMembers => {
@@ -603,6 +647,190 @@ async fn handle_billnow<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     Ok(())
 }
 
+/// Returns an unfilled-seat warning prompt & keyboard when `split_seats` is set and fewer seats
+/// are currently filled (while at least 1 active non-host member is enrolled).
+pub(crate) async fn check_unfilled_seats_warning<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    selected: &PlanRecord,
+) -> Result<Option<(String, InlineKeyboardMarkup)>, BotError> {
+    let Some(target) = selected.plan.split_seats else {
+        return Ok(None);
+    };
+
+    let members = ctx.repo.list_plan_members(&selected.plan.id).await?;
+    let active_non_host: u64 = members
+        .iter()
+        .filter(|m| {
+            m.plan_id == selected.plan.id
+                && m.status == MemberStatus::Active
+                && m.user_id != selected.plan.host_user_id
+        })
+        .map(|m| m.user_id.as_str())
+        .collect::<BTreeSet<_>>()
+        .len() as u64;
+    let active_slots = active_non_host.saturating_add(u64::from(selected.plan.host_participates));
+
+    if active_non_host == 0 || active_slots >= u64::from(target) {
+        return Ok(None);
+    }
+
+    let share = preview_member_share_cents(&selected.plan, &members)
+        .map(format_sgd_u64)
+        .unwrap_or_else(|| "S$0.00".to_string());
+    let text = format!(
+        "⚠️ Only <b>{active_slots}/{target}</b> seats filled for <b>{}</b>.\nEach joined member will be billed <b>{share}</b> (unfilled seats stay unbilled).",
+        escape_html(&selected.plan.name),
+    );
+    let mut row = Vec::new();
+    if let Some(btn) = callback_button(
+        "✅ Bill Anyway",
+        &CallbackAction::BillNowConfirm {
+            plan_id: selected.plan.id.clone(),
+        },
+    ) {
+        row.push(btn);
+    }
+    if let Some(btn) = callback_button(
+        "➕ Add Member",
+        &CallbackAction::MemberAction {
+            plan_id: selected.plan.id.clone(),
+            action: "add".to_string(),
+            user_id: "0".to_string(),
+        },
+    ) {
+        row.push(btn);
+    }
+    let kb = InlineKeyboardMarkup {
+        inline_keyboard: if row.is_empty() {
+            Vec::new()
+        } else {
+            vec![row]
+        },
+    };
+    Ok(Some((text, kb)))
+}
+
+/// Best-effort edits a group plan's latest billing summary card (`summary_message_id`) so live
+/// balances and pending badges stay current after payments are confirmed.
+pub(crate) async fn refresh_cycle_summary_card<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    plan_record: &PlanRecord,
+) -> Result<(), BotError> {
+    if !plan_record.plan.chat_id.starts_with('-') {
+        return Ok(());
+    }
+    let Some(latest_cycle) = ctx.repo.get_latest_cycle(&plan_record.plan.id).await? else {
+        return Ok(());
+    };
+    let Some(summary_message_id) = latest_cycle.summary_message_id.filter(|&id| id > 0) else {
+        return Ok(());
+    };
+
+    let (summary_text, summary_kb, _, _, _) =
+        build_billing_card_bundle(ctx, plan_record, &latest_cycle.cycle_key).await?;
+
+    let _ = ctx
+        .api
+        .edit_message_text(EditMessageTextRequest {
+            chat_id: plan_record.plan.chat_id.clone(),
+            message_id: summary_message_id,
+            text: summary_text,
+            parse_mode: Some("HTML"),
+            reply_markup: Some(summary_kb),
+        })
+        .await;
+
+    Ok(())
+}
+
+async fn build_billing_card_bundle<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    selected: &PlanRecord,
+    cycle_key: &str,
+) -> Result<
+    (
+        String,
+        InlineKeyboardMarkup,
+        Vec<PlanMember>,
+        BTreeMap<String, i64>,
+        BTreeMap<String, storage::UserRecord>,
+    ),
+    BotError,
+> {
+    let members = ctx.repo.list_plan_members(&selected.plan.id).await?;
+    let entries = ctx.repo.list_ledger_entries(&selected.plan.id).await?;
+    let balances = compute_member_balances(&entries)?;
+    let pending_claims = ctx.repo.list_pending_claims(&selected.plan.id).await?;
+    let pending_users: BTreeSet<&str> = pending_claims
+        .iter()
+        .map(|c| c.member_user_id.as_str())
+        .collect();
+
+    let mut seen = BTreeSet::new();
+    let mut paused_users = BTreeSet::new();
+    let mut user_ids = Vec::new();
+    for member in &members {
+        if member.status == MemberStatus::Paused {
+            paused_users.insert(member.user_id.as_str());
+        }
+        if member.status != MemberStatus::Removed && seen.insert(member.user_id.clone()) {
+            user_ids.push(member.user_id.clone());
+        }
+    }
+    for (uid, &bal) in &balances {
+        if bal != 0 && seen.insert(uid.clone()) {
+            user_ids.push(uid.clone());
+        }
+    }
+    let uid_refs: Vec<&str> = user_ids.iter().map(String::as_str).collect();
+    let users_by_id = ctx.repo.get_users_by_ids(&uid_refs).await?;
+
+    let owned_rows: Vec<OwnedMemberDisplay> = user_ids
+        .into_iter()
+        .map(|uid| {
+            let user_rec = users_by_id.get(&uid);
+            let display_name = user_rec
+                .map(|u| u.display_name.clone())
+                .unwrap_or_else(|| format!("User {uid}"));
+            let dm_enabled = user_rec.is_some_and(|u| u.dm_enabled);
+            let balance_cents = balances.get(&uid).copied().unwrap_or(0);
+            let has_pending_claim = pending_users.contains(uid.as_str());
+            let is_paused = paused_users.contains(uid.as_str());
+            OwnedMemberDisplay {
+                user_id: uid,
+                display_name,
+                balance_cents,
+                has_pending_claim,
+                dm_enabled,
+                is_paused,
+            }
+        })
+        .collect();
+    let display_rows: Vec<MemberBalanceDisplay<'_>> = owned_rows
+        .iter()
+        .map(|row| MemberBalanceDisplay {
+            user_id: &row.user_id,
+            display_name: &row.display_name,
+            balance_cents: row.balance_cents,
+            has_pending_claim: row.has_pending_claim,
+            dm_enabled: row.dm_enabled,
+            is_paused: row.is_paused,
+        })
+        .collect();
+
+    let summary_text = format_billing_card(
+        &selected.plan.name,
+        cycle_key,
+        selected.plan.total_cents,
+        &selected.paynow_proxy_mask,
+        &display_rows,
+    );
+    let summary_kb =
+        billing_card_keyboard(&selected.plan.id, &selected.plan.chat_id, ctx.bot_username);
+
+    Ok((summary_text, summary_kb, members, balances, users_by_id))
+}
+
 /// Shared billing execution used by both `/billnow` and the `Bill Now` inline button.
 ///
 /// Sends saveable PayNow QRs to billed DM-enabled members and posts the global billing summary
@@ -658,7 +886,7 @@ pub(crate) async fn execute_billnow_for_plan<E: SqlExecutor, A: TelegramApi, I: 
     let created = ctx
         .repo
         .record_cycle_with_debits(&RecordCycleInput {
-            cycle_id,
+            cycle_id: cycle_id.clone(),
             plan_id: selected.plan.id.clone(),
             cycle_key: cycle_key.clone(),
             due_date: today_sgt,
@@ -674,69 +902,12 @@ pub(crate) async fn execute_billnow_for_plan<E: SqlExecutor, A: TelegramApi, I: 
         return Ok(BillNowOutcome::AlreadyBilled { cycle_key });
     }
 
-    let entries = ctx.repo.list_ledger_entries(&selected.plan.id).await?;
-    let balances = compute_member_balances(&entries)?;
-    let pending_claims = ctx.repo.list_pending_claims(&selected.plan.id).await?;
-    let pending_users: BTreeSet<&str> = pending_claims
-        .iter()
-        .map(|c| c.member_user_id.as_str())
-        .collect();
-
-    let mut seen = BTreeSet::new();
-    let mut user_ids = Vec::new();
-    for member in &members {
-        if member.status != MemberStatus::Removed && seen.insert(member.user_id.clone()) {
-            user_ids.push(member.user_id.clone());
-        }
-    }
-    for (uid, &bal) in &balances {
-        if bal != 0 && seen.insert(uid.clone()) {
-            user_ids.push(uid.clone());
-        }
-    }
-    let uid_refs: Vec<&str> = user_ids.iter().map(String::as_str).collect();
-    let users_by_id = ctx.repo.get_users_by_ids(&uid_refs).await?;
-
-    let owned_rows: Vec<OwnedMemberDisplay> = user_ids
-        .into_iter()
-        .map(|uid| {
-            let display_name = users_by_id
-                .get(&uid)
-                .map(|u| u.display_name.clone())
-                .unwrap_or_else(|| format!("User {uid}"));
-            let balance_cents = balances.get(&uid).copied().unwrap_or(0);
-            let has_pending_claim = pending_users.contains(uid.as_str());
-            OwnedMemberDisplay {
-                user_id: uid,
-                display_name,
-                balance_cents,
-                has_pending_claim,
-            }
-        })
-        .collect();
-    let display_rows: Vec<MemberBalanceDisplay<'_>> = owned_rows
-        .iter()
-        .map(|row| MemberBalanceDisplay {
-            user_id: &row.user_id,
-            display_name: &row.display_name,
-            balance_cents: row.balance_cents,
-            has_pending_claim: row.has_pending_claim,
-        })
-        .collect();
-
-    let summary_text = format_billing_card(
-        &selected.plan.name,
-        &cycle_key,
-        selected.plan.total_cents,
-        &selected.paynow_proxy_mask,
-        &display_rows,
-    );
-    let summary_kb =
-        billing_card_keyboard(&selected.plan.id, &selected.plan.chat_id, ctx.bot_username);
+    let (summary_text, summary_kb, members, balances, users_by_id) =
+        build_billing_card_bundle(ctx, selected, &cycle_key).await?;
 
     // Post the summary card FIRST (before member DMs) so the group/host always gets confirmation
     // even under tight Workers subrequest budgets.
-    send_html(
+    let sent = send_html(
         ctx,
         &selected.plan.chat_id,
         &summary_text,
@@ -744,6 +915,12 @@ pub(crate) async fn execute_billnow_for_plan<E: SqlExecutor, A: TelegramApi, I: 
         Some(ReplyMarkup::InlineKeyboard(summary_kb)),
     )
     .await?;
+
+    if selected.plan.chat_id.starts_with('-') && sent.message_id > 0 {
+        ctx.repo
+            .set_cycle_summary_message_id(&cycle_id, sent.message_id)
+            .await?;
+    }
 
     // Send saveable PayNow QR PNG directly to up to MAX_SYNC_BILLNOW_DM_PHOTOS billed DM-enabled
     // members, and enqueue outbox DM billing cards for any overflow beyond the sync cap.
@@ -828,12 +1005,28 @@ struct OwnedMemberDisplay {
     display_name: String,
     balance_cents: i64,
     has_pending_claim: bool,
+    dm_enabled: bool,
+    is_paused: bool,
 }
 
 struct PlanStatusInputs {
     user_ids: Vec<String>,
+    paused_users: BTreeSet<String>,
     balances: BTreeMap<String, i64>,
     pending_users: BTreeSet<String>,
+    pending_count: usize,
+    caller_pending_claim_id: Option<String>,
+    location_label: String,
+    per_person_cents: Option<u64>,
+    active_slots: u64,
+    latest_cycle_key: Option<String>,
+    latest_cycle_billed_ids: Vec<String>,
+    is_dm_plan_non_host: bool,
+}
+
+struct PlanKeyboardMeta {
+    pending_count: usize,
+    caller_pending_claim_id: Option<String>,
 }
 
 async fn handle_status<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
@@ -844,6 +1037,7 @@ async fn handle_status<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         ctx,
         msg.chat.id,
         msg.chat.chat_type == "private",
+        msg.chat.title.as_deref(),
         msg.from.as_ref().map(|u| u.id),
         Some(msg.message_id),
         None,
@@ -851,10 +1045,12 @@ async fn handle_status<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     chat_id: i64,
     is_private: bool,
+    chat_title: Option<&str>,
     caller_user_id: Option<i64>,
     reply_to_message_id: Option<i64>,
     callback_query_id: Option<&str>,
@@ -862,7 +1058,7 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
     let chat_id_str = chat_id.to_string();
     let caller_id_str = caller_user_id.map(|id| id.to_string());
 
-    let plans = if is_private {
+    let mut plans = if is_private {
         let Some(ref caller_id) = caller_id_str else {
             return Ok(());
         };
@@ -898,6 +1094,29 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
         return Ok(());
     }
 
+    // Lazily refresh stored group title when viewing a group chat with an updated title.
+    if !is_private && let Some(live_title) = chat_title.map(str::trim).filter(|s| !s.is_empty()) {
+        for plan_rec in &mut plans {
+            if plan_rec.plan.chat_id == chat_id_str
+                && plan_rec.chat_title.as_deref() != Some(live_title)
+                && ctx
+                    .repo
+                    .update_plan(
+                        &plan_rec.plan.id,
+                        &PlanPatch {
+                            chat_title: Some(live_title.to_owned()),
+                            ..PlanPatch::default()
+                        },
+                        ctx.now_iso,
+                    )
+                    .await
+                    .is_ok()
+            {
+                plan_rec.chat_title = Some(live_title.to_owned());
+            }
+        }
+    }
+
     let total_plans = plans.len();
     let visible_plans = &plans[..total_plans.min(MAX_STATUS_PLANS)];
     let mut per_plan_inputs = Vec::with_capacity(visible_plans.len());
@@ -908,6 +1127,13 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
         let entries = ctx.repo.list_ledger_entries(&plan_rec.plan.id).await?;
         let balances = compute_member_balances(&entries)?;
         let pending_claims = ctx.repo.list_pending_claims(&plan_rec.plan.id).await?;
+        let pending_count = pending_claims.len();
+        let caller_pending_claim_id = caller_id_str.as_deref().and_then(|cid| {
+            pending_claims
+                .iter()
+                .find(|c| c.member_user_id == cid)
+                .map(|c| c.id.clone())
+        });
         let pending_users: BTreeSet<String> = pending_claims
             .into_iter()
             .map(|c| c.member_user_id)
@@ -917,10 +1143,14 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
             && caller_id_str.as_deref() != Some(plan_rec.plan.host_user_id.as_str());
 
         let mut seen = BTreeSet::new();
+        let mut paused_users = BTreeSet::new();
         let mut user_ids = Vec::new();
         for member in &members {
             if is_dm_plan_non_host && Some(member.user_id.as_str()) != caller_id_str.as_deref() {
                 continue;
+            }
+            if member.status == MemberStatus::Paused {
+                paused_users.insert(member.user_id.clone());
             }
             if member.status != MemberStatus::Removed && seen.insert(member.user_id.clone()) {
                 all_user_ids.insert(member.user_id.clone());
@@ -937,39 +1167,102 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
             }
         }
 
+        let (latest_cycle_key, latest_cycle_billed_ids) = if is_dm_plan_non_host {
+            (None, Vec::new())
+        } else if let Some(cycle) = ctx.repo.get_latest_cycle(&plan_rec.plan.id).await? {
+            let billed = ctx.repo.list_billed_member_ids_for_cycle(&cycle.id).await?;
+            for uid in &billed {
+                all_user_ids.insert(uid.clone());
+            }
+            (Some(cycle.cycle_key), billed)
+        } else {
+            (None, Vec::new())
+        };
+
+        let active_slots = count_active_slots(&plan_rec.plan, &members);
+        let per_person_cents = preview_member_share_cents(&plan_rec.plan, &members);
+        let location_label = plan_location_label(plan_rec);
+
         per_plan_inputs.push(PlanStatusInputs {
             user_ids,
+            paused_users,
             balances,
             pending_users,
+            pending_count,
+            caller_pending_claim_id,
+            location_label,
+            per_person_cents,
+            active_slots,
+            latest_cycle_key,
+            latest_cycle_billed_ids,
+            is_dm_plan_non_host,
         });
     }
 
     let all_uid_refs: Vec<&str> = all_user_ids.iter().map(String::as_str).collect();
     let users_by_id = ctx.repo.get_users_by_ids(&all_uid_refs).await?;
 
-    let owned_members_per_plan: Vec<Vec<OwnedMemberDisplay>> = per_plan_inputs
-        .into_iter()
-        .map(|inputs| {
-            inputs
-                .user_ids
-                .into_iter()
-                .map(|uid| {
-                    let display_name = users_by_id
-                        .get(&uid)
-                        .map(|u| u.display_name.clone())
-                        .unwrap_or_else(|| format!("User {uid}"));
-                    let balance_cents = inputs.balances.get(&uid).copied().unwrap_or(0);
-                    let has_pending_claim = inputs.pending_users.contains(&uid);
-                    OwnedMemberDisplay {
-                        user_id: uid,
-                        display_name,
-                        balance_cents,
-                        has_pending_claim,
-                    }
-                })
-                .collect()
-        })
-        .collect();
+    let mut owned_members_per_plan: Vec<Vec<OwnedMemberDisplay>> =
+        Vec::with_capacity(per_plan_inputs.len());
+    let mut cycle_summaries: Vec<Option<String>> = Vec::with_capacity(per_plan_inputs.len());
+    let mut kb_meta: Vec<PlanKeyboardMeta> = Vec::with_capacity(per_plan_inputs.len());
+
+    for (rec, inputs) in visible_plans.iter().zip(per_plan_inputs.iter()) {
+        let rows: Vec<OwnedMemberDisplay> = inputs
+            .user_ids
+            .iter()
+            .map(|uid| {
+                let user_rec = users_by_id.get(uid);
+                let display_name = user_rec
+                    .map(|u| u.display_name.clone())
+                    .unwrap_or_else(|| format!("User {uid}"));
+                let dm_enabled = user_rec.is_some_and(|u| u.dm_enabled);
+                let balance_cents = inputs.balances.get(uid).copied().unwrap_or(0);
+                let has_pending_claim = inputs.pending_users.contains(uid);
+                let is_paused = inputs.paused_users.contains(uid);
+                OwnedMemberDisplay {
+                    user_id: uid.clone(),
+                    display_name,
+                    balance_cents,
+                    has_pending_claim,
+                    dm_enabled,
+                    is_paused,
+                }
+            })
+            .collect();
+        owned_members_per_plan.push(rows);
+
+        let cycle_summary = if inputs.is_dm_plan_non_host {
+            None
+        } else if let Some(cycle_key) = &inputs.latest_cycle_key {
+            let total = inputs.latest_cycle_billed_ids.len();
+            if total > 0 {
+                let dm_count = inputs
+                    .latest_cycle_billed_ids
+                    .iter()
+                    .filter(|uid| users_by_id.get(*uid).is_some_and(|u| u.dm_enabled))
+                    .count();
+                let group_count = total.saturating_sub(dm_count);
+                if rec.plan.chat_id.starts_with('-') {
+                    Some(format!(
+                        "{cycle_key}: billed {total} ({dm_count} DM, {group_count} group)"
+                    ))
+                } else {
+                    Some(format!("{cycle_key}: billed {total} ({dm_count} DM)"))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        cycle_summaries.push(cycle_summary);
+
+        kb_meta.push(PlanKeyboardMeta {
+            pending_count: inputs.pending_count,
+            caller_pending_claim_id: inputs.caller_pending_claim_id.clone(),
+        });
+    }
 
     let borrowed_rows: Vec<Vec<MemberBalanceDisplay<'_>>> = owned_members_per_plan
         .iter()
@@ -980,6 +1273,8 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
                     display_name: &row.display_name,
                     balance_cents: row.balance_cents,
                     has_pending_claim: row.has_pending_claim,
+                    dm_enabled: row.dm_enabled,
+                    is_paused: row.is_paused,
                 })
                 .collect()
         })
@@ -987,15 +1282,24 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
 
     let summaries: Vec<PlanStatusSummary<'_>> = visible_plans
         .iter()
-        .zip(borrowed_rows.iter())
-        .map(|(rec, member_slice)| PlanStatusSummary {
-            plan_name: &rec.plan.name,
-            status: rec.plan.status,
-            cadence: rec.plan.cadence,
-            total_cents: rec.plan.total_cents,
-            next_bill_date: rec.plan.next_bill_date,
-            proxy_mask: &rec.paynow_proxy_mask,
-            members: member_slice,
+        .enumerate()
+        .map(|(idx, rec)| {
+            let is_host = caller_id_str.as_deref() == Some(rec.plan.host_user_id.as_str());
+            PlanStatusSummary {
+                plan_name: &rec.plan.name,
+                status: rec.plan.status,
+                cadence: rec.plan.cadence,
+                total_cents: rec.plan.total_cents,
+                next_bill_date: rec.plan.next_bill_date,
+                proxy_mask: &rec.paynow_proxy_mask,
+                location_label: &per_plan_inputs[idx].location_label,
+                per_person_cents: per_plan_inputs[idx].per_person_cents,
+                active_slots: per_plan_inputs[idx].active_slots,
+                split_seats: rec.plan.split_seats,
+                latest_cycle_summary: cycle_summaries[idx].as_deref(),
+                host_user_id: is_host.then_some(rec.plan.host_user_id.as_str()),
+                members: &borrowed_rows[idx],
+            }
         })
         .collect();
 
@@ -1014,6 +1318,7 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
 
     let keyboard = status_keyboard(
         &visible_plans[..render_count],
+        &kb_meta[..render_count],
         chat_id,
         is_private,
         caller_id_str.as_deref(),
@@ -1037,6 +1342,7 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
 
 fn status_keyboard(
     plans: &[PlanRecord],
+    meta: &[PlanKeyboardMeta],
     chat_id: i64,
     is_private: bool,
     caller_user_id: Option<&str>,
@@ -1045,11 +1351,13 @@ fn status_keyboard(
     let multi = plans.len() > 1;
     let mut rows = Vec::new();
 
-    for rec in plans {
+    for (rec, info) in plans.iter().zip(meta.iter()) {
         let is_host = caller_user_id == Some(rec.plan.host_user_id.as_str());
-        let mut row = Vec::new();
+        let plan_id = &rec.plan.id;
 
-        if is_host {
+        if is_host && rec.plan.status != PlanStatus::Archived {
+            // Row 1: Preview QR + Bill Now (if Active)
+            let mut row1 = Vec::new();
             let qr_label = if multi {
                 let short = truncate_label(&rec.plan.name, 14);
                 format!("💳 QR: {short}")
@@ -1059,71 +1367,179 @@ fn status_keyboard(
             if let Some(btn) = callback_button(
                 qr_label,
                 &CallbackAction::Qr {
-                    plan_id: rec.plan.id.clone(),
+                    plan_id: plan_id.clone(),
                 },
             ) {
-                row.push(btn);
+                row1.push(btn);
             }
-        } else {
-            let (qr_label, paid_label) = if multi {
-                let short = truncate_label(&rec.plan.name, 14);
-                (format!("💳 QR: {short}"), format!("✅ Paid: {short}"))
-            } else {
-                ("💳 PayNow QR".to_string(), "✅ I Paid".to_string())
-            };
-
-            if let Some(btn) = callback_button(
-                qr_label,
-                &CallbackAction::Qr {
-                    plan_id: rec.plan.id.clone(),
-                },
-            ) {
-                row.push(btn);
-            }
-            if let Some(btn) = callback_button(
-                paid_label,
-                &CallbackAction::Paid {
-                    plan_id: rec.plan.id.clone(),
-                },
-            ) {
-                row.push(btn);
-            }
-        }
-        if !row.is_empty() {
-            rows.push(row);
-        }
-
-        if is_host && rec.plan.status != PlanStatus::Archived {
-            rows.push(invite_button_row(
-                bot_username,
-                &rec.plan.id,
-                &rec.plan.name,
-                "📋 Copy Invite",
-                "📤 Share",
-            ));
-
-            let mut manage_row = Vec::new();
             if rec.plan.status == PlanStatus::Active
                 && let Some(btn) = callback_button(
                     "🧾 Bill Now",
                     &CallbackAction::BillNow {
-                        plan_id: rec.plan.id.clone(),
+                        plan_id: plan_id.clone(),
                     },
                 )
             {
-                manage_row.push(btn);
+                row1.push(btn);
+            }
+            if !row1.is_empty() {
+                rows.push(row1);
+            }
+
+            // Row 2 (conditional): Pending (N)
+            if info.pending_count > 0
+                && let Some(btn) = callback_button(
+                    format!("📋 Pending ({})", info.pending_count),
+                    &CallbackAction::PendingClaims {
+                        plan_id: plan_id.clone(),
+                    },
+                )
+            {
+                rows.push(vec![btn]);
+            }
+
+            // Row 3: Members + Edit
+            let mut row3 = Vec::new();
+            if let Some(btn) = callback_button(
+                "👥 Members",
+                &CallbackAction::MemberAction {
+                    plan_id: plan_id.clone(),
+                    action: "list".to_string(),
+                    user_id: "0".to_string(),
+                },
+            ) {
+                row3.push(btn);
             }
             if let Some(btn) = callback_button(
                 "⚙️ Edit",
                 &CallbackAction::Edit {
-                    plan_id: rec.plan.id.clone(),
+                    plan_id: plan_id.clone(),
                     field: "menu".to_string(),
                 },
             ) {
-                manage_row.push(btn);
+                row3.push(btn);
             }
-            if !manage_row.is_empty() {
-                rows.push(manage_row);
+            if !row3.is_empty() {
+                rows.push(row3);
+            }
+
+            // Row 4: Activity + Remind (if Active)
+            let mut row4 = Vec::new();
+            if let Some(btn) = callback_button(
+                "📜 Activity",
+                &CallbackAction::History {
+                    plan_id: plan_id.clone(),
+                },
+            ) {
+                row4.push(btn);
+            }
+            if rec.plan.status == PlanStatus::Active
+                && let Some(btn) = callback_button(
+                    "🔔 Remind",
+                    &CallbackAction::RemindNow {
+                        plan_id: plan_id.clone(),
+                    },
+                )
+            {
+                row4.push(btn);
+            }
+            if !row4.is_empty() {
+                rows.push(row4);
+            }
+
+            // Row 5: Copy Invite + Share
+            rows.push(invite_button_row(
+                bot_username,
+                plan_id,
+                &rec.plan.name,
+                "📋 Copy Invite",
+                "📤 Share",
+            ));
+        } else if is_host {
+            // Archived host fallback
+            if let Some(btn) = callback_button(
+                "💳 Preview QR",
+                &CallbackAction::Qr {
+                    plan_id: plan_id.clone(),
+                },
+            ) {
+                rows.push(vec![btn]);
+            }
+        } else {
+            // Non-host member controls
+            let mut row1 = Vec::new();
+            if let Some(claim_id) = info.caller_pending_claim_id.as_deref() {
+                if let Some(btn) = callback_button(
+                    "📸 Attach Proof",
+                    &CallbackAction::AttachProof {
+                        claim_id: claim_id.to_owned(),
+                    },
+                ) {
+                    row1.push(btn);
+                }
+                if let Some(btn) = callback_button(
+                    "↩️ Cancel Claim",
+                    &CallbackAction::CancelClaim {
+                        claim_id: claim_id.to_owned(),
+                    },
+                ) {
+                    row1.push(btn);
+                }
+            } else {
+                let (qr_label, paid_label) = if multi {
+                    let short = truncate_label(&rec.plan.name, 14);
+                    (format!("💳 QR: {short}"), format!("✅ Paid: {short}"))
+                } else {
+                    ("💳 PayNow QR".to_string(), "✅ I Paid".to_string())
+                };
+                if let Some(btn) = callback_button(
+                    qr_label,
+                    &CallbackAction::Qr {
+                        plan_id: plan_id.clone(),
+                    },
+                ) {
+                    row1.push(btn);
+                }
+                if let Some(btn) = callback_button(
+                    paid_label,
+                    &CallbackAction::Paid {
+                        plan_id: plan_id.clone(),
+                    },
+                ) {
+                    row1.push(btn);
+                }
+            }
+            if !row1.is_empty() {
+                rows.push(row1);
+            }
+
+            let mut row2 = Vec::new();
+            if let Some(btn) = callback_button(
+                "😴 Snooze 48h",
+                &CallbackAction::Snooze {
+                    plan_id: plan_id.clone(),
+                },
+            ) {
+                row2.push(btn);
+            }
+            if let Some(btn) = callback_button(
+                "📜 Activity",
+                &CallbackAction::History {
+                    plan_id: plan_id.clone(),
+                },
+            ) {
+                row2.push(btn);
+            }
+            if let Some(btn) = callback_button(
+                "🚪 Leave",
+                &CallbackAction::LeavePlan {
+                    plan_id: plan_id.clone(),
+                },
+            ) {
+                row2.push(btn);
+            }
+            if !row2.is_empty() {
+                rows.push(row2);
             }
         }
     }
@@ -1410,7 +1826,8 @@ async fn handle_credit<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         Some(msg.message_id),
         None,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 async fn handle_editplan<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
@@ -1468,6 +1885,26 @@ pub(crate) async fn send_editplan_view<E: SqlExecutor, A: TelegramApi, I: IdGene
             text,
             reply_to_message_id,
             None,
+            true,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    if hosted.len() == 1 {
+        let single = &hosted[0];
+        let members = ctx.repo.list_plan_members(&single.plan.id).await?;
+        let text = render_edit_plan_menu(single, &members);
+        let kb = build_single_plan_edit_keyboard(single, ctx.bot_username);
+        send_private_reply_for_callback(
+            ctx,
+            chat_id,
+            is_private,
+            Some(caller_user_id),
+            callback_query_id,
+            &text,
+            reply_to_message_id,
+            Some(ReplyMarkup::InlineKeyboard(kb)),
             true,
         )
         .await?;
@@ -2059,8 +2496,9 @@ async fn send_html<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     text: &str,
     reply_to_message_id: Option<i64>,
     reply_markup: Option<ReplyMarkup>,
-) -> Result<(), BotError> {
-    ctx.api
+) -> Result<TelegramMessage, BotError> {
+    let sent = ctx
+        .api
         .send_message(SendMessageRequest {
             chat_id: Some(chat_id.to_owned()),
             text: text.to_owned(),
@@ -2070,7 +2508,7 @@ async fn send_html<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
             ephemeral: None,
         })
         .await?;
-    Ok(())
+    Ok(sent)
 }
 
 fn format_balance_summary(balance_cents: i64) -> String {

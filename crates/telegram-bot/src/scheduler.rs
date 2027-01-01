@@ -58,6 +58,7 @@ struct OwnedMemberBalance {
     display_name: String,
     balance_cents: i64,
     has_pending_claim: bool,
+    is_paused: bool,
 }
 
 /// Executes an idempotent scheduled billing tick, polite reminder enqueue, and bounded outbox drain.
@@ -178,6 +179,8 @@ async fn enqueue_due_cycles<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 display_name: &row.display_name,
                 balance_cents: row.balance_cents,
                 has_pending_claim: row.has_pending_claim,
+                dm_enabled: false,
+                is_paused: row.is_paused,
             })
             .collect();
 
@@ -550,7 +553,11 @@ async fn build_member_display_rows<E: SqlExecutor, A: TelegramApi, I: IdGenerato
 ) -> Result<Vec<OwnedMemberBalance>, BotError> {
     let mut seen = BTreeSet::new();
     let mut user_ids = Vec::new();
+    let mut paused_users = BTreeSet::new();
     for member in members {
+        if member.status == MemberStatus::Paused {
+            paused_users.insert(member.user_id.as_str());
+        }
         if member.status != MemberStatus::Removed && seen.insert(member.user_id.clone()) {
             user_ids.push(member.user_id.clone());
         }
@@ -572,11 +579,13 @@ async fn build_member_display_rows<E: SqlExecutor, A: TelegramApi, I: IdGenerato
             .unwrap_or_else(|| format!("User {uid}"));
         let balance_cents = balances.get(&uid).copied().unwrap_or(0);
         let has_pending_claim = pending_users.contains(uid.as_str());
+        let is_paused = paused_users.contains(uid.as_str());
         rows.push(OwnedMemberBalance {
             user_id: uid,
             display_name,
             balance_cents,
             has_pending_claim,
+            is_paused,
         });
     }
 
@@ -675,7 +684,7 @@ fn dm_billing_keyboard(plan_id: &str) -> InlineKeyboardMarkup {
     }
 }
 
-fn reminder_keyboard(plan_id: &str) -> InlineKeyboardMarkup {
+pub(crate) fn reminder_keyboard(plan_id: &str) -> InlineKeyboardMarkup {
     let mut rows = Vec::new();
     let mut action_row = Vec::new();
     if let Some(btn) = callback_button(

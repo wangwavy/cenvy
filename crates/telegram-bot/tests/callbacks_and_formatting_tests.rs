@@ -335,18 +335,24 @@ fn billing_card_and_status_text_escape_html_and_render_masked_proxy() {
             display_name: "Alice <Host>",
             balance_cents: 0,
             has_pending_claim: false,
+            dm_enabled: false,
+            is_paused: false,
         },
         MemberBalanceDisplay {
             user_id: "1002",
             display_name: "Bob & Co",
             balance_cents: 700,
             has_pending_claim: true,
+            dm_enabled: true,
+            is_paused: false,
         },
         MemberBalanceDisplay {
             user_id: "1003",
             display_name: "Cara",
             balance_cents: -350,
             has_pending_claim: false,
+            dm_enabled: false,
+            is_paused: true,
         },
     ];
 
@@ -357,21 +363,62 @@ fn billing_card_and_status_text_escape_html_and_render_masked_proxy() {
     assert!(card.contains("Bob &amp; Co"));
     assert!(card.contains("S$7.00"));
     assert!(card.contains("+65 **** 4567"));
+    assert!(!card.contains("🔔 DM"));
+    assert!(!card.contains("group only"));
 
-    let status = format_status_text(&[PlanStatusSummary {
+    let host_status = format_status_text(&[PlanStatusSummary {
         plan_name: "Family <Plan>",
         status: PlanStatus::Active,
         cadence: Cadence::Monthly,
         total_cents: 2100,
         next_bill_date: CivilDate::new(2026, 5, 1).expect("valid date"),
         proxy_mask: "+65 **** 4567",
+        location_label: "Group: Flatmates & Co",
+        per_person_cents: Some(700),
+        active_slots: 2,
+        split_seats: Some(3),
+        latest_cycle_summary: Some("2026-04: billed 2 (1 DM, 1 group)"),
+        host_user_id: Some("1001"),
         members: &members,
     }]);
-    assert!(status.contains("Family &lt;Plan&gt;"));
-    assert!(status.contains("+65 **** 4567"));
-    assert!(status.contains("Bob &amp; Co"));
-    assert!(status.contains("S$7.00"));
-    assert!(status.contains("S$3.50"));
+    assert!(host_status.contains("Family &lt;Plan&gt;"));
+    assert!(host_status.contains("📍 Group: Flatmates &amp; Co"));
+    assert!(host_status.contains("S$7.00</b>/person"));
+    assert!(host_status.contains("2/3 seats"));
+    assert!(host_status.contains("2026-04: billed 2 (1 DM, 1 group)"));
+    assert!(host_status.contains("+65 **** 4567"));
+    assert!(host_status.contains("Bob &amp; Co"));
+    assert!(host_status.contains("S$7.00"));
+    assert!(host_status.contains("S$3.50"));
+    assert!(host_status.contains("· 🔔 DM"));
+    assert!(host_status.contains("· group only"));
+    assert!(host_status.contains("⏸"));
+    // Host's own row should not carry a DM/group-only tag.
+    let alice_line = host_status
+        .lines()
+        .find(|l| l.contains("Alice &lt;Host&gt;"))
+        .expect("alice line");
+    assert!(!alice_line.contains("group only") && !alice_line.contains("🔔 DM"));
+
+    // Non-host view omits DM/group-only indicators.
+    let member_status = format_status_text(&[PlanStatusSummary {
+        plan_name: "Family <Plan>",
+        status: PlanStatus::Active,
+        cadence: Cadence::Monthly,
+        total_cents: 2100,
+        next_bill_date: CivilDate::new(2026, 5, 1).expect("valid date"),
+        proxy_mask: "+65 **** 4567",
+        location_label: "DM only",
+        per_person_cents: Some(700),
+        active_slots: 2,
+        split_seats: Some(3),
+        latest_cycle_summary: None,
+        host_user_id: None,
+        members: &members,
+    }]);
+    assert!(member_status.contains("📍 DM only"));
+    assert!(!member_status.contains("🔔 DM"));
+    assert!(!member_status.contains("group only"));
 }
 
 #[cfg(feature = "http-client")]

@@ -11,6 +11,8 @@ pub struct MemberBalanceDisplay<'a> {
     pub display_name: &'a str,
     pub balance_cents: i64,
     pub has_pending_claim: bool,
+    pub dm_enabled: bool,
+    pub is_paused: bool,
 }
 
 /// Member entry rendered inside a grouped reminder message.
@@ -30,6 +32,12 @@ pub struct PlanStatusSummary<'a> {
     pub total_cents: u64,
     pub next_bill_date: CivilDate,
     pub proxy_mask: &'a str,
+    pub location_label: &'a str,
+    pub per_person_cents: Option<u64>,
+    pub active_slots: u64,
+    pub split_seats: Option<u32>,
+    pub latest_cycle_summary: Option<&'a str>,
+    pub host_user_id: Option<&'a str>,
     pub members: &'a [MemberBalanceDisplay<'a>],
 }
 
@@ -150,7 +158,7 @@ pub(crate) fn cadence_label(cadence: Cadence) -> &'static str {
     }
 }
 
-fn plan_status_label(status: PlanStatus) -> &'static str {
+pub(crate) fn plan_status_label(status: PlanStatus) -> &'static str {
     match status {
         PlanStatus::Active => "Active",
         PlanStatus::Paused => "Paused",
@@ -158,24 +166,39 @@ fn plan_status_label(status: PlanStatus) -> &'static str {
     }
 }
 
-fn append_member_balance_line(out: &mut String, member: &MemberBalanceDisplay<'_>) {
+fn append_member_balance_line(
+    out: &mut String,
+    member: &MemberBalanceDisplay<'_>,
+    host_user_id_for_dm_badge: Option<&str>,
+) {
     let mention = format_user_mention(member.user_id, member.display_name);
+    let paused_tag = if member.is_paused { " ⏸" } else { "" };
     let pending_tag = if member.has_pending_claim { " ⏳" } else { "" };
+    let dm_tag = match host_user_id_for_dm_badge {
+        Some(host_id) if member.user_id != host_id => {
+            if member.dm_enabled {
+                " · 🔔 DM"
+            } else {
+                " · group only"
+            }
+        }
+        _ => "",
+    };
 
     if member.balance_cents > 0 {
         let _ = writeln!(
             out,
-            "• {mention}: owes <b>{}</b>{pending_tag}",
+            "• {mention}: owes <b>{}</b>{paused_tag}{pending_tag}{dm_tag}",
             format_sgd(member.balance_cents)
         );
     } else if member.balance_cents < 0 {
         let _ = writeln!(
             out,
-            "• {mention}: credit <b>{}</b>{pending_tag}",
+            "• {mention}: credit <b>{}</b>{paused_tag}{pending_tag}{dm_tag}",
             format_sgd_abs(member.balance_cents)
         );
     } else {
-        let _ = writeln!(out, "• {mention}: settled{pending_tag}");
+        let _ = writeln!(out, "• {mention}: settled{paused_tag}{pending_tag}{dm_tag}");
     }
 }
 
@@ -204,7 +227,7 @@ pub fn format_billing_card(
     if !members.is_empty() {
         out.push('\n');
         for member in members {
-            append_member_balance_line(&mut out, member);
+            append_member_balance_line(&mut out, member, None);
         }
     }
 
@@ -276,19 +299,49 @@ pub fn format_status_text(plans: &[PlanStatusSummary<'_>]) -> String {
             plan_status_label(plan.status),
             cadence_label(plan.cadence)
         );
+        if !plan.location_label.is_empty() {
+            let _ = writeln!(out, "📍 {}", escape_html(plan.location_label));
+        }
+
+        let share_and_seats = match (plan.per_person_cents, plan.split_seats) {
+            (Some(share), Some(target)) => format!(
+                " (<b>{}</b>/person · {}/{} seats)",
+                format_sgd_u64(share),
+                plan.active_slots,
+                target
+            ),
+            (Some(share), None) => {
+                let unit = if plan.active_slots == 1 {
+                    "seat"
+                } else {
+                    "seats"
+                };
+                format!(
+                    " (<b>{}</b>/person · {} {unit})",
+                    format_sgd_u64(share),
+                    plan.active_slots
+                )
+            }
+            (None, Some(target)) => format!(" ({}/{} seats)", plan.active_slots, target),
+            (None, None) => String::new(),
+        };
+
         let _ = writeln!(
             out,
-            "Total: <b>{}</b> • Next bill: <code>{}</code>",
+            "Total: <b>{}</b>{share_and_seats} • Next bill: <code>{}</code>",
             format_sgd_u64(plan.total_cents),
             plan.next_bill_date
         );
         let _ = writeln!(out, "PayNow: <code>{}</code>", escape_html(plan.proxy_mask));
+        if let Some(cycle_summary) = plan.latest_cycle_summary {
+            let _ = writeln!(out, "🧾 {}", escape_html(cycle_summary));
+        }
 
         if plan.members.is_empty() {
             out.push_str("• No members joined yet.");
         } else {
             for member in plan.members {
-                append_member_balance_line(&mut out, member);
+                append_member_balance_line(&mut out, member, plan.host_user_id);
             }
         }
     }

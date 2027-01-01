@@ -1459,8 +1459,8 @@ async fn paid_sends_host_dm_copy_when_enabled_and_router_handles_setup_replies()
 
     let msgs = api.sent_messages.lock().expect("lock");
     assert_eq!(msgs.len(), 2);
-    assert!(msgs[0].text.contains("<b>1/7</b>"));
-    assert!(msgs[1].text.contains("<b>2/7</b>"));
+    assert!(msgs[0].text.contains("<b>1/8</b>"));
+    assert!(msgs[1].text.contains("<b>2/8</b>"));
 }
 
 struct FailingSqlExecutor;
@@ -2976,4 +2976,359 @@ async fn qr_callback_locks_prebill_share_and_offers_locked_2x_3x_topup_buttons()
         assert!(cap.contains("(editable amount)"), "cap: {cap}");
         assert!(cap.contains("Split Seats"), "cap: {cap}");
     }
+}
+
+#[tokio::test]
+async fn history_callback_shows_recent_activity_and_enforces_dm_first_privacy_and_auth() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    let host = user(510, "Host", Some("host510"));
+    let alice = user(520, "Alice", Some("alice520"));
+    let bob = user(521, "Bob Secret", Some("bob521"));
+    let outsider = user(599, "Outsider", Some("out599"));
+
+    for (id, name) in [
+        ("510", "Host"),
+        ("520", "Alice"),
+        ("521", "Bob Secret"),
+        ("599", "Outsider"),
+    ] {
+        repo.upsert_user(id, name, None, Some(true), Some(NOW_ISO), NOW_ISO)
+            .await
+            .expect("seed user");
+    }
+
+    let proxy = PayNowProxy::parse(RAW_MOBILE).expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-hist-dm".to_string(),
+        chat_id: "510".to_string(), // DM-first plan
+        chat_title: None,
+        name: "Private Split".to_string(),
+        host_user_id: "510".to_string(),
+        proxy,
+        total_cents: 2000,
+        cadence: Cadence::Monthly,
+        anchor_day: 1,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: false,
+        split_seats: None,
+        reminder_days: vec![3, 7, 14],
+        next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create dm plan");
+    repo.upsert_plan_member("pln-hist-dm", "520", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("alice");
+    repo.upsert_plan_member("pln-hist-dm", "521", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("bob");
+
+    repo.append_ledger_entry(&LedgerEntry {
+        id: "led-h1".to_string(),
+        plan_id: "pln-hist-dm".to_string(),
+        cycle_id: None,
+        member_user_id: "520".to_string(),
+        kind: LedgerEntryKind::Debit,
+        amount_cents: 1000,
+        note: Some("2026-04".to_string()),
+        actor_user_id: "510".to_string(),
+        created_at: "2026-04-01T01:00:00Z".to_string(),
+    })
+    .await
+    .expect("debit alice");
+    repo.append_ledger_entry(&LedgerEntry {
+        id: "led-h2".to_string(),
+        plan_id: "pln-hist-dm".to_string(),
+        cycle_id: None,
+        member_user_id: "521".to_string(),
+        kind: LedgerEntryKind::PaymentConfirmed,
+        amount_cents: 1000,
+        note: Some("paid".to_string()),
+        actor_user_id: "510".to_string(),
+        created_at: "2026-04-02T01:00:00Z".to_string(),
+    })
+    .await
+    .expect("paid bob");
+
+    let dm_cb = |upd_id: i64, cq_id: &str, from: TelegramUser| TelegramUpdate {
+        update_id: upd_id,
+        message: None,
+        callback_query: Some(TelegramCallbackQuery {
+            id: cq_id.to_string(),
+            from: from.clone(),
+            message: Some(TelegramMessage {
+                message_id: 10,
+                ephemeral_message_id: None,
+                from: None,
+                chat: TelegramChat {
+                    id: from.id,
+                    chat_type: "private".to_string(),
+                    title: None,
+                    username: from.username.clone(),
+                },
+                text: Some("card".to_string()),
+                caption: None,
+                photo: Vec::new(),
+                reply_to_message: None,
+                entities: Vec::new(),
+                users_shared: None,
+            }),
+            data: Some(
+                encode_callback(&CallbackAction::History {
+                    plan_id: "pln-hist-dm".to_string(),
+                })
+                .expect("encode"),
+            ),
+        }),
+    };
+
+    // 1. Outsider is blocked without leaking plan info.
+    handle_telegram_update(&dm_cb(901, "cq-h-out", outsider), &ctx)
+        .await
+        .expect("outsider history");
+    assert!(api.sent_messages.lock().expect("lock").is_empty());
+    assert_eq!(
+        api.answered_callbacks.lock().expect("lock")[0]
+            .text
+            .as_deref(),
+        Some("Plan not found.")
+    );
+
+    // 2. Non-host member (Alice) sees ONLY her own entry, NEVER Bob Secret!
+    api.clear_records();
+    handle_telegram_update(&dm_cb(902, "cq-h-alice", alice), &ctx)
+        .await
+        .expect("alice history");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].text.contains("Recent Activity"), "{}", msgs[0].text);
+        assert!(msgs[0].text.contains("2026-04-01"), "{}", msgs[0].text);
+        assert!(msgs[0].text.contains("Alice"), "{}", msgs[0].text);
+        assert!(msgs[0].text.contains("S$10.00"), "{}", msgs[0].text);
+        assert!(
+            !msgs[0].text.contains("Bob Secret"),
+            "DM-first history leaked another member: {}",
+            msgs[0].text
+        );
+    }
+
+    // 3. Host sees BOTH Alice and Bob Secret!
+    api.clear_records();
+    handle_telegram_update(&dm_cb(903, "cq-h-host", host), &ctx)
+        .await
+        .expect("host history");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].text.contains("Alice"), "{}", msgs[0].text);
+        assert!(msgs[0].text.contains("Bob Secret"), "{}", msgs[0].text);
+        assert!(msgs[0].text.contains("2026-04-02"), "{}", msgs[0].text);
+    }
+    let _ = bob;
+}
+
+#[tokio::test]
+async fn remind_now_callback_host_only_respects_snooze_pending_and_dm_first_safety() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    let host = user(610, "Host", Some("host610"));
+    let alice = user(620, "Alice", Some("alice620"));
+    let bob = user(621, "Bob", Some("bob621"));
+    let cara = user(622, "Cara", Some("cara622"));
+
+    for (id, name, dm) in [
+        ("610", "Host", true),
+        ("620", "Alice", true),
+        ("621", "Bob", true),
+        ("622", "Cara", true),
+    ] {
+        repo.upsert_user(id, name, None, Some(dm), Some(NOW_ISO), NOW_ISO)
+            .await
+            .expect("seed user");
+    }
+
+    // Group plan with 3 unpaid members: Alice (eligible), Bob (pending claim), Cara (snoozed).
+    seed_plan(&repo, "pln-rmd-grp", 610).await;
+    for uid in ["620", "621", "622"] {
+        repo.upsert_plan_member("pln-rmd-grp", uid, MemberStatus::Active, NOW_ISO)
+            .await
+            .expect("add member");
+    }
+    add_debit(&repo, "led-rmd-a", "pln-rmd-grp", 620, 700).await;
+    add_debit(&repo, "led-rmd-b", "pln-rmd-grp", 621, 700).await;
+    add_debit(&repo, "led-rmd-c", "pln-rmd-grp", 622, 700).await;
+
+    repo.create_pending_claim(&PaymentClaim {
+        id: "clm-rmd-b".to_string(),
+        plan_id: "pln-rmd-grp".to_string(),
+        member_user_id: "621".to_string(),
+        amount_cents: 700,
+        proof_file_id: None,
+        status: ClaimStatus::Pending,
+        reviewed_by: None,
+        created_at: NOW_ISO.to_string(),
+        reviewed_at: None,
+    })
+    .await
+    .expect("pending bob");
+    repo.set_member_snooze(
+        "pln-rmd-grp",
+        "622",
+        CivilDate::new(2026, 4, 3).expect("date"),
+        NOW_ISO,
+    )
+    .await
+    .expect("snooze cara");
+
+    // 1. Non-host is rejected.
+    handle_telegram_update(
+        &callback_update(
+            950,
+            "cq-rmd-nonhost",
+            alice.clone(),
+            GROUP_CHAT_ID,
+            90,
+            &CallbackAction::RemindNow {
+                plan_id: "pln-rmd-grp".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("non-host remind");
+    assert!(api.sent_messages.lock().expect("lock").is_empty());
+    assert_eq!(
+        api.answered_callbacks.lock().expect("lock")[0].show_alert,
+        Some(true)
+    );
+
+    // 2. Host reminds -> sends group reminder + Alice DM ONLY (never Bob or Cara!).
+    api.clear_records();
+    handle_telegram_update(
+        &callback_update(
+            951,
+            "cq-rmd-host",
+            host.clone(),
+            GROUP_CHAT_ID,
+            90,
+            &CallbackAction::RemindNow {
+                plan_id: "pln-rmd-grp".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("host remind");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].chat_id.as_deref(), Some("-1001234567890"));
+        assert!(msgs[0].text.contains("Alice"), "{}", msgs[0].text);
+        assert!(!msgs[0].text.contains("Bob"), "{}", msgs[0].text);
+        assert!(!msgs[0].text.contains("Cara"), "{}", msgs[0].text);
+        assert_eq!(msgs[1].chat_id.as_deref(), Some("620"));
+        assert!(msgs[1].text.contains("Alice"));
+    }
+
+    // 3. DM-first plan -> sends ONLY to opt-in unpaid members' DMs, NEVER to host's DM!
+    api.clear_records();
+    let proxy = PayNowProxy::parse(RAW_MOBILE).expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-rmd-dm".to_string(),
+        chat_id: "610".to_string(),
+        chat_title: None,
+        name: "DM Plan".to_string(),
+        host_user_id: "610".to_string(),
+        proxy,
+        total_cents: 1000,
+        cadence: Cadence::Monthly,
+        anchor_day: 1,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: false,
+        split_seats: None,
+        reminder_days: vec![3, 7, 14],
+        next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create dm plan");
+    repo.upsert_plan_member("pln-rmd-dm", "620", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("alice");
+    add_debit(&repo, "led-rmd-dm", "pln-rmd-dm", 620, 1000).await;
+
+    let dm_remind_upd = TelegramUpdate {
+        update_id: 952,
+        message: None,
+        callback_query: Some(TelegramCallbackQuery {
+            id: "cq-rmd-dm".to_string(),
+            from: host.clone(),
+            message: Some(TelegramMessage {
+                message_id: 91,
+                ephemeral_message_id: None,
+                from: None,
+                chat: TelegramChat {
+                    id: host.id,
+                    chat_type: "private".to_string(),
+                    title: None,
+                    username: host.username.clone(),
+                },
+                text: Some("status".to_string()),
+                caption: None,
+                photo: Vec::new(),
+                reply_to_message: None,
+                entities: Vec::new(),
+                users_shared: None,
+            }),
+            data: Some(
+                encode_callback(&CallbackAction::RemindNow {
+                    plan_id: "pln-rmd-dm".to_string(),
+                })
+                .expect("encode"),
+            ),
+        }),
+    };
+    handle_telegram_update(&dm_remind_upd, &ctx)
+        .await
+        .expect("dm remind");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(
+            msgs[0].chat_id.as_deref(),
+            Some("620"),
+            "DM-first RemindNow must ONLY ping unpaid member DM, never host DM"
+        );
+    }
+
+    // 4. Snoozing Alice too leaves 0 eligible -> answers "Everyone is settled, pending, or snoozed."
+    api.clear_records();
+    repo.set_member_snooze(
+        "pln-rmd-dm",
+        "620",
+        CivilDate::new(2026, 4, 3).expect("date"),
+        NOW_ISO,
+    )
+    .await
+    .expect("snooze alice");
+    handle_telegram_update(&dm_remind_upd, &ctx)
+        .await
+        .expect("remind none");
+    assert!(api.sent_messages.lock().expect("lock").is_empty());
+    assert_eq!(
+        api.answered_callbacks.lock().expect("lock")[0]
+            .text
+            .as_deref(),
+        Some("Everyone is settled, pending, or snoozed.")
+    );
+    let _ = (bob, cara);
 }

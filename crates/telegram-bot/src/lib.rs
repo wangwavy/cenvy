@@ -4,6 +4,7 @@ pub mod callbacks;
 pub mod callbacks_handler;
 pub mod commands;
 pub mod context;
+pub mod edit_flow;
 pub mod formatting;
 pub mod router;
 pub mod scheduler;
