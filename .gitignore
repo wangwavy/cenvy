@@ -1,0 +1,7 @@
+/target
+/.superpowers
+/tmp-test-qrs
+.dev.vars
+.env
+*.db
+*.sqlite
