@@ -276,6 +276,33 @@ fn cenvy_cli_generate_test_qrs_writes_files_and_redacts_phone() {
 }
 
 #[test]
+fn cenvy_cli_generate_test_qrs_malformed_args_never_echo_mobile() {
+    let bin = env!("CARGO_BIN_EXE_cenvy");
+
+    for args in [
+        ["generate-test-qrs", "+6591234567"],
+        ["generate-test-qrs", "--mobil=+6591234567"],
+    ] {
+        let output = Command::new(bin)
+            .args(args)
+            .output()
+            .expect("run malformed cenvy generate-test-qrs");
+        assert!(
+            !output.status.success(),
+            "malformed args {args:?} must fail"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for forbidden in ["+6591234567", "91234567"] {
+            assert!(
+                !stdout.contains(forbidden) && !stderr.contains(forbidden),
+                "malformed args {args:?} leaked {forbidden} in stdout/stderr"
+            );
+        }
+    }
+}
+
+#[test]
 fn wrangler_toml_stays_on_workers_free_without_secrets() {
     let wrangler_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wrangler.toml");
     let contents = fs::read_to_string(&wrangler_path).expect("read crates/runtime/wrangler.toml");

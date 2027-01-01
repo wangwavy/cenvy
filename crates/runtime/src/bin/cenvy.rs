@@ -92,10 +92,10 @@ fn run_generate_test_qrs(args: &[String]) -> Result<(), RuntimeError> {
         } else if let Some(val) = take_flag_value(args, &mut i, "--out")? {
             out_dir = PathBuf::from(val);
         } else {
-            return Err(RuntimeError::Config(format!(
-                "unknown argument for generate-test-qrs: {}",
-                args[i]
-            )));
+            return Err(RuntimeError::Config(
+                "unexpected argument for generate-test-qrs (expected --mobile <+65xxxxxxxx> and optional --out <dir>)"
+                    .to_owned(),
+            ));
         }
     }
 
