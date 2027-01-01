@@ -4,7 +4,7 @@ use ledger_core::{
     Cadence, CivilDate, ClaimAction, ClaimStatus, ClaimTransition, CycleDebitRequest,
     CycleDebitSpec, LedgerEntry, LedgerEntryKind, LedgerError, MemberStatus, PaymentClaim, Plan,
     PlanMember, PlanStatus, RoundingMode, build_cycle_debits, compute_member_balances,
-    transition_claim, validate_new_claim,
+    preview_member_share_cents, transition_claim, validate_new_claim,
 };
 
 fn entry(id: &str, member_user_id: &str, kind: LedgerEntryKind, amount_cents: i64) -> LedgerEntry {
@@ -32,6 +32,7 @@ fn sample_plan(host_participates: bool, rounding_mode: RoundingMode, total_cents
         anchor_day: 1,
         rounding_mode,
         host_participates,
+        split_seats: None,
         reminder_days: vec![1, 3, 7],
         next_bill_date: CivilDate::new(2027, 2, 1).expect("valid date"),
         cycle_count: 1,
@@ -759,4 +760,58 @@ fn transition_claim_rejects_blank_ids_and_host_self_review() {
     .expect("host cancel of own claim should succeed");
     assert_eq!(cancelled.updated_claim.status, ClaimStatus::Cancelled);
     assert_eq!(cancelled.ledger_entry, None);
+}
+
+#[test]
+fn preview_member_share_cents_returns_share_for_seats_or_members_and_none_when_empty() {
+    // 1. split_seats = Some(3), total_cents = 1500, 0 joined members -> Some(500).
+    let mut plan = sample_plan(true, RoundingMode::HostSafeCeil, 1500);
+    plan.split_seats = Some(3);
+    assert_eq!(preview_member_share_cents(&plan, &[]), Some(500));
+
+    // 2. split_seats = None, host_participates = true, 1 active non-host member -> Some(750).
+    let mut auto_plan = sample_plan(true, RoundingMode::HostSafeCeil, 1500);
+    auto_plan.split_seats = None;
+    assert_eq!(
+        preview_member_share_cents(&auto_plan, &[member("alice", MemberStatus::Active)]),
+        Some(750)
+    );
+
+    // 3. split_seats = None, host_participates = false, 0 active members -> None.
+    let mut no_host_auto = sample_plan(false, RoundingMode::HostSafeCeil, 1500);
+    no_host_auto.split_seats = None;
+    assert_eq!(preview_member_share_cents(&no_host_auto, &[]), None);
+
+    // 4. split_seats = None, host_participates = true, 0 active non-host members (only host) -> None.
+    assert_eq!(
+        preview_member_share_cents(&auto_plan, &[member("host-1", MemberStatus::Active)]),
+        None
+    );
+
+    // 5. split_seats = Some(3), 3 active non-host members + host (active_slots = 4 > 3) -> Some(375).
+    let members_overflow = vec![
+        member("host-1", MemberStatus::Active),
+        member("alice", MemberStatus::Active),
+        member("bob", MemberStatus::Active),
+        member("charlie", MemberStatus::Active),
+    ];
+    assert_eq!(
+        preview_member_share_cents(&plan, &members_overflow),
+        Some(375)
+    );
+
+    // 6. FairRotation with total_cents = 1000, split_seats = Some(3), cycle_count = 0, host_participates = false -> Some(334).
+    let mut fair_plan = sample_plan(false, RoundingMode::FairRotation, 1000);
+    fair_plan.split_seats = Some(3);
+    fair_plan.cycle_count = 0;
+    assert_eq!(preview_member_share_cents(&fair_plan, &[]), Some(334));
+
+    // Edge guards: total_cents = 0 or split_seats = Some(0) -> None; foreign/inactive members ignored.
+    let mut zero_total = plan.clone();
+    zero_total.total_cents = 0;
+    assert_eq!(preview_member_share_cents(&zero_total, &[]), None);
+
+    let mut zero_seats = plan.clone();
+    zero_seats.split_seats = Some(0);
+    assert_eq!(preview_member_share_cents(&zero_seats, &[]), None);
 }

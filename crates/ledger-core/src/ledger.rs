@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::LedgerError;
-use crate::splitting::{CycleSplitInput, compute_cycle_shares};
+use crate::splitting::{CycleSplitInput, compute_cycle_shares, fair_rotation_slot_share};
 use crate::types::{
     ClaimStatus, LedgerEntry, LedgerEntryKind, MemberStatus, PaymentClaim, Plan, PlanMember,
-    PlanStatus,
+    PlanStatus, RoundingMode,
 };
 
 /// Input parameters for generating a recurring cycle's member debit entries.
@@ -113,6 +113,7 @@ pub fn build_cycle_debits(
         host_participates: req.plan.host_participates,
         rounding_mode: req.plan.rounding_mode,
         cycle_index: req.cycle_index,
+        split_seats: req.plan.split_seats,
     })?;
 
     let mut debits = Vec::with_capacity(split.shares.len());
@@ -135,6 +136,43 @@ pub fn build_cycle_debits(
     }
 
     Ok(debits)
+}
+
+/// Estimates the per-member share in cents for `plan` given its current `members`,
+/// returning `None` when the plan has zero amount, invalid seats, or no billable slots.
+pub fn preview_member_share_cents(plan: &Plan, members: &[PlanMember]) -> Option<u64> {
+    if plan.total_cents == 0 || plan.split_seats == Some(0) {
+        return None;
+    }
+
+    let unique_billable: BTreeSet<&str> = members
+        .iter()
+        .filter(|m| {
+            m.plan_id == plan.id
+                && m.status == MemberStatus::Active
+                && m.user_id != plan.host_user_id
+        })
+        .map(|m| m.user_id.as_str())
+        .collect();
+    let billable_count = u64::try_from(unique_billable.len()).ok()?;
+
+    if plan.split_seats.is_none() && billable_count == 0 {
+        return None;
+    }
+
+    let active_slots = billable_count.checked_add(u64::from(plan.host_participates))?;
+    let slot_count = active_slots.max(u64::from(plan.split_seats.unwrap_or(0)));
+    if slot_count == 0 {
+        return None;
+    }
+
+    match plan.rounding_mode {
+        RoundingMode::HostSafeCeil => Some(plan.total_cents.div_ceil(slot_count)),
+        RoundingMode::FairRotation => {
+            let slot_idx = u64::from(plan.host_participates) % slot_count;
+            fair_rotation_slot_share(plan.total_cents, slot_count, plan.cycle_count, slot_idx).ok()
+        }
+    }
 }
 
 /// Validates that a new payment claim has a non-blank member ID, a positive `i64`-representable

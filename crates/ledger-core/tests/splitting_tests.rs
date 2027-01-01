@@ -19,6 +19,7 @@ fn domain_types_construct_and_compare() {
         anchor_day: 15,
         rounding_mode: RoundingMode::FairRotation,
         host_participates: true,
+        split_seats: None,
         reminder_days: vec![3, 1, 0],
         next_bill_date: CivilDate::new(2027, 2, 15).unwrap(),
         cycle_count: 0,
@@ -70,6 +71,7 @@ fn cycle_shares_host_safe_ceil_with_and_without_host() {
         host_participates: true,
         rounding_mode: RoundingMode::HostSafeCeil,
         cycle_index: 0,
+        split_seats: None,
     })
     .unwrap();
 
@@ -88,6 +90,7 @@ fn cycle_shares_host_safe_ceil_with_and_without_host() {
         host_participates: false,
         rounding_mode: RoundingMode::HostSafeCeil,
         cycle_index: 5,
+        split_seats: None,
     })
     .unwrap();
 
@@ -110,6 +113,7 @@ fn cycle_shares_host_safe_ceil_with_and_without_host() {
         host_participates: true,
         rounding_mode: RoundingMode::HostSafeCeil,
         cycle_index: 0,
+        split_seats: None,
     })
     .unwrap();
     assert_eq!(exact.host_share_cents, 300);
@@ -126,6 +130,7 @@ fn cycle_shares_empty_billable_members_has_no_divide_by_zero() {
                 host_participates,
                 rounding_mode,
                 cycle_index: 3,
+                split_seats: None,
             })
             .unwrap();
             assert_eq!(
@@ -149,6 +154,7 @@ fn cycle_shares_fair_rotation_rotates_remainder_slots() {
         host_participates: true,
         rounding_mode: RoundingMode::FairRotation,
         cycle_index: 0,
+        split_seats: None,
     })
     .unwrap();
     assert_eq!(c0.host_share_cents, 34);
@@ -162,6 +168,7 @@ fn cycle_shares_fair_rotation_rotates_remainder_slots() {
         host_participates: true,
         rounding_mode: RoundingMode::FairRotation,
         cycle_index: 1,
+        split_seats: None,
     })
     .unwrap();
     assert_eq!(c1.host_share_cents, 33);
@@ -174,6 +181,7 @@ fn cycle_shares_fair_rotation_rotates_remainder_slots() {
         host_participates: true,
         rounding_mode: RoundingMode::FairRotation,
         cycle_index: 2,
+        split_seats: None,
     })
     .unwrap();
     assert_eq!(c2.host_share_cents, 33);
@@ -187,6 +195,7 @@ fn cycle_shares_fair_rotation_rotates_remainder_slots() {
         host_participates: true,
         rounding_mode: RoundingMode::FairRotation,
         cycle_index: 3,
+        split_seats: None,
     })
     .unwrap();
     assert_eq!(c3, c0);
@@ -198,6 +207,7 @@ fn cycle_shares_fair_rotation_rotates_remainder_slots() {
         host_participates: false,
         rounding_mode: RoundingMode::FairRotation,
         cycle_index: 1,
+        split_seats: None,
     })
     .unwrap();
     assert_eq!(rem2_c1.host_share_cents, 0);
@@ -213,6 +223,7 @@ fn cycle_shares_fair_rotation_rotates_remainder_slots() {
         host_participates: true,
         rounding_mode: RoundingMode::FairRotation,
         cycle_index: u64::MAX,
+        split_seats: None,
     })
     .unwrap();
     let sum: u64 = large_cycle.shares.values().sum::<u64>() + large_cycle.host_share_cents;
@@ -228,6 +239,7 @@ fn cycle_shares_rejects_invalid_inputs_and_overflow() {
             host_participates: true,
             rounding_mode: RoundingMode::FairRotation,
             cycle_index: 0,
+            split_seats: None,
         }),
         Err(LedgerError::InvalidAmount)
     );
@@ -239,6 +251,7 @@ fn cycle_shares_rejects_invalid_inputs_and_overflow() {
             host_participates: true,
             rounding_mode: RoundingMode::HostSafeCeil,
             cycle_index: 0,
+            split_seats: None,
         }),
         Err(LedgerError::InvalidParticipants)
     );
@@ -250,6 +263,7 @@ fn cycle_shares_rejects_invalid_inputs_and_overflow() {
             host_participates: false,
             rounding_mode: RoundingMode::FairRotation,
             cycle_index: 0,
+            split_seats: None,
         }),
         Err(LedgerError::InvalidParticipants)
     );
@@ -262,8 +276,104 @@ fn cycle_shares_rejects_invalid_inputs_and_overflow() {
             host_participates: true,
             rounding_mode: RoundingMode::HostSafeCeil,
             cycle_index: 0,
+            split_seats: None,
         }),
         Err(LedgerError::ArithmeticOverflow)
+    );
+}
+
+#[test]
+fn compute_cycle_shares_respects_fixed_split_seats_when_partially_filled_and_expands_on_overflow() {
+    // Partially filled: 1 billable member + host = 2 active_slots < split_seats (3) -> slot_count = 3.
+    let partial = compute_cycle_shares(&CycleSplitInput {
+        total_cents: 1500,
+        billable_member_ids: &["alice"],
+        host_participates: true,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        cycle_index: 0,
+        split_seats: Some(3),
+    })
+    .unwrap();
+    assert_eq!(
+        partial,
+        CycleSplitResult {
+            shares: BTreeMap::from([("alice".to_string(), 500)]),
+            host_share_cents: 500,
+            over_collection_cents: 0,
+        }
+    );
+
+    // Overflow: 3 billable members + host = 4 active_slots > split_seats (3) -> slot_count = 4.
+    let overflow = compute_cycle_shares(&CycleSplitInput {
+        total_cents: 1500,
+        billable_member_ids: &["alice", "bob", "charlie"],
+        host_participates: true,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        cycle_index: 0,
+        split_seats: Some(3),
+    })
+    .unwrap();
+    assert_eq!(
+        overflow,
+        CycleSplitResult {
+            shares: BTreeMap::from([
+                ("alice".to_string(), 375),
+                ("bob".to_string(), 375),
+                ("charlie".to_string(), 375),
+            ]),
+            host_share_cents: 375,
+            over_collection_cents: 0,
+        }
+    );
+
+    // FairRotation partially filled across 3 slots without panicking.
+    let fair_c0 = compute_cycle_shares(&CycleSplitInput {
+        total_cents: 1000,
+        billable_member_ids: &["alice"],
+        host_participates: true,
+        rounding_mode: RoundingMode::FairRotation,
+        cycle_index: 0,
+        split_seats: Some(3),
+    })
+    .unwrap();
+    assert_eq!(
+        fair_c0,
+        CycleSplitResult {
+            shares: BTreeMap::from([("alice".to_string(), 333)]),
+            host_share_cents: 334,
+            over_collection_cents: 0,
+        }
+    );
+
+    let fair_c1 = compute_cycle_shares(&CycleSplitInput {
+        total_cents: 1000,
+        billable_member_ids: &["alice"],
+        host_participates: true,
+        rounding_mode: RoundingMode::FairRotation,
+        cycle_index: 1,
+        split_seats: Some(3),
+    })
+    .unwrap();
+    assert_eq!(
+        fair_c1,
+        CycleSplitResult {
+            shares: BTreeMap::from([("alice".to_string(), 334)]),
+            host_share_cents: 333,
+            over_collection_cents: 0,
+        }
+    );
+
+    // split_seats = Some(0) is invalid.
+    assert_eq!(
+        compute_cycle_shares(&CycleSplitInput {
+            total_cents: 1500,
+            billable_member_ids: &["alice"],
+            host_participates: true,
+            rounding_mode: RoundingMode::HostSafeCeil,
+            cycle_index: 0,
+            split_seats: Some(0),
+        }),
+        Err(LedgerError::InvalidParticipants)
     );
 }
 

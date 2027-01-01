@@ -22,6 +22,7 @@ fn sample_plan(status: PlanStatus, reminder_days: Vec<u16>) -> Plan {
         anchor_day: 1,
         rounding_mode: RoundingMode::HostSafeCeil,
         host_participates: true,
+        split_seats: None,
         reminder_days,
         next_bill_date: date(2027, 2, 1),
         cycle_count: 1,

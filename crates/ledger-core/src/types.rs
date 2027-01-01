@@ -62,6 +62,7 @@ pub struct Plan {
     pub anchor_day: u8,
     pub rounding_mode: RoundingMode,
     pub host_participates: bool,
+    pub split_seats: Option<u32>,
     pub reminder_days: Vec<u16>,
     pub next_bill_date: CivilDate,
     pub cycle_count: u64,

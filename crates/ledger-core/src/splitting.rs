@@ -11,6 +11,7 @@ pub struct CycleSplitInput<'a> {
     pub host_participates: bool,
     pub rounding_mode: RoundingMode,
     pub cycle_index: u64,
+    pub split_seats: Option<u32>,
 }
 
 /// Deterministic integer-cent split result for a recurring billing cycle.
@@ -67,10 +68,37 @@ pub enum ReceiptVerification {
     },
 }
 
+pub(crate) fn fair_rotation_slot_share(
+    total_cents: u64,
+    slot_count: u64,
+    cycle_index: u64,
+    slot_idx: u64,
+) -> Result<u64, LedgerError> {
+    let base = total_cents / slot_count;
+    let rem = total_cents % slot_count;
+    let shift = cycle_index % slot_count;
+    // Equivalent to (slot_idx + slot_count - shift) % slot_count without overflow.
+    let rotated = if slot_idx >= shift {
+        slot_idx - shift
+    } else {
+        slot_idx
+            .checked_add(slot_count - shift)
+            .ok_or(LedgerError::ArithmeticOverflow)?
+    };
+    if rotated < rem {
+        base.checked_add(1).ok_or(LedgerError::ArithmeticOverflow)
+    } else {
+        Ok(base)
+    }
+}
+
 /// Splits a recurring cycle's `total_cents` across unique sorted billable members and optionally the host.
 pub fn compute_cycle_shares(input: &CycleSplitInput<'_>) -> Result<CycleSplitResult, LedgerError> {
     if input.total_cents == 0 {
         return Err(LedgerError::InvalidAmount);
+    }
+    if input.split_seats == Some(0) {
+        return Err(LedgerError::InvalidParticipants);
     }
 
     let mut unique_members: Vec<&str> = Vec::with_capacity(input.billable_member_ids.len());
@@ -93,9 +121,10 @@ pub fn compute_cycle_shares(input: &CycleSplitInput<'_>) -> Result<CycleSplitRes
 
     let member_count =
         u64::try_from(unique_members.len()).map_err(|_| LedgerError::ArithmeticOverflow)?;
-    let slot_count = member_count
+    let active_slots = member_count
         .checked_add(u64::from(input.host_participates))
         .ok_or(LedgerError::ArithmeticOverflow)?;
+    let slot_count = active_slots.max(u64::from(input.split_seats.unwrap_or(0)));
 
     match input.rounding_mode {
         RoundingMode::HostSafeCeil => {
@@ -120,28 +149,8 @@ pub fn compute_cycle_shares(input: &CycleSplitInput<'_>) -> Result<CycleSplitRes
             })
         }
         RoundingMode::FairRotation => {
-            let base = input.total_cents / slot_count;
-            let rem = input.total_cents % slot_count;
-            let shift = input.cycle_index % slot_count;
-
-            let slot_share = |slot_idx: u64| -> Result<u64, LedgerError> {
-                // Equivalent to (slot_idx + slot_count - shift) % slot_count without overflow.
-                let rotated = if slot_idx >= shift {
-                    slot_idx - shift
-                } else {
-                    slot_idx
-                        .checked_add(slot_count - shift)
-                        .ok_or(LedgerError::ArithmeticOverflow)?
-                };
-                if rotated < rem {
-                    base.checked_add(1).ok_or(LedgerError::ArithmeticOverflow)
-                } else {
-                    Ok(base)
-                }
-            };
-
             let host_share_cents = if input.host_participates {
-                slot_share(0)?
+                fair_rotation_slot_share(input.total_cents, slot_count, input.cycle_index, 0)?
             } else {
                 0
             };
@@ -153,7 +162,15 @@ pub fn compute_cycle_shares(input: &CycleSplitInput<'_>) -> Result<CycleSplitRes
                 let slot_idx = idx_u64
                     .checked_add(member_slot_offset)
                     .ok_or(LedgerError::ArithmeticOverflow)?;
-                shares.insert(member_id.to_string(), slot_share(slot_idx)?);
+                shares.insert(
+                    member_id.to_string(),
+                    fair_rotation_slot_share(
+                        input.total_cents,
+                        slot_count,
+                        input.cycle_index,
+                        slot_idx,
+                    )?,
+                );
             }
 
             Ok(CycleSplitResult {
