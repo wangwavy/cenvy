@@ -10,11 +10,12 @@ use storage::{
     CenvyRepository, CreatePlanInput, PlanPatch, ProxyCipher, SqliteExecutor, run_migrations,
 };
 use telegram_bot::{
-    AnswerCallbackQueryRequest, BotContext, CallbackAction, EditMessageTextRequest, IdGenerator,
-    ReplyMarkup, SendDocumentRequest, SendMessageRequest, SendPhotoRequest, TelegramApi,
-    TelegramApiError, TelegramCallbackQuery, TelegramChat, TelegramMessage, TelegramUser,
-    decode_callback, encode_callback, handle_callback_query, handle_command, handle_edit_callback,
-    handle_setup_callback, handle_setup_text_reply, parse_command, setup_session_key,
+    AnswerCallbackQueryRequest, BotContext, CallbackAction, CopyTextButton, EditMessageTextRequest,
+    EphemeralMessageParameters, IdGenerator, ReplyMarkup, SendDocumentRequest, SendMessageRequest,
+    SendPhotoRequest, TelegramApi, TelegramApiError, TelegramCallbackQuery, TelegramChat,
+    TelegramMessage, TelegramUser, decode_callback, encode_callback, handle_callback_query,
+    handle_command, handle_edit_callback, handle_setup_callback, handle_setup_text_reply,
+    parse_command, setup_session_key,
 };
 
 struct SeqIdGen {
@@ -46,6 +47,9 @@ struct MockTelegramApi {
     answered_callbacks: Mutex<Vec<AnswerCallbackQueryRequest>>,
     deleted_messages: Mutex<Vec<(String, i64)>>,
     fail_delete_message: AtomicBool,
+    fail_ephemeral_message: AtomicBool,
+    fail_ephemeral_document: AtomicBool,
+    fail_dm_403: AtomicBool,
     next_message_id: AtomicU64,
 }
 
@@ -151,6 +155,7 @@ impl TelegramApi for MockTelegramApi {
         &self,
         req: SendMessageRequest,
     ) -> Result<TelegramMessage, TelegramApiError> {
+        let is_ephemeral = req.ephemeral.is_some();
         let chat_id = req
             .chat_id
             .as_deref()
@@ -158,6 +163,20 @@ impl TelegramApi for MockTelegramApi {
             .unwrap_or(0);
         let text = Some(req.text.clone());
         self.sent_messages.lock().expect("lock").push(req);
+        if is_ephemeral && self.fail_ephemeral_message.load(Ordering::Relaxed) {
+            return Err(TelegramApiError {
+                status_code: 400,
+                description: "Bad Request: ephemeral_message_parameters unsupported".to_string(),
+                retry_after_sec: None,
+            });
+        }
+        if !is_ephemeral && chat_id > 0 && self.fail_dm_403.load(Ordering::Relaxed) {
+            return Err(TelegramApiError {
+                status_code: 403,
+                description: "Forbidden: bot was blocked by the user".to_string(),
+                retry_after_sec: None,
+            });
+        }
         let msg = self.fake_msg(chat_id, text);
         self.sent_message_ids
             .lock()
@@ -181,9 +200,24 @@ impl TelegramApi for MockTelegramApi {
         &self,
         req: SendDocumentRequest,
     ) -> Result<TelegramMessage, TelegramApiError> {
+        let is_ephemeral = req.ephemeral.is_some();
         let chat_id = req.chat_id.parse::<i64>().unwrap_or(0);
         let cap = req.caption.clone();
         self.sent_documents.lock().expect("lock").push(req);
+        if is_ephemeral && self.fail_ephemeral_document.load(Ordering::Relaxed) {
+            return Err(TelegramApiError {
+                status_code: 400,
+                description: "Bad Request: ephemeral_message_parameters unsupported".to_string(),
+                retry_after_sec: None,
+            });
+        }
+        if !is_ephemeral && chat_id > 0 && self.fail_dm_403.load(Ordering::Relaxed) {
+            return Err(TelegramApiError {
+                status_code: 403,
+                description: "Forbidden: bot was blocked by the user".to_string(),
+                retry_after_sec: None,
+            });
+        }
         Ok(self.fake_msg(chat_id, cap))
     }
 
@@ -370,10 +404,17 @@ async fn start_in_dm_enables_dm_with_pdpa_notice_and_qr_deep_link_delivers_png()
         let msgs = api.sent_messages.lock().expect("lock");
         assert_eq!(msgs.len(), 1);
         assert!(
-            msgs[0].text.contains("DM reminders: ON") && msgs[0].text.contains("/forget"),
-            "expected concise DM /start response with /forget hint: {}",
+            msgs[0].text.contains("DM reminders: ON"),
+            "expected concise DM /start response: {}",
             msgs[0].text
         );
+        let Some(ReplyMarkup::InlineKeyboard(kb)) = &msgs[0].reply_markup else {
+            panic!("expected navigation keyboard on DM /start");
+        };
+        let btns: Vec<_> = kb.inline_keyboard.iter().flatten().collect();
+        assert!(btns.iter().any(|b| b.text.contains("New Plan")));
+        assert!(btns.iter().any(|b| b.text.contains("My Plans")));
+        assert!(btns.iter().any(|b| b.text.contains("Help")));
     }
 
     // 2. /start dm_-1001 confirms DM reminders enabled.
@@ -738,15 +779,20 @@ async fn newplan_full_guided_flow_deletes_proxy_never_leaks_digits_and_posts_joi
     assert_eq!(members[0].user_id, "500");
     assert_eq!(members[0].status, MemberStatus::Active);
 
-    // Final group card checks: Join Plan, DM Reminders deep link (no premature QR button), HTML escaped.
+    // Final group card checks: GLOBAL (ephemeral: None), Join Plan, DM Reminders, native Copy Invite + Share Link, zero raw https://t.me/ text.
     let msgs = api.sent_messages.lock().expect("lock");
     let final_card = msgs.last().expect("setup card");
+    assert_eq!(
+        final_card.ephemeral, None,
+        "final plan created card must be global in group"
+    );
     assert!(final_card.text.contains("Netflix &amp; Chill"));
     assert!(final_card.text.contains("+65 **** 5432"));
-    assert!(final_card.text.contains(&format!(
-        "https://t.me/CenvyBot?start=join_{}",
-        created.plan.id
-    )));
+    assert!(
+        !final_card.text.contains("https://t.me/"),
+        "final card must not dump raw https://t.me/ URL text: {}",
+        final_card.text
+    );
     let Some(ReplyMarkup::InlineKeyboard(kb)) = &final_card.reply_markup else {
         panic!("expected inline keyboard on setup card");
     };
@@ -767,6 +813,20 @@ async fn newplan_full_guided_flow_deletes_proxy_never_leaks_digits_and_posts_joi
     assert!(buttons.iter().any(|b| {
         b.text.contains("DM Reminders")
             && b.url.as_deref() == Some("https://t.me/CenvyBot?start=dm_-100555")
+    }));
+    let expected_invite = format!("https://t.me/CenvyBot?start=join_{}", created.plan.id);
+    assert!(buttons.iter().any(|b| {
+        b.text.contains("Copy Invite Link")
+            && b.copy_text
+                == Some(CopyTextButton {
+                    text: expected_invite.clone(),
+                })
+    }));
+    assert!(buttons.iter().any(|b| {
+        b.text.contains("Share Link")
+            && b.url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("https://t.me/share/url?url="))
     }));
     drop(msgs);
 
@@ -1252,9 +1312,10 @@ async fn status_editplan_snooze_export_forget_and_cancel_workflows() {
             panic!("expected inline keyboard on /status");
         };
         let buttons: Vec<_> = kb.inline_keyboard.iter().flatten().collect();
-        assert!(buttons.iter().any(|b| b.text.contains("My PayNow QR")));
+        assert!(buttons.iter().any(|b| b.text.contains("PayNow QR")));
         assert!(buttons.iter().any(|b| b.text.contains("I Paid")));
         assert!(buttons.iter().any(|b| b.text.contains("DM Reminders")));
+        assert!(buttons.iter().any(|b| b.text.contains("New Plan")));
     }
 
     // 2. /snooze sets snoozed_until to today_sgt + 2 days.
@@ -2228,50 +2289,92 @@ async fn dm_first_newplan_join_link_billnow_qr_and_dm_settlement_end_to_end() {
         CivilDate::new(2026, 4, 15).expect("date")
     );
 
-    // Verify DM created card shows invite link + Preview PayNow QR button (no Join/DM Reminders).
+    // Verify DM created card shows native Copy Invite + Share Link, Preview QR, Bill Now, My Plans, Edit (zero raw https://t.me/ text).
     {
         let msgs = api.sent_messages.lock().expect("lock");
         let card = msgs.last().expect("created card");
         let expected_link = format!("https://t.me/CenvyBot?start=join_{plan_id}");
         assert!(
-            card.text.contains(&expected_link),
-            "DM card missing invite link: {}",
+            !card.text.contains("https://t.me/"),
+            "DM card must not dump raw https://t.me/ URL text: {}",
             card.text
         );
         assert!(card.text.contains("Spotify &lt;Duo&gt;"));
-        assert!(card.text.contains("/billnow"));
+        assert!(card.text.contains("Bill Now"));
         let Some(ReplyMarkup::InlineKeyboard(kb)) = &card.reply_markup else {
             panic!("expected keyboard on DM created card");
         };
         let btns: Vec<_> = kb.inline_keyboard.iter().flatten().collect();
-        assert_eq!(btns.len(), 1);
-        assert_eq!(btns[0].text, "💳 Preview PayNow QR");
-        assert_eq!(
-            btns[0].callback_data.as_deref().and_then(decode_callback),
-            Some(CallbackAction::Qr {
-                plan_id: plan_id.clone()
-            })
-        );
+        assert!(btns.iter().any(|b| {
+            b.text.contains("Copy Invite Link")
+                && b.copy_text
+                    == Some(CopyTextButton {
+                        text: expected_link.clone(),
+                    })
+        }));
+        assert!(btns.iter().any(|b| {
+            b.text.contains("Share Link")
+                && b.url
+                    .as_deref()
+                    .is_some_and(|u| u.starts_with("https://t.me/share/url?url="))
+        }));
+        assert!(btns.iter().any(|b| {
+            b.text == "💳 Preview QR"
+                && b.callback_data.as_deref().and_then(decode_callback)
+                    == Some(CallbackAction::Qr {
+                        plan_id: plan_id.clone(),
+                    })
+        }));
+        assert!(btns.iter().any(|b| {
+            b.text == "🧾 Bill Now"
+                && b.callback_data.as_deref().and_then(decode_callback)
+                    == Some(CallbackAction::BillNow {
+                        plan_id: plan_id.clone(),
+                    })
+        }));
+        assert!(btns.iter().any(|b| {
+            b.text == "📊 My Plans"
+                && b.callback_data.as_deref().and_then(decode_callback)
+                    == Some(CallbackAction::Nav {
+                        target: "status".to_string(),
+                    })
+        }));
+        assert!(btns.iter().any(|b| {
+            b.text == "⚙️ Edit"
+                && b.callback_data.as_deref().and_then(decode_callback)
+                    == Some(CallbackAction::Nav {
+                        target: "edit".to_string(),
+                    })
+        }));
     }
 
-    // 2. Host running /billnow before anyone joins gives helpful invite link guard.
+    // 2. Host running /billnow before anyone joins gives helpful invite button guard (no raw URL text).
     handle_command(&ctx, &dm_msg(7, host.clone(), "/billnow"))
         .await
         .expect("billnow empty");
     {
-        let last = api
-            .sent_messages
-            .lock()
-            .expect("lock")
-            .last()
-            .expect("msg")
-            .text
-            .clone();
-        assert!(last.contains("No members joined"));
-        assert!(last.contains(&format!("start=join_{plan_id}")));
+        let msgs = api.sent_messages.lock().expect("lock");
+        let last = msgs.last().expect("msg");
+        assert!(last.text.contains("No members joined"));
+        assert!(!last.text.contains("https://t.me/"));
+        let Some(ReplyMarkup::InlineKeyboard(kb)) = &last.reply_markup else {
+            panic!("expected invite buttons on /billnow 0-members guard");
+        };
+        let btns: Vec<_> = kb.inline_keyboard.iter().flatten().collect();
+        assert!(btns.iter().any(|b| {
+            b.copy_text
+                == Some(CopyTextButton {
+                    text: format!("https://t.me/CenvyBot?start=join_{plan_id}"),
+                })
+        }));
+        assert!(btns.iter().any(|b| {
+            b.url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("https://t.me/share/url?url="))
+        }));
     }
 
-    // 3. Host opening their own join link gets a helpful forward-to-friends message.
+    // 3. Host opening their own join link gets native copy/share invite buttons.
     handle_command(
         &ctx,
         &dm_msg(8, host.clone(), &format!("/start join_{plan_id}")),
@@ -2279,16 +2382,20 @@ async fn dm_first_newplan_join_link_billnow_qr_and_dm_settlement_end_to_end() {
     .await
     .expect("host join link");
     {
-        let last = api
-            .sent_messages
-            .lock()
-            .expect("lock")
-            .last()
-            .expect("msg")
-            .text
-            .clone();
-        assert!(last.contains("You're the host"));
-        assert!(last.contains(&format!("start=join_{plan_id}")));
+        let msgs = api.sent_messages.lock().expect("lock");
+        let last = msgs.last().expect("msg");
+        assert!(last.text.contains("You host <b>Spotify &lt;Duo&gt;</b>"));
+        assert!(!last.text.contains("https://t.me/"));
+        let Some(ReplyMarkup::InlineKeyboard(kb)) = &last.reply_markup else {
+            panic!("expected invite buttons when host opens own join link");
+        };
+        let btns: Vec<_> = kb.inline_keyboard.iter().flatten().collect();
+        assert!(btns.iter().any(|b| {
+            b.copy_text
+                == Some(CopyTextButton {
+                    text: format!("https://t.me/CenvyBot?start=join_{plan_id}"),
+                })
+        }));
     }
 
     // 4. Friend taps invite link `/start join_<plan_id>` -> joins plan, DM enabled, host notified!
@@ -2525,7 +2632,7 @@ async fn dm_status_snooze_and_billnow_multi_plan_guards() {
         }
     }
 
-    // 1. `/status` in DM shows ALL 3 plans (2 hosted with invite links + 1 joined without invite link).
+    // 1. `/status` in DM shows ALL 3 plans with native Copy Invite + Share + Bill Now + Edit buttons ONLY for hosted plans (zero raw https://t.me/ text).
     handle_command(&ctx, &dm_msg(1, alice.clone(), "/status"))
         .await
         .expect("dm status");
@@ -2536,24 +2643,45 @@ async fn dm_status_snooze_and_billnow_multi_plan_guards() {
         assert!(status.text.contains("Disney+"));
         assert!(status.text.contains("iCloud"));
         assert!(
-            status
-                .text
-                .contains("https://t.me/CenvyBot?start=join_pln-dm-a")
+            !status.text.contains("https://t.me/"),
+            "/status must not dump raw https://t.me/ invite links in message text: {}",
+            status.text
         );
-        assert!(
-            status
-                .text
-                .contains("https://t.me/CenvyBot?start=join_pln-dm-b")
-        );
-        assert!(!status.text.contains("start=join_pln-grp-c"));
         let Some(ReplyMarkup::InlineKeyboard(kb)) = &status.reply_markup else {
             panic!("expected keyboard on dm /status");
         };
+        let btns: Vec<_> = kb.inline_keyboard.iter().flatten().collect();
+        assert!(btns.iter().any(|b| {
+            b.copy_text
+                == Some(CopyTextButton {
+                    text: "https://t.me/CenvyBot?start=join_pln-dm-a".to_string(),
+                })
+        }));
+        assert!(btns.iter().any(|b| {
+            b.copy_text
+                == Some(CopyTextButton {
+                    text: "https://t.me/CenvyBot?start=join_pln-dm-b".to_string(),
+                })
+        }));
+        assert!(!btns.iter().any(|b| {
+            b.copy_text
+                == Some(CopyTextButton {
+                    text: "https://t.me/CenvyBot?start=join_pln-grp-c".to_string(),
+                })
+        }));
+        assert!(btns.iter().any(|b| {
+            b.url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("https://t.me/share/url?url="))
+        }));
+        assert!(btns.iter().any(|b| {
+            b.callback_data.as_deref().and_then(decode_callback)
+                == Some(CallbackAction::BillNow {
+                    plan_id: "pln-dm-a".to_string(),
+                })
+        }));
         assert!(
-            !kb.inline_keyboard
-                .iter()
-                .flatten()
-                .any(|b| b.text.contains("DM Reminders")),
+            !btns.iter().any(|b| b.text.contains("DM Reminders")),
             "DM /status should omit group DM Reminders button"
         );
     }
@@ -2668,4 +2796,598 @@ async fn dm_status_snooze_and_billnow_multi_plan_guards() {
             .text,
         "This plan is archived."
     );
+}
+
+#[tokio::test]
+async fn prompts_use_generalized_examples_without_brand_names() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let chat_id = -102001;
+    let host = user(4001, "Host", Some("host4001"));
+
+    // 1. /newplan Step 1/7 & Step 2/7 & invalid SGD retry
+    handle_command(&ctx, &group_msg(chat_id, 1, host.clone(), "/newplan", None))
+        .await
+        .expect("newplan");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let step1 = &msgs.last().expect("step1").text;
+        assert!(step1.contains("Family Plan"));
+        assert!(step1.contains("Cloud Storage"));
+        assert!(!step1.contains("Spotify"));
+    }
+
+    handle_setup_text_reply(
+        &ctx,
+        &group_msg(
+            chat_id,
+            2,
+            host.clone(),
+            "Shared Fibre",
+            Some(api.last_prompt_msg(chat_id)),
+        ),
+    )
+    .await
+    .expect("step 1 name");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let step2 = &msgs.last().expect("step2").text;
+        assert!(step2.contains("15.00"));
+        assert!(!step2.contains("20.98"));
+    }
+
+    handle_setup_text_reply(
+        &ctx,
+        &group_msg(
+            chat_id,
+            3,
+            host.clone(),
+            "not-a-price",
+            Some(api.last_prompt_msg(chat_id)),
+        ),
+    )
+    .await
+    .expect("invalid total retry");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let retry = &msgs.last().expect("retry").text;
+        assert!(retry.contains("15.00"));
+        assert!(retry.contains("20"));
+        assert!(!retry.contains("20.98"));
+    }
+
+    // 2. /credit usage errors use generic examples
+    handle_command(&ctx, &dm_msg(4, host.clone(), "/credit 15.00"))
+        .await
+        .expect("dm credit");
+    handle_command(
+        &ctx,
+        &group_msg(chat_id, 5, host.clone(), "/credit 15.00", None),
+    )
+    .await
+    .expect("group credit no reply");
+    let target_msg = group_msg(chat_id, 6, user(4002, "Bob", None), "paid", None);
+    handle_command(
+        &ctx,
+        &group_msg(chat_id, 7, host.clone(), "/credit nope", Some(target_msg)),
+    )
+    .await
+    .expect("credit invalid amt");
+
+    let all = api.all_outbound_text();
+    assert!(!all.contains("Spotify"));
+    assert!(!all.contains("20.98"));
+    assert!(!all.contains("21.00"));
+    assert!(all.contains("/credit 15.00"));
+    assert!(all.contains("/credit 15.00 Family Plan"));
+
+    // 3. /editplan invalid SGD retry uses generic 20.00
+    let proxy = PayNowProxy::parse("91234567").expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-gen1".to_string(),
+        chat_id: chat_id.to_string(),
+        name: "Family Plan".to_string(),
+        host_user_id: "4001".to_string(),
+        proxy,
+        total_cents: 1500,
+        cadence: Cadence::Monthly,
+        anchor_day: 1,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        reminder_days: vec![3, 7, 14],
+        next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create plan");
+
+    let price_q = callback_query(
+        "cb-gen-pr",
+        host.clone(),
+        chat_id,
+        100,
+        &CallbackAction::Edit {
+            plan_id: "pln-gen1".to_string(),
+            field: "price".to_string(),
+        },
+    );
+    handle_edit_callback(&ctx, &price_q, "pln-gen1", "price")
+        .await
+        .expect("price cb");
+    handle_setup_text_reply(
+        &ctx,
+        &group_msg(
+            chat_id,
+            8,
+            host,
+            "bad-price",
+            Some(api.last_prompt_msg(chat_id)),
+        ),
+    )
+    .await
+    .expect("editplan bad price");
+    let edit_retry = api
+        .sent_messages
+        .lock()
+        .expect("lock")
+        .last()
+        .expect("msg")
+        .text
+        .clone();
+    assert!(edit_retry.contains("20.00"));
+    assert!(!edit_retry.contains("25.98"));
+}
+
+#[tokio::test]
+async fn group_commands_send_private_ephemeral_replies_with_fallback_while_shared_events_stay_global()
+ {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let chat_id = -102002;
+    let host = user(5001, "Host", Some("host5001"));
+    let member = user(5002, "Alice", Some("alice5002"));
+
+    repo.upsert_user(
+        "5001",
+        "Host",
+        Some("host5001"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("host");
+    repo.upsert_user(
+        "5002",
+        "Alice",
+        Some("alice5002"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("member");
+
+    let proxy = PayNowProxy::parse("91234567").expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-priv1".to_string(),
+        chat_id: chat_id.to_string(),
+        name: "Family Plan".to_string(),
+        host_user_id: "5001".to_string(),
+        proxy,
+        total_cents: 1500,
+        cadence: Cadence::Monthly,
+        anchor_day: 1,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        reminder_days: vec![3, 7, 14],
+        next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create plan");
+    repo.upsert_plan_member("pln-priv1", "5001", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("host member");
+    repo.upsert_plan_member("pln-priv1", "5002", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("alice member");
+
+    let expected_eph = |uid: i64| {
+        Some(EphemeralMessageParameters {
+            receiver_user_id: Some(uid),
+            callback_query_id: None,
+            replace_callback_query_message: None,
+        })
+    };
+
+    // Private commands in group must set ephemeral receiver_user_id == Some(caller_id).
+    for (idx, cmd) in [
+        "/start",
+        "/help",
+        "/status",
+        "/editplan",
+        "/snooze",
+        "/forget",
+        "/cancel",
+    ]
+    .iter()
+    .enumerate()
+    {
+        handle_command(
+            &ctx,
+            &group_msg(chat_id, 10 + idx as i64, host.clone(), cmd, None),
+        )
+        .await
+        .expect("private command");
+        let msgs = api.sent_messages.lock().expect("lock");
+        let sent = msgs.last().expect("sent msg");
+        assert_eq!(
+            sent.ephemeral,
+            expected_eph(host.id),
+            "command {cmd} in group must be ephemeral private to caller"
+        );
+    }
+
+    // /export in group tries ephemeral sendDocument with receiver_user_id == Some(caller_id).
+    handle_command(&ctx, &group_msg(chat_id, 20, host.clone(), "/export", None))
+        .await
+        .expect("export ephemeral");
+    {
+        let docs = api.sent_documents.lock().expect("lock");
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].chat_id, chat_id.to_string());
+        assert_eq!(docs[0].ephemeral, expected_eph(host.id));
+    }
+
+    // Global shared events in group: /billnow summary and /credit confirmation MUST remain global (ephemeral: None)!
+    handle_command(
+        &ctx,
+        &group_msg(chat_id, 21, host.clone(), "/billnow", None),
+    )
+    .await
+    .expect("billnow global");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let bill_card = msgs.last().expect("bill card");
+        assert_eq!(bill_card.chat_id.as_deref(), Some("-102002"));
+        assert_eq!(
+            bill_card.ephemeral, None,
+            "/billnow summary card must be global in group"
+        );
+    }
+
+    let member_msg = group_msg(chat_id, 22, member.clone(), "prepaid", None);
+    handle_command(
+        &ctx,
+        &group_msg(chat_id, 23, host.clone(), "/credit 15.00", Some(member_msg)),
+    )
+    .await
+    .expect("credit global");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let credit_card = msgs.last().expect("credit card");
+        assert_eq!(credit_card.chat_id.as_deref(), Some("-102002"));
+        assert_eq!(
+            credit_card.ephemeral, None,
+            "/credit confirmation must be global in group"
+        );
+    }
+
+    // Fallback when ephemeral fails:
+    // 1) For informational reply (/help) with dm_enabled == true -> falls back to DM!
+    api.fail_ephemeral_message.store(true, Ordering::Relaxed);
+    let before = api.sent_messages.lock().expect("lock").len();
+    handle_command(&ctx, &group_msg(chat_id, 30, member.clone(), "/help", None))
+        .await
+        .expect("help dm fallback");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let added = &msgs[before..];
+        assert_eq!(added.len(), 2);
+        assert_eq!(added[0].ephemeral, expected_eph(member.id));
+        assert_eq!(added[1].ephemeral, None);
+        assert_eq!(added[1].chat_id.as_deref(), Some("5002"));
+    }
+
+    // 2) For /help when DM also returns 403 -> auto-disables dm_enabled & falls back to normal group message!
+    api.fail_dm_403.store(true, Ordering::Relaxed);
+    let before_403 = api.sent_messages.lock().expect("lock").len();
+    handle_command(&ctx, &group_msg(chat_id, 31, member.clone(), "/help", None))
+        .await
+        .expect("help group fallback");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let added = &msgs[before_403..];
+        assert_eq!(added.len(), 3);
+        assert_eq!(added[0].ephemeral, expected_eph(member.id));
+        assert_eq!(added[1].chat_id.as_deref(), Some("5002"));
+        assert_eq!(added[2].chat_id.as_deref(), Some("-102002"));
+        assert_eq!(added[2].ephemeral, None);
+    }
+    assert!(
+        !repo
+            .get_user("5002")
+            .await
+            .expect("get member")
+            .expect("exists")
+            .dm_enabled
+    );
+
+    // 3) For /newplan (allow_dm_fallback: false) -> skips DM and falls back directly to group ForceReply!
+    api.fail_dm_403.store(false, Ordering::Relaxed);
+    let before_np = api.sent_messages.lock().expect("lock").len();
+    handle_command(
+        &ctx,
+        &group_msg(chat_id, 32, host.clone(), "/newplan", None),
+    )
+    .await
+    .expect("newplan group fallback");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let added = &msgs[before_np..];
+        assert_eq!(added.len(), 2);
+        assert_eq!(added[0].ephemeral, expected_eph(host.id));
+        assert_eq!(added[1].chat_id.as_deref(), Some("-102002"));
+        assert_eq!(added[1].ephemeral, None);
+    }
+
+    // 4) For /export when ephemeral document fails -> falls back to DM for dm_enabled host!
+    api.fail_ephemeral_document.store(true, Ordering::Relaxed);
+    let docs_before = api.sent_documents.lock().expect("lock").len();
+    handle_command(&ctx, &group_msg(chat_id, 33, host.clone(), "/export", None))
+        .await
+        .expect("export dm fallback");
+    {
+        let docs = api.sent_documents.lock().expect("lock");
+        let added = &docs[docs_before..];
+        assert_eq!(added.len(), 2);
+        assert_eq!(added[0].ephemeral, expected_eph(host.id));
+        assert_eq!(added[1].chat_id, "5001");
+        assert_eq!(added[1].ephemeral, None);
+    }
+}
+
+#[tokio::test]
+async fn nav_and_billnow_callbacks_work_end_to_end_including_non_host_rejection() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let chat_id = -102003;
+    let host = user(6001, "Host", Some("host6001"));
+    let member = user(6002, "Bob", Some("bob6002"));
+
+    // 1. Nav::new starts /newplan privately in group and stores setup session!
+    let nav_new = callback_query(
+        "cb-nav-new",
+        host.clone(),
+        chat_id,
+        10,
+        &CallbackAction::Nav {
+            target: "new".to_string(),
+        },
+    );
+    handle_callback_query(&nav_new, &ctx)
+        .await
+        .expect("nav:new");
+    let key = setup_session_key(chat_id, host.id);
+    assert!(
+        repo.get_setup_session(&key, NOW_ISO)
+            .await
+            .expect("sess")
+            .is_some()
+    );
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let sent = msgs.last().expect("step 1");
+        assert!(sent.text.contains("<b>1/7</b>"));
+        assert_eq!(
+            sent.ephemeral,
+            Some(EphemeralMessageParameters {
+                receiver_user_id: Some(host.id),
+                callback_query_id: None,
+                replace_callback_query_message: None,
+            })
+        );
+    }
+
+    // 2. Nav::cancel cancels setup session privately!
+    let nav_cancel = callback_query(
+        "cb-nav-cancel",
+        host.clone(),
+        chat_id,
+        11,
+        &CallbackAction::Nav {
+            target: "cancel".to_string(),
+        },
+    );
+    handle_callback_query(&nav_cancel, &ctx)
+        .await
+        .expect("nav:cancel");
+    assert!(
+        repo.get_setup_session(&key, NOW_ISO)
+            .await
+            .expect("sess cleared")
+            .is_none()
+    );
+    assert_eq!(
+        api.sent_messages
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("msg")
+            .text,
+        "Setup cancelled."
+    );
+
+    // 3. Nav::status when empty shows "No active plans yet." + [ ➕ New Plan ] button privately!
+    let nav_status_empty = callback_query(
+        "cb-nav-status-empty",
+        host.clone(),
+        chat_id,
+        12,
+        &CallbackAction::Nav {
+            target: "status".to_string(),
+        },
+    );
+    handle_callback_query(&nav_status_empty, &ctx)
+        .await
+        .expect("nav:status empty");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let sent = msgs.last().expect("status");
+        assert_eq!(sent.text, "No active plans yet.");
+        assert_eq!(
+            sent.ephemeral.as_ref().and_then(|e| e.receiver_user_id),
+            Some(host.id)
+        );
+        let Some(ReplyMarkup::InlineKeyboard(kb)) = &sent.reply_markup else {
+            panic!("expected New Plan button on empty status");
+        };
+        assert!(
+            kb.inline_keyboard
+                .iter()
+                .flatten()
+                .any(|b| b.text.contains("New Plan"))
+        );
+    }
+
+    // Seed an active plan with host & member.
+    let proxy = PayNowProxy::parse("91234567").expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-cb-bill".to_string(),
+        chat_id: chat_id.to_string(),
+        name: "Cloud Storage".to_string(),
+        host_user_id: "6001".to_string(),
+        proxy,
+        total_cents: 1500,
+        cadence: Cadence::Monthly,
+        anchor_day: 1,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        reminder_days: vec![3, 7, 14],
+        next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create plan");
+    repo.upsert_plan_member("pln-cb-bill", "6001", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("host member");
+    repo.upsert_plan_member("pln-cb-bill", "6002", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("bob member");
+
+    // 4. Non-host tapping BillNow is rejected with alert "Only the host can bill." and zero cycles created!
+    let non_host_bill = callback_query(
+        "cb-bill-unauth",
+        member.clone(),
+        chat_id,
+        13,
+        &CallbackAction::BillNow {
+            plan_id: "pln-cb-bill".to_string(),
+        },
+    );
+    handle_callback_query(&non_host_bill, &ctx)
+        .await
+        .expect("non-host bill");
+    {
+        let answers = api.answered_callbacks.lock().expect("lock");
+        let last = answers.last().expect("answer");
+        assert_eq!(last.show_alert, Some(true));
+        assert_eq!(last.text.as_deref(), Some("Only the host can bill."));
+    }
+    assert_eq!(
+        repo.get_plan("pln-cb-bill")
+            .await
+            .expect("get")
+            .expect("plan")
+            .plan
+            .cycle_count,
+        0
+    );
+
+    // 5. Host tapping BillNow bills the cycle and posts the global billing summary card!
+    let host_bill = callback_query(
+        "cb-bill-ok",
+        host.clone(),
+        chat_id,
+        14,
+        &CallbackAction::BillNow {
+            plan_id: "pln-cb-bill".to_string(),
+        },
+    );
+    handle_callback_query(&host_bill, &ctx)
+        .await
+        .expect("host bill");
+    assert_eq!(
+        repo.get_plan("pln-cb-bill")
+            .await
+            .expect("get")
+            .expect("plan")
+            .plan
+            .cycle_count,
+        1
+    );
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let card = msgs.last().expect("bill card");
+        assert_eq!(card.chat_id.as_deref(), Some("-102003"));
+        assert_eq!(card.ephemeral, None);
+        assert!(card.text.contains("Cloud Storage"));
+        assert!(card.text.contains("S$15.00"));
+    }
+
+    // 6. Nav::help and Nav::edit both reply privately in group!
+    for (cq_id, target, expected_snippet) in [
+        ("cb-nav-help", "help", "<b>Commands</b>"),
+        ("cb-nav-edit", "edit", "<b>Edit Plan</b>"),
+    ] {
+        let q = callback_query(
+            cq_id,
+            host.clone(),
+            chat_id,
+            15,
+            &CallbackAction::Nav {
+                target: target.to_string(),
+            },
+        );
+        handle_callback_query(&q, &ctx).await.expect("nav");
+        let msgs = api.sent_messages.lock().expect("lock");
+        let sent = msgs.last().expect("msg");
+        assert!(sent.text.contains(expected_snippet));
+        assert_eq!(
+            sent.ephemeral.as_ref().and_then(|e| e.receiver_user_id),
+            Some(host.id)
+        );
+    }
 }

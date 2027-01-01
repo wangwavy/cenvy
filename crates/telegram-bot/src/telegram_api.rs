@@ -152,6 +152,12 @@ pub struct EphemeralMessageParameters {
     pub replace_callback_query_message: Option<bool>,
 }
 
+/// Bot API 7.11+ button payload that copies text to the user's clipboard on tap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyTextButton {
+    pub text: String,
+}
+
 /// Single button in an inline keyboard row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InlineKeyboardButton {
@@ -160,6 +166,8 @@ pub struct InlineKeyboardButton {
     pub callback_data: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy_text: Option<CopyTextButton>,
 }
 
 impl InlineKeyboardButton {
@@ -169,6 +177,7 @@ impl InlineKeyboardButton {
             text: text.into(),
             callback_data: Some(callback_data.into()),
             url: None,
+            copy_text: None,
         }
     }
 
@@ -178,8 +187,45 @@ impl InlineKeyboardButton {
             text: text.into(),
             callback_data: None,
             url: Some(url.into()),
+            copy_text: None,
         }
     }
+
+    /// Creates a Bot API 7.11+ button that copies `text_to_copy` to the user's clipboard on tap.
+    pub fn copy_text(label: impl Into<String>, text_to_copy: impl Into<String>) -> Self {
+        Self {
+            text: label.into(),
+            callback_data: None,
+            url: None,
+            copy_text: Some(CopyTextButton {
+                text: text_to_copy.into(),
+            }),
+        }
+    }
+}
+
+/// Percent-encodes a UTF-8 string as an RFC 3986 URL query component (leaving `A-Za-z0-9-_.~` unescaped).
+pub fn percent_encode_url_component(input: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// Builds a native Telegram share URL (`https://t.me/share/url?url=...&text=...`).
+pub fn telegram_share_url(url: &str, text: &str) -> String {
+    format!(
+        "https://t.me/share/url?url={}&text={}",
+        percent_encode_url_component(url),
+        percent_encode_url_component(text),
+    )
 }
 
 /// Inline keyboard markup attached to a Telegram message.
@@ -236,7 +282,7 @@ pub struct SendPhotoRequest {
 }
 
 /// Request payload for Telegram `sendDocument`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SendDocumentRequest {
     pub chat_id: String,
     pub bytes: Vec<u8>,
@@ -244,6 +290,7 @@ pub struct SendDocumentRequest {
     pub mime_type: String,
     pub caption: Option<String>,
     pub parse_mode: Option<&'static str>,
+    pub ephemeral: Option<EphemeralMessageParameters>,
 }
 
 /// Request payload for Telegram `editMessageText`.
@@ -591,6 +638,14 @@ impl TelegramApi for ReqwestTelegramClient {
         }
         if let Some(parse_mode) = req.parse_mode {
             form = form.text("parse_mode", parse_mode);
+        }
+        if let Some(ephemeral) = req.ephemeral {
+            let json = serde_json::to_string(&ephemeral).map_err(|e| TelegramApiError {
+                status_code: 0,
+                description: format!("failed to serialize ephemeral_message_parameters: {e}"),
+                retry_after_sec: None,
+            })?;
+            form = form.text("ephemeral_message_parameters", json);
         }
 
         let response = self

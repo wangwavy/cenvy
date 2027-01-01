@@ -6,12 +6,17 @@ use paynow_qr::{PayNowPayloadOptions, PayNowProxy, PngOptions, generate_paynow_q
 use storage::{PlanRecord, SqlExecutor};
 
 use crate::callbacks::{CallbackAction, decode_callback};
+use crate::commands::{
+    BillNowOutcome, cancel_setup_for_user, execute_billnow_for_plan, invite_keyboard,
+    send_editplan_view, send_help_view, send_private_reply, send_status_view,
+};
 use crate::context::{BotContext, BotError, IdGenerator};
 use crate::formatting::{
     escape_html, format_sgd, format_sgd_abs, format_sgd_u64, format_user_mention,
 };
 use crate::setup_flow::{
     callback_button, edit_or_send, handle_edit_callback, handle_setup_callback,
+    start_new_plan_for_user,
 };
 use crate::telegram_api::{
     AnswerCallbackQueryRequest, EphemeralMessageParameters, InlineKeyboardButton,
@@ -245,6 +250,10 @@ pub async fn handle_callback_query<E: SqlExecutor, A: TelegramApi, I: IdGenerato
             }
             r
         }
+        CallbackAction::Nav { target } => handle_nav(cq, ctx, &target, &mut answered).await,
+        CallbackAction::BillNow { plan_id } => {
+            handle_billnow_callback(cq, ctx, &plan_id, &mut answered).await
+        }
     };
 
     if res.is_err() && !answered {
@@ -375,18 +384,42 @@ async fn handle_qr<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         return Ok(());
     }
 
-    // In a group chat: prefer saveable private DM photo first when the caller has dm_enabled == true.
+    // In a group chat: ALWAYS try ephemeral private photo right inside the group FIRST
+    // (even when dm_enabled == true) so the user doesn't get bounced out of the group!
+    let ephemeral_res = ctx
+        .api
+        .send_photo(SendPhotoRequest {
+            chat_id: None,
+            photo_png: artifact.photo_png.clone(),
+            filename: artifact.filename.clone(),
+            caption: Some(artifact.caption.clone()),
+            parse_mode: Some("HTML"),
+            reply_markup: artifact.reply_markup.clone(),
+            ephemeral: Some(EphemeralMessageParameters {
+                callback_query_id: Some(cq.id.clone()),
+                receiver_user_id: Some(cq.from.id),
+                replace_callback_query_message: None,
+            }),
+        })
+        .await;
+
+    if ephemeral_res.is_ok() {
+        answer_callback(ctx, &cq.id, "PayNow QR sent!", false, answered).await?;
+        return Ok(());
+    }
+
+    // Fallback 1 (if ephemeral photo failed): send saveable private DM photo if dm_enabled == true.
     let dm_enabled = matches!(ctx.repo.get_user(&user_id).await, Ok(Some(u)) if u.dm_enabled);
     if dm_enabled {
         let dm_res = ctx
             .api
             .send_photo(SendPhotoRequest {
                 chat_id: Some(user_id.clone()),
-                photo_png: artifact.photo_png.clone(),
-                filename: artifact.filename.clone(),
-                caption: Some(artifact.caption.clone()),
+                photo_png: artifact.photo_png,
+                filename: artifact.filename,
+                caption: Some(artifact.caption),
                 parse_mode: Some("HTML"),
-                reply_markup: artifact.reply_markup.clone(),
+                reply_markup: artifact.reply_markup,
                 ephemeral: None,
             })
             .await;
@@ -411,29 +444,6 @@ async fn handle_qr<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
             }
             Err(_) => {}
         }
-    }
-
-    // Group primary (when DM not enabled) / fallback (when DM failed): Bot API 10.3 ephemeral private photo.
-    let ephemeral_res = ctx
-        .api
-        .send_photo(SendPhotoRequest {
-            chat_id: None,
-            photo_png: artifact.photo_png,
-            filename: artifact.filename,
-            caption: Some(artifact.caption),
-            parse_mode: Some("HTML"),
-            reply_markup: artifact.reply_markup,
-            ephemeral: Some(EphemeralMessageParameters {
-                callback_query_id: Some(cq.id.clone()),
-                receiver_user_id: None,
-                replace_callback_query_message: None,
-            }),
-        })
-        .await;
-
-    if ephemeral_res.is_ok() {
-        answer_callback(ctx, &cq.id, "PayNow QR sent!", false, answered).await?;
-        return Ok(());
     }
 
     // Final fallback: Deep-link prompt in group (never leaking the member's balance publicly).
@@ -991,6 +1001,118 @@ async fn handle_snooze<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     }
 
     answer_callback(ctx, &cq.id, "Snoozed for 48 hours.", false, answered).await
+}
+
+async fn handle_nav<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    cq: &TelegramCallbackQuery,
+    ctx: &BotContext<'_, E, A, I>,
+    target: &str,
+    answered: &mut bool,
+) -> Result<(), BotError> {
+    let Some(msg) = &cq.message else {
+        answer_callback(ctx, &cq.id, "Message no longer available.", true, answered).await?;
+        return Ok(());
+    };
+
+    let chat_id = msg.chat.id;
+    let is_private = msg.chat.chat_type == "private";
+
+    match target {
+        "new" => {
+            answer_callback(ctx, &cq.id, "Starting new plan...", false, answered).await?;
+            start_new_plan_for_user(ctx, chat_id, is_private, &cq.from, None).await
+        }
+        "status" => {
+            answer_callback(ctx, &cq.id, "Loading plans...", false, answered).await?;
+            send_status_view(ctx, chat_id, is_private, Some(cq.from.id), None).await
+        }
+        "help" => {
+            answer_callback(ctx, &cq.id, "Help", false, answered).await?;
+            send_help_view(ctx, chat_id, is_private, Some(cq.from.id), None).await
+        }
+        "edit" => {
+            answer_callback(ctx, &cq.id, "Edit plan", false, answered).await?;
+            send_editplan_view(ctx, chat_id, is_private, cq.from.id, None).await
+        }
+        "cancel" => {
+            answer_callback(ctx, &cq.id, "Setup cancelled.", false, answered).await?;
+            cancel_setup_for_user(ctx, chat_id, is_private, cq.from.id, None, true).await
+        }
+        _ => answer_callback(ctx, &cq.id, "Unknown action.", true, answered).await,
+    }
+}
+
+async fn handle_billnow_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    cq: &TelegramCallbackQuery,
+    ctx: &BotContext<'_, E, A, I>,
+    plan_id: &str,
+    answered: &mut bool,
+) -> Result<(), BotError> {
+    let Some(plan_record) = ctx.repo.get_plan(plan_id).await? else {
+        answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await?;
+        return Ok(());
+    };
+
+    if cq.from.id.to_string() != plan_record.plan.host_user_id {
+        answer_callback(ctx, &cq.id, "Only the host can bill.", true, answered).await?;
+        return Ok(());
+    }
+
+    if plan_record.plan.status != PlanStatus::Active {
+        answer_callback(ctx, &cq.id, "Plan must be active to bill.", true, answered).await?;
+        return Ok(());
+    }
+
+    match execute_billnow_for_plan(ctx, &plan_record, None).await? {
+        BillNowOutcome::NoMembers => {
+            answer_callback(ctx, &cq.id, "No members joined yet.", false, answered).await?;
+            let (tap_chat_id, tap_is_private) = match &cq.message {
+                Some(m) => (m.chat.id, m.chat.chat_type == "private"),
+                None => (cq.from.id, true),
+            };
+            let kb = invite_keyboard(
+                ctx.bot_username,
+                &plan_record.plan.id,
+                &plan_record.plan.name,
+            );
+            send_private_reply(
+                ctx,
+                tap_chat_id,
+                tap_is_private,
+                Some(cq.from.id),
+                &format!(
+                    "No members joined <b>{}</b> yet. Invite friends first:",
+                    escape_html(&plan_record.plan.name),
+                ),
+                None,
+                Some(ReplyMarkup::InlineKeyboard(kb)),
+                true,
+            )
+            .await?;
+        }
+        BillNowOutcome::AlreadyBilled { cycle_key } => {
+            answer_callback(
+                ctx,
+                &cq.id,
+                &format!("Already billed for {cycle_key}."),
+                true,
+                answered,
+            )
+            .await?;
+        }
+        BillNowOutcome::Billed { cycle_key } => {
+            answer_callback(
+                ctx,
+                &cq.id,
+                &format!("Billed for {cycle_key}!"),
+                false,
+                answered,
+            )
+            .await?;
+        }
+    }
+
+    Ok(())
 }
 
 fn host_confirm_keyboard(claim_id: &str, plan_id: &str) -> InlineKeyboardMarkup {

@@ -28,9 +28,10 @@ pub use setup_flow::{
 #[cfg(feature = "http-client")]
 pub use telegram_api::ReqwestTelegramClient;
 pub use telegram_api::{
-    AnswerCallbackQueryRequest, EditMessageTextRequest, EphemeralMessageParameters, ForceReply,
-    InlineKeyboardButton, InlineKeyboardMarkup, ReplyMarkup, SendDocumentRequest,
+    AnswerCallbackQueryRequest, CopyTextButton, EditMessageTextRequest, EphemeralMessageParameters,
+    ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, ReplyMarkup, SendDocumentRequest,
     SendMessageRequest, SendPhotoRequest, TelegramApi, TelegramApiError, TelegramCallbackQuery,
     TelegramChat, TelegramMessage, TelegramPhotoSize, TelegramUpdate, TelegramUser,
+    percent_encode_url_component, telegram_share_url,
 };
 pub use vision::{ReceiptVisionProvider, VisionError};

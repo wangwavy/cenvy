@@ -419,7 +419,7 @@ async fn qr_callback_sends_ephemeral_paynow_png_with_masked_proxy_and_exact_amou
         photo.ephemeral,
         Some(EphemeralMessageParameters {
             callback_query_id: Some("cq-qr-1".to_string()),
-            receiver_user_id: None,
+            receiver_user_id: Some(20),
             replace_callback_query_message: None,
         })
     );
@@ -459,7 +459,8 @@ async fn qr_callback_sends_ephemeral_paynow_png_with_masked_proxy_and_exact_amou
 }
 
 #[tokio::test]
-async fn qr_callback_in_group_prefers_saveable_dm_when_opted_in_and_falls_back_to_ephemeral() {
+async fn qr_callback_in_group_prefers_ephemeral_in_group_even_when_dm_opted_in_and_falls_back_to_dm()
+ {
     let repo = setup_repo().await;
     let api = MockTelegramApi::new();
     let ids = SeqIdGen::new();
@@ -481,7 +482,7 @@ async fn qr_callback_in_group_prefers_saveable_dm_when_opted_in_and_falls_back_t
     let alice = user(20, "Alice", Some("alice"));
     let update = callback_update(
         2,
-        "cq-qr-dm",
+        "cq-qr-group-eph",
         alice.clone(),
         GROUP_CHAT_ID,
         51,
@@ -492,18 +493,25 @@ async fn qr_callback_in_group_prefers_saveable_dm_when_opted_in_and_falls_back_t
 
     handle_telegram_update(&update, &ctx)
         .await
-        .expect("handle qr dm-first");
+        .expect("handle qr ephemeral-first in group");
 
-    // DM-opted-in caller gets a normal (non-ephemeral, saveable) DM photo on the first attempt!
+    // Even when dm_enabled == true, group QR tap stays privately in the group via ephemeral sendPhoto FIRST!
     {
         let photos = api.sent_photos.lock().expect("lock");
         assert_eq!(photos.len(), 1);
-        assert_eq!(photos[0].ephemeral, None);
-        assert_eq!(photos[0].chat_id.as_deref(), Some("20"));
+        assert_eq!(photos[0].chat_id, None);
+        assert_eq!(
+            photos[0].ephemeral,
+            Some(EphemeralMessageParameters {
+                callback_query_id: Some("cq-qr-group-eph".to_string()),
+                receiver_user_id: Some(20),
+                replace_callback_query_message: None,
+            })
+        );
         assert!(photos[0].photo_png.starts_with(PNG_MAGIC));
-        let dm_caption = photos[0].caption.as_deref().expect("dm caption");
-        assert!(dm_caption.contains("S$3.50"));
-        assert!(dm_caption.contains(MASKED_MOBILE));
+        let caption = photos[0].caption.as_deref().expect("caption");
+        assert!(caption.contains("S$3.50"));
+        assert!(caption.contains(MASKED_MOBILE));
     }
 
     // No public group message sent.
@@ -512,18 +520,15 @@ async fn qr_callback_in_group_prefers_saveable_dm_when_opted_in_and_falls_back_t
     {
         let answers = api.answered_callbacks.lock().expect("lock");
         assert_eq!(answers.len(), 1);
-        assert_eq!(
-            answers[0].text.as_deref(),
-            Some("Sent PayNow QR to your DM (tap Save to Gallery)!")
-        );
+        assert_eq!(answers[0].text.as_deref(), Some("PayNow QR sent!"));
     }
 
-    // If DM photo fails (403 blocked), auto-disable DM and fall back to ephemeral in-group photo.
+    // If ephemeral photo fails, fall back to saveable DM photo when dm_enabled == true.
     api.clear_records();
-    api.fail_dm_photo.store(true, Ordering::Relaxed);
+    api.fail_ephemeral_photo.store(true, Ordering::Relaxed);
     let fallback_upd = callback_update(
         21,
-        "cq-qr-dm-fallback-eph",
+        "cq-qr-eph-fallback-dm",
         alice,
         GROUP_CHAT_ID,
         52,
@@ -533,17 +538,17 @@ async fn qr_callback_in_group_prefers_saveable_dm_when_opted_in_and_falls_back_t
     );
     handle_telegram_update(&fallback_upd, &ctx)
         .await
-        .expect("dm fail -> ephemeral fallback");
+        .expect("ephemeral fail -> dm fallback");
 
     {
         let photos = api.sent_photos.lock().expect("lock");
         assert_eq!(photos.len(), 2);
-        assert_eq!(photos[0].ephemeral, None);
-        assert!(photos[1].ephemeral.is_some());
+        assert!(photos[0].ephemeral.is_some());
+        assert_eq!(photos[1].ephemeral, None);
+        assert_eq!(photos[1].chat_id.as_deref(), Some("20"));
     }
     assert!(
-        !repo
-            .get_user("20")
+        repo.get_user("20")
             .await
             .expect("get alice")
             .expect("exists")
@@ -553,7 +558,7 @@ async fn qr_callback_in_group_prefers_saveable_dm_when_opted_in_and_falls_back_t
         api.answered_callbacks.lock().expect("lock")[0]
             .text
             .as_deref(),
-        Some("PayNow QR sent!")
+        Some("Sent PayNow QR to your DM (tap Save to Gallery)!")
     );
 
     let all_text = api.all_outbound_text();

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use storage::{CreatePlanInput, PlanPatch, PlanRecord, SqlExecutor};
 
 use crate::callbacks::{CallbackAction, encode_callback};
+use crate::commands::{invite_button_row, send_private_reply};
 use crate::context::{BotContext, BotError, IdGenerator};
 use crate::formatting::{
     cadence_label, escape_html, format_sgd_u64, format_user_mention, parse_sgd_to_cents,
@@ -15,7 +16,7 @@ use crate::router::upsert_sender;
 use crate::telegram_api::{
     AnswerCallbackQueryRequest, EditMessageTextRequest, ForceReply, InlineKeyboardButton,
     InlineKeyboardMarkup, ReplyMarkup, SendMessageRequest, TelegramApi, TelegramCallbackQuery,
-    TelegramMessage,
+    TelegramMessage, TelegramUser,
 };
 
 /// TTL (15 minutes) for interactive `/newplan` and `/editplan` sessions.
@@ -71,19 +72,36 @@ pub async fn start_new_plan_flow<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
         return Ok(());
     };
 
+    start_new_plan_for_user(
+        ctx,
+        msg.chat.id,
+        msg.chat.chat_type == "private",
+        from,
+        Some(msg.message_id),
+    )
+    .await
+}
+
+pub(crate) async fn start_new_plan_for_user<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    chat_id: i64,
+    is_private_chat: bool,
+    from: &TelegramUser,
+    reply_to_message_id: Option<i64>,
+) -> Result<(), BotError> {
     upsert_sender(ctx, from).await?;
 
-    let sent = ctx
-        .api
-        .send_message(SendMessageRequest {
-            chat_id: Some(msg.chat.id.to_string()),
-            text: "<b>1/7</b> Plan name? (e.g. <code>Spotify Family</code>)\n<i>Reply here · /cancel to stop</i>".to_string(),
-            parse_mode: Some("HTML"),
-            reply_to_message_id: Some(msg.message_id),
-            reply_markup: Some(force_reply()),
-            ephemeral: None,
-        })
-        .await?;
+    let sent = send_private_reply(
+        ctx,
+        chat_id,
+        is_private_chat,
+        Some(from.id),
+        "<b>1/7</b> Plan name? (e.g. <code>Family Plan</code>, <code>Cloud Storage</code>)\n<i>Reply here · /cancel to stop</i>",
+        reply_to_message_id,
+        Some(force_reply()),
+        false,
+    )
+    .await?;
 
     let session = NewPlanSession {
         step: NewPlanStep::Name,
@@ -96,7 +114,7 @@ pub async fn start_new_plan_flow<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
         prompt_message_id: message_id_opt(&sent),
     };
 
-    let key = setup_session_key(msg.chat.id, from.id);
+    let key = setup_session_key(chat_id, from.id);
     save_newplan_session(ctx, &key, &session).await
 }
 
@@ -152,40 +170,42 @@ async fn handle_newplan_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerator
     mut state: NewPlanSession,
     text: &str,
 ) -> Result<bool, BotError> {
-    let chat_id_str = msg.chat.id.to_string();
-    let is_group = msg.chat.chat_type != "private";
+    let chat_id = msg.chat.id;
+    let chat_id_str = chat_id.to_string();
+    let is_private = msg.chat.chat_type == "private";
+    let is_group = !is_private;
 
     match state.step {
         NewPlanStep::Name => {
             let char_count = text.chars().count();
             if text.is_empty() || char_count > MAX_PLAN_NAME_CHARS {
-                let sent = ctx
-                    .api
-                    .send_message(SendMessageRequest {
-                        chat_id: Some(chat_id_str),
-                        text: format!("Enter a plan name (1–{MAX_PLAN_NAME_CHARS} chars)."),
-                        parse_mode: Some("HTML"),
-                        reply_to_message_id: Some(msg.message_id),
-                        reply_markup: Some(force_reply()),
-                        ephemeral: None,
-                    })
-                    .await?;
+                let sent = send_private_reply(
+                    ctx,
+                    chat_id,
+                    is_private,
+                    Some(user_id),
+                    &format!("Enter a plan name (1–{MAX_PLAN_NAME_CHARS} chars)."),
+                    Some(msg.message_id),
+                    Some(force_reply()),
+                    false,
+                )
+                .await?;
                 state.prompt_message_id = message_id_opt(&sent);
                 save_newplan_session(ctx, session_key, &state).await?;
                 return Ok(true);
             }
 
-            let sent = ctx
-                .api
-                .send_message(SendMessageRequest {
-                    chat_id: Some(chat_id_str),
-                    text: "<b>2/7</b> Total bill in SGD? (e.g. <code>20.98</code>)".to_string(),
-                    parse_mode: Some("HTML"),
-                    reply_to_message_id: Some(msg.message_id),
-                    reply_markup: Some(force_reply()),
-                    ephemeral: None,
-                })
-                .await?;
+            let sent = send_private_reply(
+                ctx,
+                chat_id,
+                is_private,
+                Some(user_id),
+                "<b>2/7</b> Total bill in SGD? (e.g. <code>15.00</code>)",
+                Some(msg.message_id),
+                Some(force_reply()),
+                false,
+            )
+            .await?;
 
             state.name = Some(text.to_owned());
             state.step = NewPlanStep::Total;
@@ -195,33 +215,33 @@ async fn handle_newplan_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerator
         }
         NewPlanStep::Total => {
             let Some(cents) = parse_sgd_to_cents(text) else {
-                let sent = ctx
-                    .api
-                    .send_message(SendMessageRequest {
-                        chat_id: Some(chat_id_str),
-                        text: "Invalid SGD amount. Reply like <code>20.98</code>.".to_string(),
-                        parse_mode: Some("HTML"),
-                        reply_to_message_id: Some(msg.message_id),
-                        reply_markup: Some(force_reply()),
-                        ephemeral: None,
-                    })
-                    .await?;
+                let sent = send_private_reply(
+                    ctx,
+                    chat_id,
+                    is_private,
+                    Some(user_id),
+                    "Invalid SGD amount. Reply with a number like <code>15.00</code> or <code>20</code>.",
+                    Some(msg.message_id),
+                    Some(force_reply()),
+                    false,
+                )
+                .await?;
                 state.prompt_message_id = message_id_opt(&sent);
                 save_newplan_session(ctx, session_key, &state).await?;
                 return Ok(true);
             };
 
-            let sent = ctx
-                .api
-                .send_message(SendMessageRequest {
-                    chat_id: Some(chat_id_str),
-                    text: "<b>3/7</b> How often?".to_string(),
-                    parse_mode: Some("HTML"),
-                    reply_to_message_id: Some(msg.message_id),
-                    reply_markup: Some(ReplyMarkup::InlineKeyboard(cadence_keyboard())),
-                    ephemeral: None,
-                })
-                .await?;
+            let sent = send_private_reply(
+                ctx,
+                chat_id,
+                is_private,
+                Some(user_id),
+                "<b>3/7</b> How often?",
+                Some(msg.message_id),
+                Some(ReplyMarkup::InlineKeyboard(cadence_keyboard())),
+                false,
+            )
+            .await?;
 
             state.total_cents = Some(cents);
             state.step = NewPlanStep::Cadence;
@@ -232,34 +252,33 @@ async fn handle_newplan_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerator
         NewPlanStep::AnchorDay => {
             let parsed_day = text.parse::<u8>().ok().filter(|d| (1..=31).contains(d));
             let Some(day) = parsed_day else {
-                let sent = ctx
-                    .api
-                    .send_message(SendMessageRequest {
-                        chat_id: Some(chat_id_str),
-                        text: "Reply with a day from <code>1</code> to <code>31</code>."
-                            .to_string(),
-                        parse_mode: Some("HTML"),
-                        reply_to_message_id: Some(msg.message_id),
-                        reply_markup: Some(force_reply()),
-                        ephemeral: None,
-                    })
-                    .await?;
+                let sent = send_private_reply(
+                    ctx,
+                    chat_id,
+                    is_private,
+                    Some(user_id),
+                    "Reply with a day from <code>1</code> to <code>31</code>.",
+                    Some(msg.message_id),
+                    Some(force_reply()),
+                    false,
+                )
+                .await?;
                 state.prompt_message_id = message_id_opt(&sent);
                 save_newplan_session(ctx, session_key, &state).await?;
                 return Ok(true);
             };
 
-            let sent = ctx
-                .api
-                .send_message(SendMessageRequest {
-                    chat_id: Some(chat_id_str),
-                    text: "<b>5/7</b> Include yourself in the split?".to_string(),
-                    parse_mode: Some("HTML"),
-                    reply_to_message_id: Some(msg.message_id),
-                    reply_markup: Some(ReplyMarkup::InlineKeyboard(host_seat_keyboard())),
-                    ephemeral: None,
-                })
-                .await?;
+            let sent = send_private_reply(
+                ctx,
+                chat_id,
+                is_private,
+                Some(user_id),
+                "<b>5/7</b> Include yourself in the split?",
+                Some(msg.message_id),
+                Some(ReplyMarkup::InlineKeyboard(host_seat_keyboard())),
+                false,
+            )
+            .await?;
 
             state.anchor_day = Some(day);
             state.step = NewPlanStep::HostSeat;
@@ -284,19 +303,19 @@ async fn handle_newplan_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerator
             let mention = format_user_mention(&user_id_str, display_name);
 
             let Ok(proxy) = PayNowProxy::parse(text) else {
-                let sent = ctx
-                    .api
-                    .send_message(SendMessageRequest {
-                        chat_id: Some(chat_id_str),
-                        text: format!(
-                            "{mention}, enter a valid SG mobile (8 digits starting with 8 or 9) or UEN.{manual_delete_note}"
-                        ),
-                        parse_mode: Some("HTML"),
-                        reply_to_message_id: None,
-                        reply_markup: Some(force_reply()),
-                        ephemeral: None,
-                    })
-                    .await?;
+                let sent = send_private_reply(
+                    ctx,
+                    chat_id,
+                    is_private,
+                    Some(user_id),
+                    &format!(
+                        "{mention}, enter a valid SG mobile (8 digits starting with 8 or 9) or UEN.{manual_delete_note}"
+                    ),
+                    None,
+                    Some(force_reply()),
+                    false,
+                )
+                .await?;
                 state.prompt_message_id = message_id_opt(&sent);
                 save_newplan_session(ctx, session_key, &state).await?;
                 return Ok(true);
@@ -319,46 +338,49 @@ async fn handle_newplan_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerator
             )
             else {
                 ctx.repo.delete_setup_session(session_key).await?;
-                ctx.api
-                    .send_message(SendMessageRequest {
-                        chat_id: Some(chat_id_str),
-                        text: format!("Setup expired. Run /newplan again.{manual_delete_note}"),
-                        parse_mode: Some("HTML"),
-                        reply_to_message_id: None,
-                        reply_markup: None,
-                        ephemeral: None,
-                    })
-                    .await?;
+                send_private_reply(
+                    ctx,
+                    chat_id,
+                    is_private,
+                    Some(user_id),
+                    &format!("Setup expired. Run /newplan again.{manual_delete_note}"),
+                    None,
+                    None,
+                    true,
+                )
+                .await?;
                 return Ok(true);
             };
 
             let Some(cadence) = parse_cadence_value(&cadence_str) else {
                 ctx.repo.delete_setup_session(session_key).await?;
-                ctx.api
-                    .send_message(SendMessageRequest {
-                        chat_id: Some(chat_id_str),
-                        text: format!("Setup expired. Run /newplan again.{manual_delete_note}"),
-                        parse_mode: Some("HTML"),
-                        reply_to_message_id: None,
-                        reply_markup: None,
-                        ephemeral: None,
-                    })
-                    .await?;
+                send_private_reply(
+                    ctx,
+                    chat_id,
+                    is_private,
+                    Some(user_id),
+                    &format!("Setup expired. Run /newplan again.{manual_delete_note}"),
+                    None,
+                    None,
+                    true,
+                )
+                .await?;
                 return Ok(true);
             };
 
             let Some(rounding_mode) = parse_rounding_value(&rounding_str) else {
                 ctx.repo.delete_setup_session(session_key).await?;
-                ctx.api
-                    .send_message(SendMessageRequest {
-                        chat_id: Some(chat_id_str),
-                        text: format!("Setup expired. Run /newplan again.{manual_delete_note}"),
-                        parse_mode: Some("HTML"),
-                        reply_to_message_id: None,
-                        reply_markup: None,
-                        ephemeral: None,
-                    })
-                    .await?;
+                send_private_reply(
+                    ctx,
+                    chat_id,
+                    is_private,
+                    Some(user_id),
+                    &format!("Setup expired. Run /newplan again.{manual_delete_note}"),
+                    None,
+                    None,
+                    true,
+                )
+                .await?;
                 return Ok(true);
             };
 
@@ -394,11 +416,11 @@ async fn handle_newplan_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerator
 
             let card_text = format!(
                 "{}{manual_delete_note}",
-                format_new_plan_card(&created, is_group, ctx.bot_username)
+                format_new_plan_card(&created, is_group)
             );
-            let card_kb =
-                new_plan_card_keyboard(&created.plan.id, msg.chat.id, is_group, ctx.bot_username);
+            let card_kb = new_plan_card_keyboard(&created, chat_id, is_group, ctx.bot_username);
 
+            // Global plan-created card so everyone in the group can see & tap Join Plan.
             ctx.api
                 .send_message(SendMessageRequest {
                     chat_id: Some(chat_id_str),
@@ -412,16 +434,17 @@ async fn handle_newplan_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerator
             Ok(true)
         }
         NewPlanStep::Cadence | NewPlanStep::HostSeat | NewPlanStep::Rounding => {
-            ctx.api
-                .send_message(SendMessageRequest {
-                    chat_id: Some(chat_id_str),
-                    text: "Tap a button above, or send /cancel.".to_string(),
-                    parse_mode: Some("HTML"),
-                    reply_to_message_id: Some(msg.message_id),
-                    reply_markup: None,
-                    ephemeral: None,
-                })
-                .await?;
+            send_private_reply(
+                ctx,
+                chat_id,
+                is_private,
+                Some(user_id),
+                "Tap a button above, or send /cancel.",
+                Some(msg.message_id),
+                None,
+                false,
+            )
+            .await?;
             Ok(true)
         }
     }
@@ -435,20 +458,23 @@ async fn handle_editplan_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerato
     mut edit_session: EditPlanSession,
     text: &str,
 ) -> Result<bool, BotError> {
-    let chat_id_str = msg.chat.id.to_string();
+    let chat_id = msg.chat.id;
+    let chat_id_str = chat_id.to_string();
+    let is_private = msg.chat.chat_type == "private";
 
     let Some(plan_record) = ctx.repo.get_plan(&edit_session.plan_id).await? else {
         ctx.repo.delete_setup_session(session_key).await?;
-        ctx.api
-            .send_message(SendMessageRequest {
-                chat_id: Some(chat_id_str),
-                text: "Plan not found.".to_string(),
-                parse_mode: Some("HTML"),
-                reply_to_message_id: Some(msg.message_id),
-                reply_markup: None,
-                ephemeral: None,
-            })
-            .await?;
+        send_private_reply(
+            ctx,
+            chat_id,
+            is_private,
+            Some(user_id),
+            "Plan not found.",
+            Some(msg.message_id),
+            None,
+            true,
+        )
+        .await?;
         return Ok(true);
     };
 
@@ -456,49 +482,51 @@ async fn handle_editplan_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerato
         || plan_record.plan.chat_id != chat_id_str
     {
         ctx.repo.delete_setup_session(session_key).await?;
-        ctx.api
-            .send_message(SendMessageRequest {
-                chat_id: Some(chat_id_str),
-                text: "Only the plan host can edit this plan.".to_string(),
-                parse_mode: Some("HTML"),
-                reply_to_message_id: Some(msg.message_id),
-                reply_markup: None,
-                ephemeral: None,
-            })
-            .await?;
+        send_private_reply(
+            ctx,
+            chat_id,
+            is_private,
+            Some(user_id),
+            "Only the plan host can edit this plan.",
+            Some(msg.message_id),
+            None,
+            true,
+        )
+        .await?;
         return Ok(true);
     }
 
     if plan_record.plan.status == PlanStatus::Archived {
         ctx.repo.delete_setup_session(session_key).await?;
-        ctx.api
-            .send_message(SendMessageRequest {
-                chat_id: Some(chat_id_str),
-                text: format!(
-                    "<b>{}</b> is archived and can't be edited.",
-                    escape_html(&plan_record.plan.name)
-                ),
-                parse_mode: Some("HTML"),
-                reply_to_message_id: Some(msg.message_id),
-                reply_markup: None,
-                ephemeral: None,
-            })
-            .await?;
+        send_private_reply(
+            ctx,
+            chat_id,
+            is_private,
+            Some(user_id),
+            &format!(
+                "<b>{}</b> is archived and can't be edited.",
+                escape_html(&plan_record.plan.name)
+            ),
+            Some(msg.message_id),
+            None,
+            true,
+        )
+        .await?;
         return Ok(true);
     }
 
     let Some(cents) = parse_sgd_to_cents(text) else {
-        let sent = ctx
-            .api
-            .send_message(SendMessageRequest {
-                chat_id: Some(chat_id_str),
-                text: "Invalid amount. Reply like <code>25.98</code> (or /cancel).".to_string(),
-                parse_mode: Some("HTML"),
-                reply_to_message_id: Some(msg.message_id),
-                reply_markup: Some(force_reply()),
-                ephemeral: None,
-            })
-            .await?;
+        let sent = send_private_reply(
+            ctx,
+            chat_id,
+            is_private,
+            Some(user_id),
+            "Invalid SGD amount. Reply with a number like <code>20.00</code> (or /cancel).",
+            Some(msg.message_id),
+            Some(force_reply()),
+            false,
+        )
+        .await?;
         edit_session.prompt_message_id = message_id_opt(&sent);
         save_editplan_session(ctx, session_key, &edit_session).await?;
         return Ok(true);
@@ -516,20 +544,21 @@ async fn handle_editplan_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerato
         .await?;
     ctx.repo.delete_setup_session(session_key).await?;
 
-    ctx.api
-        .send_message(SendMessageRequest {
-            chat_id: Some(chat_id_str),
-            text: format!(
-                "✅ <b>{}</b> updated to <b>{}</b>.",
-                escape_html(&plan_record.plan.name),
-                format_sgd_u64(cents)
-            ),
-            parse_mode: Some("HTML"),
-            reply_to_message_id: Some(msg.message_id),
-            reply_markup: None,
-            ephemeral: None,
-        })
-        .await?;
+    send_private_reply(
+        ctx,
+        chat_id,
+        is_private,
+        Some(user_id),
+        &format!(
+            "✅ <b>{}</b> updated to <b>{}</b>.",
+            escape_html(&plan_record.plan.name),
+            format_sgd_u64(cents)
+        ),
+        Some(msg.message_id),
+        None,
+        true,
+    )
+    .await?;
 
     Ok(true)
 }
@@ -547,7 +576,7 @@ pub async fn handle_setup_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerato
     };
 
     let chat_id = msg.chat.id;
-    let chat_id_str = chat_id.to_string();
+    let is_private = msg.chat.chat_type == "private";
     let sess_key = setup_session_key(chat_id, query.from.id);
 
     let Some(record) = ctx.repo.get_setup_session(&sess_key, ctx.now_iso).await? else {
@@ -579,19 +608,17 @@ pub async fn handle_setup_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerato
             answer_callback(ctx, &query.id, cadence_label(cadence), false).await?;
 
             let mention = format_user_mention(&user_id_str, &query.from.display_name());
-            let sent = ctx
-                .api
-                .send_message(SendMessageRequest {
-                    chat_id: Some(chat_id_str),
-                    text: format!(
-                        "<b>4/7</b> {mention}, billing day (<code>1</code>–<code>31</code>)?"
-                    ),
-                    parse_mode: Some("HTML"),
-                    reply_to_message_id: None,
-                    reply_markup: Some(force_reply()),
-                    ephemeral: None,
-                })
-                .await?;
+            let sent = send_private_reply(
+                ctx,
+                chat_id,
+                is_private,
+                Some(query.from.id),
+                &format!("<b>4/7</b> {mention}, billing day (<code>1</code>–<code>31</code>)?"),
+                None,
+                Some(force_reply()),
+                false,
+            )
+            .await?;
 
             state.cadence = Some(value.to_owned());
             state.step = NewPlanStep::AnchorDay;
@@ -615,17 +642,17 @@ pub async fn handle_setup_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerato
             };
             answer_callback(ctx, &query.id, seat_label, false).await?;
 
-            let sent = ctx
-                .api
-                .send_message(SendMessageRequest {
-                    chat_id: Some(chat_id_str),
-                    text: "<b>6/7</b> Odd cents?".to_string(),
-                    parse_mode: Some("HTML"),
-                    reply_to_message_id: None,
-                    reply_markup: Some(ReplyMarkup::InlineKeyboard(rounding_keyboard())),
-                    ephemeral: None,
-                })
-                .await?;
+            let sent = send_private_reply(
+                ctx,
+                chat_id,
+                is_private,
+                Some(query.from.id),
+                "<b>6/7</b> Odd cents?",
+                None,
+                Some(ReplyMarkup::InlineKeyboard(rounding_keyboard())),
+                false,
+            )
+            .await?;
 
             state.host_participates = Some(host_participates);
             state.step = NewPlanStep::Rounding;
@@ -645,19 +672,19 @@ pub async fn handle_setup_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerato
             answer_callback(ctx, &query.id, rounding_label, false).await?;
 
             let mention = format_user_mention(&user_id_str, &query.from.display_name());
-            let sent = ctx
-                .api
-                .send_message(SendMessageRequest {
-                    chat_id: Some(chat_id_str),
-                    text: format!(
-                        "<b>7/7</b> {mention}, reply with your PayNow mobile (<code>91234567</code>) or UEN.\n<i>Auto-deleted &amp; encrypted.</i>"
-                    ),
-                    parse_mode: Some("HTML"),
-                    reply_to_message_id: None,
-                    reply_markup: Some(force_reply()),
-                    ephemeral: None,
-                })
-                .await?;
+            let sent = send_private_reply(
+                ctx,
+                chat_id,
+                is_private,
+                Some(query.from.id),
+                &format!(
+                    "<b>7/7</b> {mention}, reply with your PayNow mobile (<code>91234567</code>) or UEN.\n<i>Auto-deleted &amp; encrypted.</i>"
+                ),
+                None,
+                Some(force_reply()),
+                false,
+            )
+            .await?;
 
             state.rounding_mode = Some(value.to_owned());
             state.step = NewPlanStep::Proxy;
@@ -686,6 +713,7 @@ pub async fn handle_edit_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator
 
     let chat_id = msg.chat.id;
     let chat_id_str = chat_id.to_string();
+    let is_private = msg.chat.chat_type == "private";
     let caller_id = query.from.id.to_string();
 
     let Some(plan_record) = ctx.repo.get_plan(plan_id).await? else {
@@ -720,21 +748,21 @@ pub async fn handle_edit_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator
             answer_callback(ctx, &query.id, "Reply with new SGD total.", false).await?;
 
             let mention = format_user_mention(&caller_id, &query.from.display_name());
-            let sent = ctx
-                .api
-                .send_message(SendMessageRequest {
-                    chat_id: Some(chat_id_str),
-                    text: format!(
-                        "<b>New price for {}</b> (now <b>{}</b>)\n{mention}, reply with new SGD total:",
-                        escape_html(&plan_record.plan.name),
-                        format_sgd_u64(plan_record.plan.total_cents)
-                    ),
-                    parse_mode: Some("HTML"),
-                    reply_to_message_id: None,
-                    reply_markup: Some(force_reply()),
-                    ephemeral: None,
-                })
-                .await?;
+            let sent = send_private_reply(
+                ctx,
+                chat_id,
+                is_private,
+                Some(query.from.id),
+                &format!(
+                    "<b>New price for {}</b> (now <b>{}</b>)\n{mention}, reply with new SGD total:",
+                    escape_html(&plan_record.plan.name),
+                    format_sgd_u64(plan_record.plan.total_cents)
+                ),
+                None,
+                Some(force_reply()),
+                false,
+            )
+            .await?;
 
             let sess_key = setup_session_key(chat_id, query.from.id);
             let session = EditPlanSession {
@@ -759,8 +787,17 @@ pub async fn handle_edit_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator
             let mut updated = plan_record;
             updated.plan.status = PlanStatus::Paused;
             let text = format!("⏸ <b>{}</b> paused.", escape_html(&updated.plan.name));
-            let kb = build_edit_plan_keyboard(&[updated]);
-            edit_or_send(ctx, &chat_id_str, msg.message_id, text, Some(kb)).await?;
+            let kb = build_edit_plan_keyboard(&[updated], ctx.bot_username);
+            edit_or_send_private(
+                ctx,
+                chat_id,
+                is_private,
+                query.from.id,
+                msg.message_id,
+                text,
+                Some(kb),
+            )
+            .await?;
         }
         "resume" => {
             let today = ctx.today_sgt();
@@ -793,8 +830,17 @@ pub async fn handle_edit_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator
                 "▶️ <b>{}</b> resumed. Next bill: <code>{next_bill_date}</code>.",
                 escape_html(&updated.plan.name)
             );
-            let kb = build_edit_plan_keyboard(&[updated]);
-            edit_or_send(ctx, &chat_id_str, msg.message_id, text, Some(kb)).await?;
+            let kb = build_edit_plan_keyboard(&[updated], ctx.bot_username);
+            edit_or_send_private(
+                ctx,
+                chat_id,
+                is_private,
+                query.from.id,
+                msg.message_id,
+                text,
+                Some(kb),
+            )
+            .await?;
         }
         "archive" => {
             ctx.repo
@@ -810,7 +856,16 @@ pub async fn handle_edit_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator
             answer_callback(ctx, &query.id, "Plan archived.", false).await?;
 
             let text = format!("🗄 <b>{}</b> archived.", escape_html(&plan_record.plan.name));
-            edit_or_send(ctx, &chat_id_str, msg.message_id, text, None).await?;
+            edit_or_send_private(
+                ctx,
+                chat_id,
+                is_private,
+                query.from.id,
+                msg.message_id,
+                text,
+                None,
+            )
+            .await?;
         }
         _ => {
             answer_callback(ctx, &query.id, "Unknown action.", true).await?;
@@ -820,9 +875,12 @@ pub async fn handle_edit_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator
     Ok(())
 }
 
-pub(crate) fn build_edit_plan_keyboard(plans: &[PlanRecord]) -> InlineKeyboardMarkup {
+pub(crate) fn build_edit_plan_keyboard(
+    plans: &[PlanRecord],
+    bot_username: &str,
+) -> InlineKeyboardMarkup {
     let multi = plans.len() > 1;
-    let mut rows = Vec::with_capacity(plans.len());
+    let mut rows = Vec::with_capacity(plans.len() + 1);
 
     for record in plans {
         let plan_id = &record.plan.id;
@@ -873,9 +931,69 @@ pub(crate) fn build_edit_plan_keyboard(plans: &[PlanRecord]) -> InlineKeyboardMa
         }
     }
 
+    let mut bottom_row = Vec::new();
+    if plans.len() == 1 && plans[0].plan.status != PlanStatus::Archived {
+        let invite_url = format!(
+            "https://t.me/{bot_username}?start=join_{}",
+            plans[0].plan.id
+        );
+        bottom_row.push(InlineKeyboardButton::copy_text(
+            "📋 Copy Invite",
+            invite_url,
+        ));
+    }
+    if let Some(btn) = callback_button(
+        "📊 My Plans",
+        &CallbackAction::Nav {
+            target: "status".to_string(),
+        },
+    ) {
+        bottom_row.push(btn);
+    }
+    if !bottom_row.is_empty() {
+        rows.push(bottom_row);
+    }
+
     InlineKeyboardMarkup {
         inline_keyboard: rows,
     }
+}
+
+async fn edit_or_send_private<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    chat_id: i64,
+    is_private: bool,
+    caller_user_id: i64,
+    message_id: i64,
+    text: String,
+    reply_markup: Option<InlineKeyboardMarkup>,
+) -> Result<(), BotError> {
+    let edit_res = ctx
+        .api
+        .edit_message_text(EditMessageTextRequest {
+            chat_id: chat_id.to_string(),
+            message_id,
+            text: text.clone(),
+            parse_mode: Some("HTML"),
+            reply_markup: reply_markup.clone(),
+        })
+        .await;
+
+    if edit_res.is_err() {
+        send_private_reply(
+            ctx,
+            chat_id,
+            is_private,
+            Some(caller_user_id),
+            &text,
+            None,
+            reply_markup.map(ReplyMarkup::InlineKeyboard),
+            true,
+        )
+        .await?;
+    }
+
+    Ok(())
 }
 
 pub(crate) async fn edit_or_send<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
@@ -977,6 +1095,16 @@ fn force_reply() -> ReplyMarkup {
     })
 }
 
+fn cancel_button_row() -> Option<Vec<InlineKeyboardButton>> {
+    callback_button(
+        "✖ Cancel",
+        &CallbackAction::Nav {
+            target: "cancel".to_string(),
+        },
+    )
+    .map(|btn| vec![btn])
+}
+
 fn cadence_keyboard() -> InlineKeyboardMarkup {
     let mut row1 = Vec::new();
     let mut row2 = Vec::new();
@@ -1017,8 +1145,13 @@ fn cadence_keyboard() -> InlineKeyboardMarkup {
         row2.push(btn);
     }
 
+    let mut rows = vec![row1, row2];
+    if let Some(cancel) = cancel_button_row() {
+        rows.push(cancel);
+    }
+
     InlineKeyboardMarkup {
-        inline_keyboard: vec![row1, row2],
+        inline_keyboard: rows,
     }
 }
 
@@ -1041,6 +1174,9 @@ fn host_seat_keyboard() -> InlineKeyboardMarkup {
         },
     ) {
         rows.push(vec![btn]);
+    }
+    if let Some(cancel) = cancel_button_row() {
+        rows.push(cancel);
     }
     InlineKeyboardMarkup {
         inline_keyboard: rows,
@@ -1067,38 +1203,95 @@ fn rounding_keyboard() -> InlineKeyboardMarkup {
     ) {
         rows.push(vec![btn]);
     }
+    if let Some(cancel) = cancel_button_row() {
+        rows.push(cancel);
+    }
     InlineKeyboardMarkup {
         inline_keyboard: rows,
     }
 }
 
 fn new_plan_card_keyboard(
-    plan_id: &str,
+    record: &PlanRecord,
     chat_id: i64,
     is_group: bool,
     bot_username: &str,
 ) -> InlineKeyboardMarkup {
+    let plan_id = &record.plan.id;
+    let plan_name = &record.plan.name;
     let mut rows = Vec::new();
     if is_group {
+        let mut row1 = Vec::new();
         if let Some(btn) = callback_button(
             "🙋 Join Plan",
             &CallbackAction::Join {
-                plan_id: plan_id.to_owned(),
+                plan_id: plan_id.clone(),
             },
         ) {
-            rows.push(vec![btn]);
+            row1.push(btn);
         }
-        rows.push(vec![InlineKeyboardButton::url(
+        row1.push(InlineKeyboardButton::url(
             "🔔 DM Reminders",
             format!("https://t.me/{bot_username}?start=dm_{chat_id}"),
-        )]);
-    } else if let Some(btn) = callback_button(
-        "💳 Preview PayNow QR",
-        &CallbackAction::Qr {
-            plan_id: plan_id.to_owned(),
-        },
-    ) {
-        rows.push(vec![btn]);
+        ));
+        rows.push(row1);
+        rows.push(invite_button_row(
+            bot_username,
+            plan_id,
+            plan_name,
+            "📋 Copy Invite Link",
+            "📤 Share Link",
+        ));
+    } else {
+        rows.push(invite_button_row(
+            bot_username,
+            plan_id,
+            plan_name,
+            "📋 Copy Invite Link",
+            "📤 Share Link",
+        ));
+
+        let mut row2 = Vec::new();
+        if let Some(btn) = callback_button(
+            "💳 Preview QR",
+            &CallbackAction::Qr {
+                plan_id: plan_id.clone(),
+            },
+        ) {
+            row2.push(btn);
+        }
+        if let Some(btn) = callback_button(
+            "🧾 Bill Now",
+            &CallbackAction::BillNow {
+                plan_id: plan_id.clone(),
+            },
+        ) {
+            row2.push(btn);
+        }
+        if !row2.is_empty() {
+            rows.push(row2);
+        }
+
+        let mut row3 = Vec::new();
+        if let Some(btn) = callback_button(
+            "📊 My Plans",
+            &CallbackAction::Nav {
+                target: "status".to_string(),
+            },
+        ) {
+            row3.push(btn);
+        }
+        if let Some(btn) = callback_button(
+            "⚙️ Edit",
+            &CallbackAction::Nav {
+                target: "edit".to_string(),
+            },
+        ) {
+            row3.push(btn);
+        }
+        if !row3.is_empty() {
+            rows.push(row3);
+        }
     }
 
     InlineKeyboardMarkup {
@@ -1106,29 +1299,24 @@ fn new_plan_card_keyboard(
     }
 }
 
-fn format_new_plan_card(record: &PlanRecord, is_group: bool, bot_username: &str) -> String {
+fn format_new_plan_card(record: &PlanRecord, is_group: bool) -> String {
     let escaped_name = escape_html(&record.plan.name);
     let total = format_sgd_u64(record.plan.total_cents);
     let cadence = cadence_label(record.plan.cadence);
     let date = record.plan.next_bill_date;
     let escaped_mask = escape_html(&record.paynow_proxy_mask);
-    let escaped_bot = escape_html(bot_username);
-    let escaped_id = escape_html(&record.plan.id);
 
     if is_group {
         format!(
             "✅ <b>{escaped_name}</b> — <b>{total}</b> ({cadence})\n\
-             Next bill: <code>{date}</code> • PayNow: <code>{escaped_mask}</code>\n\
-             Invite friends outside group: <code>https://t.me/{escaped_bot}?start=join_{escaped_id}</code>\n\n\
-             Tap <b>Join Plan</b> to join."
+             Next bill: <code>{date}</code> • PayNow: <code>{escaped_mask}</code>\n\n\
+             Tap <b>Join Plan</b> below, or share with friends outside this group."
         )
     } else {
         format!(
             "✅ <b>{escaped_name}</b> — <b>{total}</b> ({cadence})\n\
              Next bill: <code>{date}</code> • PayNow: <code>{escaped_mask}</code>\n\n\
-             Forward this link to each friend:\n\
-             <code>https://t.me/{escaped_bot}?start=join_{escaped_id}</code>\n\n\
-             Run /billnow once friends join."
+             Invite friends below, then tap <b>Bill Now</b> when ready."
         )
     }
 }

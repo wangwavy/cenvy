@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use runtime::{
-    RuntimeConfig, RuntimeError, build_native_app, generate_bank_test_qrs, generate_random_secrets,
-    load_env_file_if_present, parse_env_str, register_bot_commands, register_webhook,
-    run_polling_loop, start_native_server,
+    RuntimeConfig, RuntimeError, build_native_app, default_bot_commands, generate_bank_test_qrs,
+    generate_random_secrets, load_env_file_if_present, parse_env_str, register_bot_commands,
+    register_webhook, run_polling_loop, start_native_server,
 };
 use telegram_bot::ReqwestTelegramClient;
 use tokio::sync::oneshot;
@@ -277,7 +277,8 @@ fn run_set_commands(args: &[String]) -> Result<(), RuntimeError> {
     run_async(async move {
         let api = ReqwestTelegramClient::new(bot_token);
         register_bot_commands(&api).await?;
-        println!("Registered 10 bot commands with Telegram.");
+        let count = default_bot_commands().as_array().map_or(0, Vec::len);
+        println!("Registered {count} bot commands with Telegram.");
         Ok(())
     })
 }

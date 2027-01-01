@@ -12,6 +12,8 @@ pub enum CallbackAction {
     Snooze { plan_id: String },
     Setup { key: String, value: String },
     Edit { plan_id: String, field: String },
+    Nav { target: String },
+    BillNow { plan_id: String },
 }
 
 fn validate_field(field: &str) -> Result<(), &'static str> {
@@ -65,6 +67,14 @@ pub fn encode_callback(action: &CallbackAction) -> Result<String, &'static str> 
             validate_field(field)?;
             format!("ed:{plan_id}:{field}")
         }
+        CallbackAction::Nav { target } => {
+            validate_field(target)?;
+            format!("nav:{target}")
+        }
+        CallbackAction::BillNow { plan_id } => {
+            validate_field(plan_id)?;
+            format!("bill:{plan_id}")
+        }
     };
 
     if encoded.len() > MAX_CALLBACK_BYTES {
@@ -88,7 +98,7 @@ pub fn decode_callback(data: &str) -> Option<CallbackAction> {
     }
 
     match prefix {
-        "join" | "qr" | "paid" | "ok" | "no" | "bulk" | "snz" => {
+        "join" | "qr" | "paid" | "ok" | "no" | "bulk" | "snz" | "nav" | "bill" => {
             if parts.next().is_some() {
                 return None;
             }
@@ -101,6 +111,8 @@ pub fn decode_callback(data: &str) -> Option<CallbackAction> {
                 "no" => CallbackAction::RejectClaim { claim_id: val },
                 "bulk" => CallbackAction::BulkConfirm { plan_id: val },
                 "snz" => CallbackAction::Snooze { plan_id: val },
+                "nav" => CallbackAction::Nav { target: val },
+                "bill" => CallbackAction::BillNow { plan_id: val },
                 _ => return None,
             })
         }

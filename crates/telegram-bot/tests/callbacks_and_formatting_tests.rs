@@ -4,15 +4,16 @@ use ledger_core::{
 #[cfg(feature = "http-client")]
 use telegram_bot::ReqwestTelegramClient;
 use telegram_bot::{
-    CallbackAction, EphemeralMessageParameters, ForceReply, InlineKeyboardButton,
+    CallbackAction, CopyTextButton, EphemeralMessageParameters, ForceReply, InlineKeyboardButton,
     InlineKeyboardMarkup, MemberBalanceDisplay, PlanStatusSummary, ReceiptVisionProvider,
     ReminderMember, ReplyMarkup, SendMessageRequest, TelegramApiError, TelegramUpdate, VisionError,
     decode_callback, encode_callback, escape_html, format_billing_card, format_reminder_text,
-    format_sgd, format_status_text, parse_sgd_to_cents,
+    format_sgd, format_status_text, parse_sgd_to_cents, percent_encode_url_component,
+    telegram_share_url,
 };
 
 #[test]
-fn callback_codec_roundtrips_all_nine_variants_within_64_bytes() {
+fn callback_codec_roundtrips_all_eleven_variants_within_64_bytes() {
     let cases = vec![
         CallbackAction::Join {
             plan_id: "plan-123".to_string(),
@@ -43,10 +44,16 @@ fn callback_codec_roundtrips_all_nine_variants_within_64_bytes() {
             plan_id: "plan-123".to_string(),
             field: "price".to_string(),
         },
+        CallbackAction::Nav {
+            target: "status".to_string(),
+        },
+        CallbackAction::BillNow {
+            plan_id: "plan-123".to_string(),
+        },
     ];
 
     let expected_prefixes = [
-        "join:", "qr:", "paid:", "ok:", "no:", "bulk:", "snz:", "st:", "ed:",
+        "join:", "qr:", "paid:", "ok:", "no:", "bulk:", "snz:", "st:", "ed:", "nav:", "bill:",
     ];
 
     for (action, prefix) in cases.iter().zip(expected_prefixes.iter()) {
@@ -343,6 +350,7 @@ fn telegram_api_models_and_errors_serialize() {
                 text: "Pay".to_string(),
                 callback_data: Some("qr:p1".to_string()),
                 url: None,
+                copy_text: None,
             }]],
         })),
         ephemeral: Some(EphemeralMessageParameters {
@@ -362,6 +370,38 @@ fn telegram_api_models_and_errors_serialize() {
     let fr_json = serde_json::to_value(&force_reply).expect("serialize force reply");
     assert_eq!(fr_json["force_reply"], true);
     assert_eq!(fr_json["selective"], true);
+
+    // Verify Bot API 7.11+ CopyTextButton serialization and Telegram share URL encoding
+    let copy_btn = InlineKeyboardButton::copy_text(
+        "📋 Copy Invite Link",
+        "https://t.me/CenvyBot?start=join_pln-1",
+    );
+    assert_eq!(
+        copy_btn.copy_text,
+        Some(CopyTextButton {
+            text: "https://t.me/CenvyBot?start=join_pln-1".to_string(),
+        })
+    );
+    let copy_json = serde_json::to_value(&copy_btn).expect("serialize copy_text button");
+    assert_eq!(copy_json["text"], "📋 Copy Invite Link");
+    assert_eq!(
+        copy_json["copy_text"]["text"],
+        "https://t.me/CenvyBot?start=join_pln-1"
+    );
+    assert!(copy_json.get("callback_data").is_none());
+    assert!(copy_json.get("url").is_none());
+
+    assert_eq!(
+        percent_encode_url_component("Family Plan & Co?a=1"),
+        "Family%20Plan%20%26%20Co%3Fa%3D1"
+    );
+    assert_eq!(
+        telegram_share_url(
+            "https://t.me/CenvyBot?start=join_pln-1",
+            "Join Family Plan on Cenvy"
+        ),
+        "https://t.me/share/url?url=https%3A%2F%2Ft.me%2FCenvyBot%3Fstart%3Djoin_pln-1&text=Join%20Family%20Plan%20on%20Cenvy"
+    );
 }
 
 struct MockVisionProvider;
