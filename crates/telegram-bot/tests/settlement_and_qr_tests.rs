@@ -6,9 +6,12 @@ use ledger_core::{
     compute_member_balances,
 };
 use paynow_qr::PayNowProxy;
-use storage::{CenvyRepository, CreatePlanInput, ProxyCipher, SqliteExecutor, run_migrations};
+use storage::{
+    CenvyRepository, CreatePlanInput, ProxyCipher, SqlExecutor, SqlRow, SqlStatement, SqlValue,
+    SqliteExecutor, StorageError, run_migrations,
+};
 use telegram_bot::{
-    AnswerCallbackQueryRequest, BotContext, CallbackAction, EditMessageTextRequest,
+    AnswerCallbackQueryRequest, BotContext, BotError, CallbackAction, EditMessageTextRequest,
     EphemeralMessageParameters, IdGenerator, ReplyMarkup, SendDocumentRequest, SendMessageRequest,
     SendPhotoRequest, TelegramApi, TelegramApiError, TelegramCallbackQuery, TelegramChat,
     TelegramMessage, TelegramUpdate, TelegramUser, decode_callback, encode_callback,
@@ -53,6 +56,7 @@ struct MockTelegramApi {
     deleted_messages: Mutex<Vec<(String, i64)>>,
     fail_ephemeral_photo: AtomicBool,
     fail_dm_photo: AtomicBool,
+    fail_send_message: AtomicBool,
     next_message_id: AtomicU64,
 }
 
@@ -133,6 +137,13 @@ impl TelegramApi for MockTelegramApi {
             .unwrap_or(0);
         let text = Some(req.text.clone());
         self.sent_messages.lock().expect("lock").push(req);
+        if self.fail_send_message.load(Ordering::Relaxed) {
+            return Err(TelegramApiError {
+                status_code: 500,
+                description: "Internal Server Error: sendMessage failed".to_string(),
+                retry_after_sec: None,
+            });
+        }
         Ok(self.fake_msg(chat_id, text))
     }
 
@@ -1228,4 +1239,113 @@ async fn paid_sends_host_dm_copy_when_enabled_and_router_handles_setup_replies()
     assert!(msgs[0].text.contains("New Plan (1/7)"));
     assert!(msgs[1].text.contains("New Plan (2/7)"));
     assert!(msgs[1].text.contains("Netflix Ultra"));
+}
+
+struct FailingSqlExecutor;
+
+impl SqlExecutor for FailingSqlExecutor {
+    async fn query_all(
+        &self,
+        _sql: &str,
+        _params: &[SqlValue],
+    ) -> Result<Vec<SqlRow>, StorageError> {
+        Err(StorageError::Database("db unavailable".to_string()))
+    }
+
+    async fn query_one(
+        &self,
+        _sql: &str,
+        _params: &[SqlValue],
+    ) -> Result<Option<SqlRow>, StorageError> {
+        Err(StorageError::Database("db unavailable".to_string()))
+    }
+
+    async fn execute(&self, _sql: &str, _params: &[SqlValue]) -> Result<u64, StorageError> {
+        Err(StorageError::Database("db unavailable".to_string()))
+    }
+
+    async fn batch(&self, _statements: &[SqlStatement]) -> Result<Vec<u64>, StorageError> {
+        Err(StorageError::Database("db unavailable".to_string()))
+    }
+}
+
+#[tokio::test]
+async fn callback_query_is_answered_once_even_when_send_message_or_storage_fails() {
+    // 1. Failing send_message inside handle_paid still answers the callback query once.
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    api.fail_send_message.store(true, Ordering::Relaxed);
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    seed_plan(&repo, "pln-1", 10).await;
+    add_debit(&repo, "led-d1", "pln-1", 20, 350).await;
+
+    let alice = user(20, "Alice", Some("alice"));
+    let paid_cq = TelegramCallbackQuery {
+        id: "cq-paid-send-err".to_string(),
+        from: alice.clone(),
+        message: Some(group_msg(GROUP_CHAT_ID, 130, alice.clone(), "card")),
+        data: Some(
+            encode_callback(&CallbackAction::Paid {
+                plan_id: "pln-1".to_string(),
+            })
+            .expect("encode"),
+        ),
+    };
+
+    let err = handle_callback_query(&paid_cq, &ctx)
+        .await
+        .expect_err("send_message failure should propagate");
+    assert!(matches!(err, BotError::Telegram(_)));
+
+    {
+        let answers = api.answered_callbacks.lock().expect("lock");
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].callback_query_id, "cq-paid-send-err");
+        assert_eq!(answers[0].show_alert, Some(true));
+        assert_eq!(
+            answers[0].text.as_deref(),
+            Some("Something went wrong. Please try again.")
+        );
+    }
+
+    // 2. Failing SqlExecutor on any callback still answers the callback query once.
+    let failing_repo =
+        CenvyRepository::new(FailingSqlExecutor, ProxyCipher::from_raw_key(&[0x42u8; 32]));
+    let api2 = MockTelegramApi::new();
+    let ctx2 = BotContext {
+        repo: &failing_repo,
+        api: &api2,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX_SECS,
+        now_iso: NOW_ISO,
+    };
+
+    let qr_cq = TelegramCallbackQuery {
+        id: "cq-db-err".to_string(),
+        from: alice.clone(),
+        message: Some(group_msg(GROUP_CHAT_ID, 131, alice, "card")),
+        data: Some(
+            encode_callback(&CallbackAction::Qr {
+                plan_id: "pln-1".to_string(),
+            })
+            .expect("encode"),
+        ),
+    };
+
+    let db_err = handle_callback_query(&qr_cq, &ctx2)
+        .await
+        .expect_err("storage failure should propagate");
+    assert!(matches!(db_err, BotError::Storage(_)));
+
+    let answers2 = api2.answered_callbacks.lock().expect("lock");
+    assert_eq!(answers2.len(), 1);
+    assert_eq!(answers2[0].callback_query_id, "cq-db-err");
+    assert_eq!(answers2[0].show_alert, Some(true));
+    assert_eq!(
+        answers2[0].text.as_deref(),
+        Some("Something went wrong. Please try again.")
+    );
 }
