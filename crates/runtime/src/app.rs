@@ -6,14 +6,15 @@ use telegram_bot::{
     handle_telegram_update, run_scheduled_tick,
 };
 
-use crate::config::{MAX_CRON_BATCH_LIMIT, MAX_WEBHOOK_BODY_BYTES, normalize_bot_username};
+use crate::config::{
+    MAX_BILLING_HOUR_SGT, MAX_CRON_BATCH_LIMIT, MAX_WEBHOOK_BODY_BYTES, normalize_bot_username,
+};
 use crate::error::RuntimeError;
 use crate::id_gen::SystemIdGenerator;
 use crate::security::verify_webhook_secret;
 
 const JSON_CONTENT_TYPE: &str = "application/json";
 const DEFAULT_MAX_ATTEMPTS: u32 = 5;
-const MAX_BILLING_HOUR_SGT: u8 = 23;
 
 const MIN_UNIX_SECS: i64 = 0;
 /// `9999-12-31T23:59:59Z` (largest UTC timestamp whose year fits in 4 digits).
@@ -33,7 +34,7 @@ pub struct HttpResponse {
 }
 
 impl HttpResponse {
-    fn json(status: u16, body: &'static str) -> Self {
+    pub(crate) fn json(status: u16, body: &'static str) -> Self {
         Self {
             status,
             content_type: JSON_CONTENT_TYPE,
@@ -127,6 +128,11 @@ impl<E: SqlExecutor, A: TelegramApi, I: IdGenerator> RuntimeApp<E, A, I> {
         }
     }
 
+    /// Verifies the `X-Telegram-Bot-Api-Secret-Token` header in constant time.
+    pub fn verify_webhook_secret(&self, secret_header: Option<&str>) -> bool {
+        verify_webhook_secret(secret_header, &self.webhook_secret)
+    }
+
     /// Handles `POST /webhook` with constant-time secret verification, body size cap, and JSON validation.
     pub async fn handle_webhook(
         &self,
@@ -134,7 +140,7 @@ impl<E: SqlExecutor, A: TelegramApi, I: IdGenerator> RuntimeApp<E, A, I> {
         body: &[u8],
         now_unix_secs: i64,
     ) -> HttpResponse {
-        if !verify_webhook_secret(secret_header, &self.webhook_secret) {
+        if !self.verify_webhook_secret(secret_header) {
             return HttpResponse::json(401, r#"{"ok":false,"error":"unauthorized"}"#);
         }
 

@@ -1,5 +1,6 @@
 #![cfg(feature = "native-server")]
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -88,6 +89,19 @@ fn parse_env_str_handles_comments_export_quotes_and_base64_equals() {
 }
 
 #[test]
+fn parse_env_str_strips_leading_utf8_bom() {
+    let content = "\u{FEFF}TELEGRAM_BOT_TOKEN=123456:ABC\nBOT_USERNAME=CenvyBot\n";
+    let parsed = parse_env_str(content);
+    assert_eq!(
+        parsed,
+        vec![
+            ("TELEGRAM_BOT_TOKEN".to_owned(), "123456:ABC".to_owned()),
+            ("BOT_USERNAME".to_owned(), "CenvyBot".to_owned()),
+        ]
+    );
+}
+
+#[test]
 fn load_env_file_if_present_handles_missing_and_existing_files() {
     let temp = TempDirGuard::new("env-file");
     fs::create_dir_all(temp.path()).expect("create temp dir");
@@ -148,6 +162,17 @@ fn generate_bank_test_qrs_writes_four_valid_pngs_and_masks_mobile() {
             "{expected_name} missing PNG magic header"
         );
     }
+
+    let unique_crcs: BTreeSet<&str> = report
+        .artifacts
+        .iter()
+        .map(|artifact| artifact.payload_crc.as_str())
+        .collect();
+    assert_eq!(
+        unique_crcs.len(),
+        4,
+        "expected 4 distinct payload_crc values: {unique_crcs:?}"
+    );
 
     for forbidden in ["91234567", "9123", "6591234567"] {
         assert!(
@@ -300,6 +325,73 @@ fn cenvy_cli_generate_test_qrs_malformed_args_never_echo_mobile() {
             );
         }
     }
+}
+
+#[test]
+fn cenvy_cli_explicit_missing_env_fails_and_minimal_commands_skip_proxy_key() {
+    let bin = env!("CARGO_BIN_EXE_cenvy");
+    let temp = TempDirGuard::new("cli-env-checks");
+    fs::create_dir_all(temp.path()).expect("create temp dir");
+    let missing_env = temp.path().join("missing.env").display().to_string();
+
+    for args in [
+        vec!["serve", "--env", missing_env.as_str()],
+        vec!["poll", "--env", missing_env.as_str()],
+        vec!["set-commands", "--env", missing_env.as_str()],
+        vec![
+            "set-webhook",
+            "https://cenvy.example/webhook",
+            "--env",
+            missing_env.as_str(),
+        ],
+    ] {
+        let output = Command::new(bin)
+            .args(&args)
+            .env_remove("TELEGRAM_BOT_TOKEN")
+            .env_remove("TELEGRAM_WEBHOOK_SECRET")
+            .env_remove("PROXY_ENCRYPTION_KEY_B64")
+            .output()
+            .expect("run cenvy with missing --env");
+        assert!(!output.status.success(), "args {args:?} must fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("failed to read env file"),
+            "expected missing --env IO error for {args:?}, got: {stderr}"
+        );
+    }
+
+    let empty_env = temp.path().join("empty.env");
+    fs::write(&empty_env, "").expect("write empty env");
+    let set_commands = Command::new(bin)
+        .args(["set-commands", "--env", &empty_env.display().to_string()])
+        .env_remove("TELEGRAM_BOT_TOKEN")
+        .env_remove("TELEGRAM_WEBHOOK_SECRET")
+        .env_remove("PROXY_ENCRYPTION_KEY_B64")
+        .output()
+        .expect("run set-commands");
+    assert!(!set_commands.status.success());
+    let cmd_stderr = String::from_utf8_lossy(&set_commands.stderr);
+    assert!(cmd_stderr.contains("TELEGRAM_BOT_TOKEN"));
+    assert!(!cmd_stderr.contains("PROXY_ENCRYPTION_KEY_B64"));
+
+    let token_only_env = temp.path().join("token-only.env");
+    fs::write(&token_only_env, "TELEGRAM_BOT_TOKEN=123456:TEST\n").expect("write token-only env");
+    let set_webhook = Command::new(bin)
+        .args([
+            "set-webhook",
+            "https://cenvy.example/webhook",
+            "--env",
+            &token_only_env.display().to_string(),
+        ])
+        .env_remove("TELEGRAM_BOT_TOKEN")
+        .env_remove("TELEGRAM_WEBHOOK_SECRET")
+        .env_remove("PROXY_ENCRYPTION_KEY_B64")
+        .output()
+        .expect("run set-webhook");
+    assert!(!set_webhook.status.success());
+    let hook_stderr = String::from_utf8_lossy(&set_webhook.stderr);
+    assert!(hook_stderr.contains("TELEGRAM_WEBHOOK_SECRET"));
+    assert!(!hook_stderr.contains("PROXY_ENCRYPTION_KEY_B64"));
 }
 
 #[test]

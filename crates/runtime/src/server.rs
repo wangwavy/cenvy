@@ -4,9 +4,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use storage::{CenvyRepository, ProxyCipher, SqlExecutor, SqliteExecutor, run_migrations};
@@ -125,11 +124,10 @@ where
     })
 }
 
-/// Opens SQLite, runs migrations, wires the real Telegram client, and starts the native Axum server.
-pub async fn start_native_server(
+/// Opens SQLite, runs migrations, wires the real Telegram client, and constructs [`RuntimeApp`].
+pub async fn build_native_app(
     config: &RuntimeConfig,
-    cron_interval_secs: u64,
-) -> Result<NativeServerHandle, RuntimeError> {
+) -> Result<Arc<RuntimeApp<SqliteExecutor, ReqwestTelegramClient>>, RuntimeError> {
     let executor = if config.db_path == ":memory:" {
         SqliteExecutor::open_in_memory()?
     } else {
@@ -145,14 +143,22 @@ pub async fn start_native_server(
     })?;
     let repo = CenvyRepository::new(executor, cipher);
     let api = ReqwestTelegramClient::new(config.bot_token.clone());
-    let app = Arc::new(RuntimeApp::new(
+    Ok(Arc::new(RuntimeApp::new(
         repo,
         api,
         config.webhook_secret.clone(),
         config.bot_username.clone(),
         config.cron_batch_limit,
         config.billing_hour_sgt,
-    ));
+    )))
+}
+
+/// Opens SQLite, runs migrations, wires the real Telegram client, and starts the native Axum server.
+pub async fn start_native_server(
+    config: &RuntimeConfig,
+    cron_interval_secs: u64,
+) -> Result<NativeServerHandle, RuntimeError> {
+    let app = build_native_app(config).await?;
 
     start_server_with_app(
         app,
@@ -172,6 +178,10 @@ pub(crate) async fn run_scheduler_loop<E, A>(
     E: SqlExecutor + Send + Sync + 'static,
     A: TelegramApi + Send + Sync + 'static,
 {
+    if interval_secs == 0 {
+        return;
+    }
+
     let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // Advance past the immediate tick so startup does not trigger a redundant run before the first interval.
@@ -205,39 +215,50 @@ where
     into_axum_response(app.handle_health().await)
 }
 
-async fn webhook_handler<E, A>(
-    State(app): State<Arc<RuntimeApp<E, A>>>,
-    headers: HeaderMap,
-    body: Result<Bytes, BytesRejection>,
-) -> Response
+async fn webhook_handler<E, A>(State(app): State<Arc<RuntimeApp<E, A>>>, req: Request) -> Response
 where
     E: SqlExecutor + Send + Sync + 'static,
     A: TelegramApi + Send + Sync + 'static,
 {
-    let secret_header = headers
-        .get(WEBHOOK_SECRET_HEADER)
-        .and_then(|value| value.to_str().ok());
+    // Verify the webhook secret before reading or buffering the request body.
+    let authorized = {
+        let secret_header = req
+            .headers()
+            .get(WEBHOOK_SECRET_HEADER)
+            .and_then(|value| value.to_str().ok());
+        app.verify_webhook_secret(secret_header)
+    };
+    if !authorized {
+        return into_axum_response(HttpResponse::json(
+            401,
+            r#"{"ok":false,"error":"unauthorized"}"#,
+        ));
+    }
 
-    let body = match body {
+    let secret_header = req
+        .headers()
+        .get(WEBHOOK_SECRET_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+
+    let body = match Bytes::from_request(req, &()).await {
         Ok(bytes) => bytes,
         Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            return into_axum_response(HttpResponse {
-                status: 413,
-                content_type: "application/json",
-                body: r#"{"ok":false,"error":"payload_too_large"}"#.to_owned(),
-            });
+            return into_axum_response(HttpResponse::json(
+                413,
+                r#"{"ok":false,"error":"payload_too_large"}"#,
+            ));
         }
         Err(_) => {
-            return into_axum_response(HttpResponse {
-                status: 400,
-                content_type: "application/json",
-                body: r#"{"ok":false,"error":"invalid_body"}"#.to_owned(),
-            });
+            return into_axum_response(HttpResponse::json(
+                400,
+                r#"{"ok":false,"error":"invalid_body"}"#,
+            ));
         }
     };
 
     into_axum_response(
-        app.handle_webhook(secret_header, &body, current_unix_secs())
+        app.handle_webhook(secret_header.as_deref(), &body, current_unix_secs())
             .await,
     )
 }
@@ -250,4 +271,107 @@ fn into_axum_response(resp: HttpResponse) -> Response {
         resp.body,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use telegram_bot::{
+        AnswerCallbackQueryRequest, EditMessageTextRequest, SendDocumentRequest,
+        SendMessageRequest, SendPhotoRequest, TelegramApiError, TelegramChat, TelegramMessage,
+    };
+
+    use super::*;
+    use crate::config::{DEFAULT_BILLING_HOUR_SGT, DEFAULT_CRON_BATCH_LIMIT};
+
+    struct NoopApi;
+
+    impl NoopApi {
+        fn fake_message(chat_id: i64) -> TelegramMessage {
+            TelegramMessage {
+                message_id: 1,
+                from: None,
+                chat: TelegramChat {
+                    id: chat_id,
+                    chat_type: "private".to_owned(),
+                    title: None,
+                    username: None,
+                },
+                text: None,
+                caption: None,
+                photo: Vec::new(),
+                reply_to_message: None,
+            }
+        }
+    }
+
+    impl TelegramApi for NoopApi {
+        async fn send_message(
+            &self,
+            _req: SendMessageRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(Self::fake_message(0))
+        }
+
+        async fn send_photo(
+            &self,
+            _req: SendPhotoRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(Self::fake_message(0))
+        }
+
+        async fn send_document(
+            &self,
+            _req: SendDocumentRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(Self::fake_message(0))
+        }
+
+        async fn edit_message_text(
+            &self,
+            _req: EditMessageTextRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(Self::fake_message(0))
+        }
+
+        async fn answer_callback_query(
+            &self,
+            _req: AnswerCallbackQueryRequest,
+        ) -> Result<(), TelegramApiError> {
+            Ok(())
+        }
+
+        async fn delete_message(
+            &self,
+            _chat_id: &str,
+            _message_id: i64,
+        ) -> Result<(), TelegramApiError> {
+            Ok(())
+        }
+
+        async fn raw_call(
+            &self,
+            _method: &str,
+            _payload: &serde_json::Value,
+        ) -> Result<serde_json::Value, TelegramApiError> {
+            Ok(serde_json::json!(true))
+        }
+    }
+
+    #[tokio::test]
+    async fn run_scheduler_loop_returns_immediately_when_interval_is_zero() {
+        let sqlite = SqliteExecutor::open_in_memory().expect("open sqlite");
+        let cipher = ProxyCipher::from_base64_key(&STANDARD.encode([0x42_u8; 32])).expect("cipher");
+        let app = Arc::new(RuntimeApp::new(
+            CenvyRepository::new(sqlite, cipher),
+            NoopApi,
+            "secret",
+            "CenvyBot",
+            DEFAULT_CRON_BATCH_LIMIT,
+            DEFAULT_BILLING_HOUR_SGT,
+        ));
+        let (_tx, rx) = oneshot::channel();
+        run_scheduler_loop(app, 0, rx).await;
+    }
 }

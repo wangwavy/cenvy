@@ -15,7 +15,7 @@ pub const MAX_WEBHOOK_BODY_BYTES: usize = 1_048_576;
 
 const DEFAULT_DB_PATH: &str = "cenvy.db";
 const DEFAULT_BIND_ADDR: &str = "0.0.0.0:8080";
-const MAX_BILLING_HOUR_SGT: u8 = 23;
+pub(crate) const MAX_BILLING_HOUR_SGT: u8 = 23;
 const SECRET_BYTES_LEN: usize = 32;
 
 /// Validated runtime configuration loaded from environment variables or a custom lookup closure.
@@ -155,7 +155,7 @@ pub fn generate_random_secrets() -> Result<GeneratedSecrets, RuntimeError> {
 }
 
 pub(crate) fn normalize_bot_username(raw: Option<&str>) -> String {
-    match raw.map(|s| s.trim().trim_start_matches('@')) {
+    match raw.map(|s| s.trim().trim_start_matches('@').trim()) {
         Some(name) if !name.is_empty() => name.to_owned(),
         _ => DEFAULT_BOT_USERNAME.to_owned(),
     }

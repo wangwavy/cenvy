@@ -9,6 +9,7 @@ use crate::error::RuntimeError;
 /// splits on the first `=`, trims keys and values, and unquotes matching `'...'` or `"..."` values.
 /// Inside double quotes, `\n`, `\"`, and `\\` escapes are decoded.
 pub fn parse_env_str(content: &str) -> Vec<(String, String)> {
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     let mut entries = Vec::new();
 
     for raw_line in content.lines() {

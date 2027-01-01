@@ -4,14 +4,12 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use runtime::{
-    RuntimeApp, RuntimeConfig, RuntimeError, generate_bank_test_qrs, generate_random_secrets,
-    load_env_file_if_present, register_bot_commands, register_webhook, run_polling_loop,
-    start_native_server,
+    RuntimeConfig, RuntimeError, build_native_app, generate_bank_test_qrs, generate_random_secrets,
+    load_env_file_if_present, parse_env_str, register_bot_commands, register_webhook,
+    run_polling_loop, start_native_server,
 };
-use storage::{CenvyRepository, ProxyCipher, SqliteExecutor, run_migrations};
 use telegram_bot::ReqwestTelegramClient;
 use tokio::sync::oneshot;
 
@@ -121,13 +119,13 @@ fn run_generate_test_qrs(args: &[String]) -> Result<(), RuntimeError> {
 }
 
 fn run_serve(args: &[String]) -> Result<(), RuntimeError> {
-    let mut env_path = PathBuf::from(DEFAULT_ENV_PATH);
+    let mut env_path: Option<PathBuf> = None;
     let mut cron_secs = DEFAULT_CRON_SECS;
     let mut i = 0;
 
     while i < args.len() {
         if let Some(val) = take_flag_value(args, &mut i, "--env")? {
-            env_path = PathBuf::from(val);
+            env_path = Some(PathBuf::from(val));
         } else if let Some(val) = take_flag_value(args, &mut i, "--cron-secs")? {
             cron_secs = parse_u64(&val, "--cron-secs")?;
         } else {
@@ -138,30 +136,28 @@ fn run_serve(args: &[String]) -> Result<(), RuntimeError> {
         }
     }
 
-    let config = load_runtime_config(&env_path, false)?;
+    let config = load_runtime_config(env_path.as_deref(), false)?;
     run_async(async move {
         let handle = start_native_server(&config, cron_secs).await?;
         println!(
             "[cenvy] serving on http://{} (db={}, bot=@{}, cron={}s)",
             handle.local_addr, config.db_path, config.bot_username, cron_secs
         );
-        tokio::signal::ctrl_c()
-            .await
-            .map_err(|err| RuntimeError::Io(format!("failed to listen for Ctrl+C: {err}")))?;
+        wait_for_shutdown_signal().await?;
         println!("[cenvy] shutting down...");
         handle.shutdown().await
     })
 }
 
 fn run_poll(args: &[String]) -> Result<(), RuntimeError> {
-    let mut env_path = PathBuf::from(DEFAULT_ENV_PATH);
+    let mut env_path: Option<PathBuf> = None;
     let mut timeout_secs = DEFAULT_POLL_TIMEOUT_SECS;
     let mut cron_secs = DEFAULT_CRON_SECS;
     let mut i = 0;
 
     while i < args.len() {
         if let Some(val) = take_flag_value(args, &mut i, "--env")? {
-            env_path = PathBuf::from(val);
+            env_path = Some(PathBuf::from(val));
         } else if let Some(val) = take_flag_value(args, &mut i, "--timeout")? {
             timeout_secs = parse_u32(&val, "--timeout")?;
         } else if let Some(val) = take_flag_value(args, &mut i, "--cron-secs")? {
@@ -174,32 +170,9 @@ fn run_poll(args: &[String]) -> Result<(), RuntimeError> {
         }
     }
 
-    let config = load_runtime_config(&env_path, true)?;
+    let config = load_runtime_config(env_path.as_deref(), true)?;
     run_async(async move {
-        let executor = if config.db_path == ":memory:" {
-            SqliteExecutor::open_in_memory()?
-        } else {
-            SqliteExecutor::open_file(&config.db_path)?
-        };
-        run_migrations(&executor).await?;
-
-        let cipher =
-            ProxyCipher::from_base64_key(&config.proxy_encryption_key_b64).map_err(|_| {
-                RuntimeError::Config(
-                    "invalid PROXY_ENCRYPTION_KEY_B64: expected standard base64-encoded 32-byte key"
-                        .to_owned(),
-                )
-            })?;
-        let repo = CenvyRepository::new(executor, cipher);
-        let api = ReqwestTelegramClient::new(config.bot_token.clone());
-        let app = Arc::new(RuntimeApp::new(
-            repo,
-            api,
-            config.webhook_secret.clone(),
-            config.bot_username.clone(),
-            config.cron_batch_limit,
-            config.billing_hour_sgt,
-        ));
+        let app = build_native_app(&config).await?;
 
         if let Err(err) = register_bot_commands(app.api()).await {
             eprintln!("[cenvy] warning: failed to register bot commands: {err}");
@@ -211,25 +184,38 @@ fn run_poll(args: &[String]) -> Result<(), RuntimeError> {
         );
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                println!("[cenvy] shutting down...");
-                let _ = shutdown_tx.send(());
-            }
-        });
+        let mut poll_task =
+            tokio::spawn(run_polling_loop(app, timeout_secs, cron_secs, shutdown_rx));
 
-        run_polling_loop(app, timeout_secs, cron_secs, shutdown_rx).await
+        let result = tokio::select! {
+            signal_result = wait_for_shutdown_signal() => {
+                if signal_result.is_ok() {
+                    println!("[cenvy] shutting down...");
+                }
+                let _ = shutdown_tx.send(());
+                let poll_res = poll_task
+                    .await
+                    .map_err(|err| RuntimeError::Io(format!("polling task join failed: {err}")));
+                signal_result?;
+                poll_res
+            }
+            poll_result = &mut poll_task => {
+                poll_result
+                    .map_err(|err| RuntimeError::Io(format!("polling task join failed: {err}")))
+            }
+        };
+        result?
     })
 }
 
 fn run_set_webhook(args: &[String]) -> Result<(), RuntimeError> {
     let mut webhook_url: Option<String> = None;
-    let mut env_path = PathBuf::from(DEFAULT_ENV_PATH);
+    let mut env_path: Option<PathBuf> = None;
     let mut i = 0;
 
     while i < args.len() {
         if let Some(val) = take_flag_value(args, &mut i, "--env")? {
-            env_path = PathBuf::from(val);
+            env_path = Some(PathBuf::from(val));
         } else if args[i].starts_with("--") {
             return Err(RuntimeError::Config(format!(
                 "unknown flag for set-webhook: {}",
@@ -249,23 +235,25 @@ fn run_set_webhook(args: &[String]) -> Result<(), RuntimeError> {
     let webhook_url = webhook_url.ok_or_else(|| {
         RuntimeError::Config("missing required argument <https-url> for set-webhook".to_owned())
     })?;
-    let config = load_runtime_config(&env_path, false)?;
+    let file_env = load_env_map(env_path.as_deref())?;
+    let bot_token = require_env_var(&file_env, "TELEGRAM_BOT_TOKEN")?;
+    let webhook_secret = require_env_var(&file_env, "TELEGRAM_WEBHOOK_SECRET")?;
 
     run_async(async move {
-        let api = ReqwestTelegramClient::new(config.bot_token);
-        register_webhook(&api, &webhook_url, &config.webhook_secret).await?;
+        let api = ReqwestTelegramClient::new(bot_token);
+        register_webhook(&api, &webhook_url, &webhook_secret).await?;
         println!("Registered Telegram webhook at {}", webhook_url.trim());
         Ok(())
     })
 }
 
 fn run_set_commands(args: &[String]) -> Result<(), RuntimeError> {
-    let mut env_path = PathBuf::from(DEFAULT_ENV_PATH);
+    let mut env_path: Option<PathBuf> = None;
     let mut i = 0;
 
     while i < args.len() {
         if let Some(val) = take_flag_value(args, &mut i, "--env")? {
-            env_path = PathBuf::from(val);
+            env_path = Some(PathBuf::from(val));
         } else {
             return Err(RuntimeError::Config(format!(
                 "unknown argument for set-commands: {}",
@@ -274,26 +262,73 @@ fn run_set_commands(args: &[String]) -> Result<(), RuntimeError> {
         }
     }
 
-    let config = load_runtime_config(&env_path, true)?;
+    let file_env = load_env_map(env_path.as_deref())?;
+    let bot_token = require_env_var(&file_env, "TELEGRAM_BOT_TOKEN")?;
     run_async(async move {
-        let api = ReqwestTelegramClient::new(config.bot_token);
+        let api = ReqwestTelegramClient::new(bot_token);
         register_bot_commands(&api).await?;
         println!("Registered 10 bot commands with Telegram.");
         Ok(())
     })
 }
 
+async fn wait_for_shutdown_signal() -> Result<(), RuntimeError> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut terminate = signal(SignalKind::terminate())
+            .map_err(|err| RuntimeError::Io(format!("failed to listen for SIGTERM: {err}")))?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res.map_err(|err| RuntimeError::Io(format!("failed to listen for Ctrl+C: {err}")))
+            }
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c()
+            .await
+            .map_err(|err| RuntimeError::Io(format!("failed to listen for Ctrl+C: {err}")))
+    }
+}
+
+fn load_env_map(env_path: Option<&Path>) -> Result<BTreeMap<String, String>, RuntimeError> {
+    let entries = match env_path {
+        Some(path) => {
+            let content = std::fs::read_to_string(path).map_err(|err| {
+                RuntimeError::Io(format!("failed to read env file {}: {err}", path.display()))
+            })?;
+            parse_env_str(&content)
+        }
+        None => load_env_file_if_present(Path::new(DEFAULT_ENV_PATH))?,
+    };
+    Ok(entries.into_iter().collect())
+}
+
+fn lookup_env(file_env: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .or_else(|| file_env.get(key).cloned())
+}
+
+fn require_env_var(file_env: &BTreeMap<String, String>, key: &str) -> Result<String, RuntimeError> {
+    lookup_env(file_env, key)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| RuntimeError::Config(format!("missing or empty required env var {key}")))
+}
+
 fn load_runtime_config(
-    env_path: &Path,
+    env_path: Option<&Path>,
     allow_missing_webhook_secret: bool,
 ) -> Result<RuntimeConfig, RuntimeError> {
-    let file_env: BTreeMap<String, String> =
-        load_env_file_if_present(env_path)?.into_iter().collect();
+    let file_env = load_env_map(env_path)?;
 
     RuntimeConfig::from_lookup(|key| {
-        let value = std::env::var(key)
-            .ok()
-            .or_else(|| file_env.get(key).cloned());
+        let value = lookup_env(&file_env, key);
         if allow_missing_webhook_secret && key == "TELEGRAM_WEBHOOK_SECRET" {
             value
                 .filter(|v| !v.trim().is_empty())

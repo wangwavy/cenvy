@@ -91,6 +91,20 @@ where
     E: SqlExecutor,
     A: TelegramApi,
 {
+    poll_updates_once_with_clock(app, offset, timeout_secs, || now_unix_secs).await
+}
+
+pub(crate) async fn poll_updates_once_with_clock<E, A, F>(
+    app: &RuntimeApp<E, A>,
+    offset: i64,
+    timeout_secs: u32,
+    mut clock: F,
+) -> Result<PollBatchStats, RuntimeError>
+where
+    E: SqlExecutor,
+    A: TelegramApi,
+    F: FnMut() -> i64,
+{
     let raw = app
         .api()
         .raw_call(
@@ -107,6 +121,8 @@ where
     let updates: Vec<TelegramUpdate> = serde_json::from_value(raw)
         .map_err(|err| RuntimeError::Io(format!("invalid getUpdates response: {err}")))?;
 
+    // Sample the clock only after getUpdates resolves so timestamps reflect delivery time, not poll start.
+    let now_unix_secs = clock();
     let updates_received = updates.len();
     let mut updates_processed = 0_usize;
     let mut updates_failed = 0_usize;
@@ -167,7 +183,7 @@ where
     loop {
         tokio::select! {
             _ = &mut shutdown_rx => break,
-            result = poll_updates_once(&app, offset, timeout_secs, current_unix_secs()) => {
+            result = poll_updates_once_with_clock(&app, offset, timeout_secs, current_unix_secs) => {
                 match result {
                     Ok(stats) => offset = stats.next_offset,
                     Err(err) => {
@@ -188,4 +204,180 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use storage::{CenvyRepository, ProxyCipher, SqlValue, SqliteExecutor, run_migrations};
+    use telegram_bot::{
+        AnswerCallbackQueryRequest, EditMessageTextRequest, SendDocumentRequest,
+        SendMessageRequest, SendPhotoRequest, TelegramApiError, TelegramChat, TelegramMessage,
+    };
+
+    use super::*;
+    use crate::app::format_utc_rfc3339;
+    use crate::config::{DEFAULT_BILLING_HOUR_SGT, DEFAULT_CRON_BATCH_LIMIT};
+
+    struct AdvancingClockApi {
+        clock: Arc<AtomicI64>,
+        advance_by_secs: i64,
+    }
+
+    impl AdvancingClockApi {
+        fn fake_message(chat_id: i64) -> TelegramMessage {
+            TelegramMessage {
+                message_id: 1,
+                from: None,
+                chat: TelegramChat {
+                    id: chat_id,
+                    chat_type: "private".to_owned(),
+                    title: None,
+                    username: None,
+                },
+                text: None,
+                caption: None,
+                photo: Vec::new(),
+                reply_to_message: None,
+            }
+        }
+    }
+
+    impl TelegramApi for AdvancingClockApi {
+        async fn send_message(
+            &self,
+            req: SendMessageRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            let chat_id = req
+                .chat_id
+                .as_deref()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            Ok(Self::fake_message(chat_id))
+        }
+
+        async fn send_photo(
+            &self,
+            req: SendPhotoRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            let chat_id = req
+                .chat_id
+                .as_deref()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            Ok(Self::fake_message(chat_id))
+        }
+
+        async fn send_document(
+            &self,
+            req: SendDocumentRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            let chat_id = req.chat_id.parse::<i64>().unwrap_or(0);
+            Ok(Self::fake_message(chat_id))
+        }
+
+        async fn edit_message_text(
+            &self,
+            req: EditMessageTextRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            let chat_id = req.chat_id.parse::<i64>().unwrap_or(0);
+            Ok(Self::fake_message(chat_id))
+        }
+
+        async fn answer_callback_query(
+            &self,
+            _req: AnswerCallbackQueryRequest,
+        ) -> Result<(), TelegramApiError> {
+            Ok(())
+        }
+
+        async fn delete_message(
+            &self,
+            _chat_id: &str,
+            _message_id: i64,
+        ) -> Result<(), TelegramApiError> {
+            Ok(())
+        }
+
+        async fn raw_call(
+            &self,
+            method: &str,
+            _payload: &Value,
+        ) -> Result<Value, TelegramApiError> {
+            assert_eq!(method, "getUpdates");
+            // Simulate a long poll taking 25 seconds before Telegram responds.
+            self.clock.fetch_add(self.advance_by_secs, Ordering::SeqCst);
+            Ok(json!([
+                {
+                    "update_id": 500,
+                    "message": {
+                        "message_id": 1,
+                        "from": {
+                            "id": 7777,
+                            "first_name": "Late",
+                            "username": "late_user"
+                        },
+                        "chat": {
+                            "id": 7777,
+                            "type": "private",
+                            "username": "late_user"
+                        },
+                        "text": "/start"
+                    }
+                }
+            ]))
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_updates_once_with_clock_reads_clock_after_get_updates_returns() {
+        let pre_poll_unix = 1_775_091_600_i64;
+        let advance_by_secs = 25_i64;
+        let simulated_clock = Arc::new(AtomicI64::new(pre_poll_unix));
+
+        let sqlite = SqliteExecutor::open_in_memory().expect("open sqlite");
+        run_migrations(&sqlite).await.expect("migrations");
+        let cipher = ProxyCipher::from_base64_key(&STANDARD.encode([0x42_u8; 32])).expect("cipher");
+        let repo = CenvyRepository::new(sqlite, cipher);
+        let api = AdvancingClockApi {
+            clock: Arc::clone(&simulated_clock),
+            advance_by_secs,
+        };
+        let app = RuntimeApp::new(
+            repo,
+            api,
+            "secret",
+            "CenvyBot",
+            DEFAULT_CRON_BATCH_LIMIT,
+            DEFAULT_BILLING_HOUR_SGT,
+        );
+
+        let stats =
+            poll_updates_once_with_clock(&app, 0, 30, || simulated_clock.load(Ordering::SeqCst))
+                .await
+                .expect("poll succeeds");
+        assert_eq!(stats.updates_processed, 1);
+        assert_eq!(stats.next_offset, 501);
+
+        let row = app
+            .repo()
+            .executor()
+            .query_one(
+                "SELECT created_at FROM users WHERE telegram_user_id = ?",
+                &[SqlValue::Text("7777".to_owned())],
+            )
+            .await
+            .expect("query created_at")
+            .expect("user row stored");
+        let created_at = row.get_str(0).expect("created_at text");
+        assert_eq!(
+            created_at,
+            format_utc_rfc3339(pre_poll_unix + advance_by_secs)
+        );
+        assert_ne!(created_at, format_utc_rfc3339(pre_poll_unix));
+    }
 }

@@ -264,9 +264,11 @@ fn runtime_config_from_lookup_clamps_strips_validates_and_redacts_debug() {
     env.insert("TELEGRAM_BOT_TOKEN", TEST_BOT_TOKEN.to_owned());
     env.insert("TELEGRAM_WEBHOOK_SECRET", TEST_WEBHOOK_SECRET.to_owned());
     env.insert("PROXY_ENCRYPTION_KEY_B64", key_b64.clone());
-    env.insert("BOT_USERNAME", "@MyCustomBot".to_owned());
+    env.insert("BOT_USERNAME", "@  MyCustomBot  ".to_owned());
     env.insert("CRON_BATCH_LIMIT", "99".to_owned());
     env.insert("BILLING_HOUR_SGT", "42".to_owned());
+    env.insert("CENVY_DB_PATH", "/data/custom.db".to_owned());
+    env.insert("CENVY_BIND_ADDR", "127.0.0.1:9090".to_owned());
 
     let cfg = RuntimeConfig::from_lookup(|k| env.get(k).cloned()).expect("valid config");
     assert_eq!(cfg.bot_token, TEST_BOT_TOKEN);
@@ -275,8 +277,8 @@ fn runtime_config_from_lookup_clamps_strips_validates_and_redacts_debug() {
     assert_eq!(cfg.bot_username, "MyCustomBot");
     assert_eq!(cfg.cron_batch_limit, 25);
     assert_eq!(cfg.billing_hour_sgt, 23);
-    assert_eq!(cfg.db_path, "cenvy.db");
-    assert_eq!(cfg.bind_addr, "0.0.0.0:8080");
+    assert_eq!(cfg.db_path, "/data/custom.db");
+    assert_eq!(cfg.bind_addr, "127.0.0.1:9090");
 
     let dbg = format!("{cfg:?}");
     assert!(dbg.contains("[REDACTED]"));
@@ -286,8 +288,10 @@ fn runtime_config_from_lookup_clamps_strips_validates_and_redacts_debug() {
 
     // Clamp low bound and verify defaults when optionals are omitted.
     env.insert("CRON_BATCH_LIMIT", "0".to_owned());
+    env.insert("BOT_USERNAME", "@  ".to_owned());
     let low_cfg = RuntimeConfig::from_lookup(|k| env.get(k).cloned()).expect("low clamp config");
     assert_eq!(low_cfg.cron_batch_limit, 1);
+    assert_eq!(low_cfg.bot_username, DEFAULT_BOT_USERNAME);
 
     let mut minimal = BTreeMap::new();
     minimal.insert("TELEGRAM_BOT_TOKEN", TEST_BOT_TOKEN.to_owned());
@@ -297,6 +301,8 @@ fn runtime_config_from_lookup_clamps_strips_validates_and_redacts_debug() {
     assert_eq!(def_cfg.bot_username, DEFAULT_BOT_USERNAME);
     assert_eq!(def_cfg.cron_batch_limit, DEFAULT_CRON_BATCH_LIMIT);
     assert_eq!(def_cfg.billing_hour_sgt, DEFAULT_BILLING_HOUR_SGT);
+    assert_eq!(def_cfg.db_path, "cenvy.db");
+    assert_eq!(def_cfg.bind_addr, "0.0.0.0:8080");
 
     // Invalid base64 key must fail fast without leaking the secret value.
     let bad_key = "not-valid-base64!!!";
@@ -416,6 +422,20 @@ async fn webhook_rejects_unauthorized_oversized_and_malformed_requests_without_s
         .await;
     assert_eq!(wrong.status, 401);
 
+    // 401 takes precedence over 400 when secret is invalid and JSON is malformed.
+    let unauth_bad_json = app
+        .handle_webhook(
+            Some("wrong_secret"),
+            b"{not valid json",
+            TEST_UNIX_2026_04_02_0900_SGT,
+        )
+        .await;
+    assert_eq!(unauth_bad_json.status, 401);
+    assert_eq!(
+        unauth_bad_json.body,
+        r#"{"ok":false,"error":"unauthorized"}"#
+    );
+
     let oversized = vec![b' '; MAX_WEBHOOK_BODY_BYTES + 1];
     let too_large = app
         .handle_webhook(
@@ -491,6 +511,56 @@ async fn webhook_valid_start_dm_upserts_user_and_sends_welcome_reply() {
     let sent = app.api().sent_messages.lock().expect("lock");
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].chat_id.as_deref(), Some("12345"));
+}
+
+#[tokio::test]
+async fn webhook_accepts_exact_max_body_bytes_and_redacts_internal_errors() {
+    let app = setup_app().await;
+    let mut exact_body = br#"{"update_id":99}"#.to_vec();
+    exact_body.resize(MAX_WEBHOOK_BODY_BYTES, b' ');
+    assert_eq!(exact_body.len(), MAX_WEBHOOK_BODY_BYTES);
+
+    let ok_resp = app
+        .handle_webhook(
+            Some(TEST_WEBHOOK_SECRET),
+            &exact_body,
+            TEST_UNIX_2026_04_02_0900_SGT,
+        )
+        .await;
+    assert_eq!(ok_resp.status, 200);
+    assert_eq!(ok_resp.body, r#"{"ok":true}"#);
+
+    let cipher = ProxyCipher::from_base64_key(&valid_test_key_b64()).expect("cipher");
+    let failing_repo = CenvyRepository::new(FailingExecutor, cipher);
+    let failing_app = RuntimeApp::new(
+        failing_repo,
+        MockTelegramApi::default(),
+        TEST_WEBHOOK_SECRET,
+        "CenvyBot",
+        DEFAULT_CRON_BATCH_LIMIT,
+        DEFAULT_BILLING_HOUR_SGT,
+    );
+    let start_body = serde_json::to_vec(&serde_json::json!({
+        "update_id": 100,
+        "message": {
+            "message_id": 1,
+            "from": { "id": 12345, "first_name": "Alice" },
+            "chat": { "id": 12345, "type": "private" },
+            "text": "/start"
+        }
+    }))
+    .expect("serialize update");
+    let err_resp = failing_app
+        .handle_webhook(
+            Some(TEST_WEBHOOK_SECRET),
+            &start_body,
+            TEST_UNIX_2026_04_02_0900_SGT,
+        )
+        .await;
+    assert_eq!(err_resp.status, 500);
+    assert_eq!(err_resp.content_type, "application/json");
+    assert_eq!(err_resp.body, r#"{"ok":false,"error":"internal_error"}"#);
+    assert!(!err_resp.body.contains("simulated db outage"));
 }
 
 #[tokio::test]

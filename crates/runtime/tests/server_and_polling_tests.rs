@@ -249,6 +249,42 @@ async fn axum_server_enforces_routes_auth_limits_and_persists_start_update() {
     let bad_json_val: serde_json::Value = bad_json.json().await.expect("bad json body");
     assert_eq!(bad_json_val["ok"], false);
 
+    // POST /webhook without secret advertising > 1 MiB body -> 401 immediately without reading body (not 413).
+    // Sending headers with no body bytes proves the handler authenticates before buffering, and avoids
+    // Windows TCP RST races when a server rejects an unread > 1 MiB upload early.
+    let unauth_raw_resp = {
+        let addr = handle.local_addr;
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            use std::net::TcpStream;
+            use std::time::Duration;
+
+            let mut stream = TcpStream::connect(addr).expect("connect for unauth oversized");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set read timeout");
+            let req = format!(
+                "POST /webhook HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_WEBHOOK_BODY_BYTES + 1
+            );
+            stream.write_all(req.as_bytes()).expect("write headers");
+            stream.flush().expect("flush headers");
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).expect("read 401 response");
+            resp
+        })
+        .await
+        .expect("spawn_blocking unauth oversized")
+    };
+    assert!(
+        unauth_raw_resp.starts_with("HTTP/1.1 401 "),
+        "expected HTTP/1.1 401, got: {unauth_raw_resp}"
+    );
+    assert!(
+        unauth_raw_resp.contains(r#"{"ok":false,"error":"unauthorized"}"#),
+        "expected unauthorized JSON body, got: {unauth_raw_resp}"
+    );
+
     // POST /webhook with valid secret + oversized body (> 1 MiB) -> 413 JSON
     let oversized = vec![b' '; MAX_WEBHOOK_BODY_BYTES + 1];
     let too_large = client

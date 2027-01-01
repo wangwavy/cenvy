@@ -31,7 +31,7 @@ pub use polling::{
 pub use security::{constant_time_eq, verify_webhook_secret};
 #[cfg(feature = "native-server")]
 pub use server::{
-    NativeServerHandle, NativeServerOptions, build_router, start_native_server,
+    NativeServerHandle, NativeServerOptions, build_native_app, build_router, start_native_server,
     start_server_with_app,
 };
 #[cfg(feature = "native-server")]
