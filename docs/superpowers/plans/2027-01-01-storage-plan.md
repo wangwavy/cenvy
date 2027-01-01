@@ -1,355 +1,154 @@
-﻿# `packages/storage` Implementation Plan
+﻿# `crates/storage` Implementation Plan (Rust)
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build the SQLite/Cloudflare D1 storage layer, Web Crypto AES-256-GCM PayNow proxy encryption, idempotent outbox queue, setup session store, and PDPA export/erasure operations.
+**Goal:** Build the clean-room, `#![forbid(unsafe_code)]` Rust storage crate (`storage`) with pure-Rust AES-256-GCM PayNow proxy encryption, a zero-ORM `SqlExecutor` abstraction + bundled `rusqlite` adapter, SQLite/D1 migrations, idempotent `CenvyRepository`, outbox queue, setup sessions, and PDPA `/export` & `/forget`.
 
-**Architecture:** Thin `SqlExecutor` abstraction (`executor.ts`) backed by Cloudflare `D1Database` in production and Node 22+ built-in `node:sqlite` (`DatabaseSync`) in tests; embedded SQL migration (`migrations.ts`), Web Crypto AES-256-GCM cipher (`crypto.ts`), and domain-focused `CenvyRepository` (`repository.ts`) using parameterized SQL and `batch()` writes.
+**Architecture:** Five modules under `crates/storage/src/`: `error.rs`, `crypto.rs` (`ProxyCipher`), `executor.rs` (`SqlValue`, `SqlRow`, `SqlStatement`, `SqlExecutor`, plus `sqlite.rs` behind `feature = "sqlite"`), `migrations.rs` (wrapping `migrations/0001_initial.sql`), and `repository.rs` (`CenvyRepository<E>`), re-exported from `lib.rs`.
 
-**Tech Stack:** TypeScript 5.x (strict, ESM), `@cenvy/ledger-core`, Web Crypto (`crypto.subtle`), Cloudflare D1 types, Node built-in `node:sqlite` for zero-dependency tests, Vitest.
+**Tech Stack:** Rust 2024, `ledger-core`, `paynow-qr`, `aes-gcm` (0.10), `base64` (0.22), `serde` + `serde_json` (1), optional `rusqlite` (0.32, `bundled`, default feature `sqlite`). All MIT/Apache-2.0.
 
 **Spec:** [docs/superpowers/specs/2027-01-01-storage-design.md](../specs/2027-01-01-storage-design.md)
 
 ## Global Constraints
 
-- Zero ORM runtime dependencies; every SQL query must be parameterized (no string interpolation of user input).
-- PayNow proxies must **never** be persisted in plaintext; AES-256-GCM encryption must bind `chat:${chatId}` as AAD with a fresh random 12-byte IV per encryption.
-- Database constraints must enforce idempotency: `UNIQUE(plan_id, cycle_key)` on `billing_cycles`, partial unique index on pending `payment_claims(plan_id, member_user_id)`, and `UNIQUE(dedupe_key)` on `outbox_messages`.
-- Cron-facing operations must support batched writes (`SqlExecutor.batch`) to stay within Cloudflare Workers Free's 50-subrequest budget.
+- `#![forbid(unsafe_code)]` at crate root; MIT/Apache-2.0 dependencies only (zero GPL/AGPL).
+- Zero panics (`unwrap`/`expect` forbidden in library code); all SQL queries strictly parameterized (`?` placeholders — never string-formatted user input).
+- PayNow proxies are never stored in plaintext and never appear in `Debug`/`Display` error messages; AES-256-GCM binds `chat:{chat_id}` as AAD with a fresh random 12-byte IV per encryption.
+- Idempotency enforced by SQLite constraints (`UNIQUE(plan_id, cycle_key)`, partial unique index `idx_claims_one_pending`, `UNIQUE(dedupe_key)` on `outbox_messages`).
+- Multi-row mutations (`record_cycle_with_debits`, `apply_claim_transition`, `forget_user`) execute atomically via `SqlExecutor::batch`.
 
 ## Review Focus
 
-- **Cross-chat ciphertext transplant attack:** Decrypting an encrypted PayNow proxy from `chatA` using `chatB` as AAD must throw an authentication error (pinned in Task 1).
-- **Double-billing when a Cron tick runs twice on the same day:** Calling `recordCycleWithDebits` twice with the same `(planId, cycleKey)` must be idempotent (second call returns `{ created: false }` and inserts zero duplicate ledger debits) (pinned in Task 3).
-- **Double-tap "I Paid" race condition:** Inserting two `'pending'` claims for the same `(planId, memberUserId)` must reject the duplicate cleanly via the partial unique index without corrupting the first claim (pinned in Task 3).
-- **PDPA `/forget` while still hosting an active plan:** Calling `forgetUser` for a user who still hosts an `'active'` plan must refuse with a clear error (requiring archive/handover first), while succeeding for ordinary members and hosts of archived plans and wiping all encrypted proxy ciphertexts they own (pinned in Task 4).
-- **Expired setup session resurrection:** Reading a `setup_sessions` row whose `expires_at <= nowIso` must return `null` (pinned in Task 4).
+- **Cross-chat ciphertext transplant attack:** Decrypting an encrypted PayNow proxy from `chatA` using `chatB` as AAD must return `Err(StorageError::Crypto)` (pinned in Task 1).
+- **Double-billing when a Cron tick runs twice:** Calling `record_cycle_with_debits` twice with the same `(plan_id, cycle_key)` must be idempotent (`created: false`, zero duplicate debits) (pinned in Task 3).
+- **Double-tap "I Paid" race condition:** Calling `create_pending_claim` twice for the same `(plan_id, member_user_id)` must return `Ok(false)` cleanly via the partial unique index without corrupting the first claim (pinned in Task 3).
+- **PDPA `/forget` while still hosting an active plan:** `forget_user` must return `ForgetResult::BlockedByActivePlans` when the user hosts an `'active'` plan, and succeed after archiving—wiping `paynow_proxy_enc`, anonymizing `users.display_name = "Former Member"`, clearing `username`, and disabling `dm_enabled` (pinned in Task 4).
+- **Expired setup session resurrection:** `get_setup_session` must return `Ok(None)` when `expires_at <= now_iso` (pinned in Task 4).
 
 ---
 
-### Task 1: Web Crypto AES-256-GCM Proxy Cipher
+### Task 1: Crate Scaffold, `StorageError` & Pure-Rust AES-256-GCM `ProxyCipher`
 
 **Files:**
-- Create: `packages/storage/package.json`
-- Create: `packages/storage/tsconfig.json`
-- Create: `packages/storage/src/crypto.ts`
-- Test: `packages/storage/test/crypto.test.ts`
+- Create: `crates/storage/Cargo.toml`
+- Create: `crates/storage/src/error.rs`
+- Create: `crates/storage/src/crypto.rs`
+- Create: `crates/storage/src/lib.rs`
+- Test: `crates/storage/tests/crypto_tests.rs`
 
 **Interfaces:**
-- Consumes: Web Crypto `crypto.subtle`
+- Consumes: `aes-gcm`, `base64`
 - Produces:
-  ```ts
-  export interface ProxyCipher {
-    encrypt(plaintextProxy: string, chatId: string): Promise<string>; // base64(iv12 || ciphertext+tag)
-    decrypt(encoded: string, chatId: string): Promise<string>;
+  ```rust
+  #[derive(Debug)]
+  pub enum StorageError {
+      Crypto,
+      UniqueViolation,
+      NotFound,
+      InvalidData(String),
+      Database(String),
   }
-  export function createProxyCipher(masterKeyBase64: string): Promise<ProxyCipher>;
+  pub struct ProxyCipher { /* custom Debug prints "ProxyCipher(<redacted>)" */ }
+  impl ProxyCipher {
+      pub fn from_base64_key(key_b64: &str) -> Result<Self, StorageError>;
+      pub fn from_raw_key(key: &[u8; 32]) -> Self;
+      pub fn encrypt(&self, plaintext_proxy: &str, chat_id: &str) -> Result<String, StorageError>;
+      pub fn decrypt(&self, encoded: &str, chat_id: &str) -> Result<String, StorageError>;
+  }
   ```
 
-- [ ] **Step 1: Create `packages/storage/package.json` & `tsconfig.json`**
-
-Declare `"name": "@cenvy/storage"`, `"dependencies": { "@cenvy/ledger-core": "workspace:*" }`, dev deps `vitest`, `typescript`, `@cloudflare/workers-types`. Run `pnpm install`.
-
-- [ ] **Step 2: Write the failing test in `packages/storage/test/crypto.test.ts`**
-
-```ts
-import { randomBytes } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
-import { createProxyCipher } from '../src/crypto.js';
-
-describe('ProxyCipher', () => {
-  it('encrypts with random IVs, round-trips cleanly, and rejects wrong chatId AAD or tampered bytes', async () => {
-    const keyB64 = randomBytes(32).toString('base64');
-    const cipher = await createProxyCipher(keyB64);
-    const c1 = await cipher.encrypt('+6591234567', '-100111');
-    const c2 = await cipher.encrypt('+6591234567', '-100111');
-    expect(c1).not.toBe(c2); // distinct random 12-byte IVs
-    expect(c1).not.toContain('91234567');
-    expect(await cipher.decrypt(c1, '-100111')).toBe('+6591234567');
-    await expect(cipher.decrypt(c1, '-100222')).rejects.toThrow();
-  });
-
-  it('rejects master keys that are not exactly 32 bytes', async () => {
-    await expect(createProxyCipher(randomBytes(16).toString('base64'))).rejects.toThrow();
-  });
-});
-```
-
-- [ ] **Step 3: Run test to verify it fails**
-
-Run: `pnpm --filter @cenvy/storage test`
-Expected: FAIL (`Cannot find module '../src/crypto.js'`).
-
-- [ ] **Step 4: Implement `packages/storage/src/crypto.ts`**
-
-Decode base64 into `Uint8Array` via pure Web Standards (`atob`/`btoa` â€” no Node `Buffer` dependency so Workers works natively), validate length === 32, import `AES-GCM` key, use `globalThis.crypto.getRandomValues(new Uint8Array(12))` and `additionalData: new TextEncoder().encode(`chat:${chatId}`)`.
-
-- [ ] **Step 5: Run test to verify it passes**
-
-Run: `pnpm --filter @cenvy/storage test`
-Expected: PASS.
-
-- [ ] **Step 6: Commit**
-
-```bash
-git add packages/storage
-git commit -m "feat(storage): add Web Crypto AES-256-GCM PayNow proxy cipher"
-```
+- [ ] **Step 1: Create `crates/storage/Cargo.toml` and failing `crates/storage/tests/crypto_tests.rs`**
+- [ ] **Step 2: Verify RED (`cargo test -p storage --test crypto_tests`)**
+- [ ] **Step 3: Implement `error.rs`, `crypto.rs`, and `lib.rs`** (random 12-byte nonce via `aes_gcm::aead::OsRng`, AAD `format!("chat:{chat_id}")`, base64-encoded `nonce || ciphertext`).
+- [ ] **Step 4: Verify GREEN (`cargo test -p storage && cargo clippy -p storage --all-targets -- -D warnings && cargo fmt --check`)**
+- [ ] **Step 5: Commit (`feat(storage): scaffold crate with StorageError and AES-256-GCM ProxyCipher`)**
 
 ---
 
-### Task 2: `SqlExecutor` Abstraction (D1 + `node:sqlite`) & SQL Migrations
+### Task 2: `SqlExecutor` Trait, Bundled `SqliteExecutor` & `0001_initial.sql` Migration
 
 **Files:**
-- Create: `packages/storage/src/executor.ts`
-- Create: `packages/storage/src/migrations.ts`
-- Create: `packages/storage/migrations/0001_initial.sql`
-- Test: `packages/storage/test/migrations.test.ts`
+- Create: `crates/storage/migrations/0001_initial.sql`
+- Create: `crates/storage/src/executor.rs`
+- Create: `crates/storage/src/sqlite.rs` (feature-gated `#[cfg(feature = "sqlite")]`)
+- Create: `crates/storage/src/migrations.rs`
+- Modify: `crates/storage/src/lib.rs`
+- Test: `crates/storage/tests/migrations_tests.rs`
 
 **Interfaces:**
-- Consumes: `@cloudflare/workers-types` (`D1Database`), `node:sqlite` (optional test/Node adapter in separate subpath `node-sqlite.ts`)
+- Consumes: `StorageError`, `rusqlite` (optional feature `sqlite`)
 - Produces:
-  ```ts
-  export type SqlParam = string | number | null;
-  export interface SqlStatement { sql: string; params?: readonly SqlParam[]; }
-  export interface SqlExecutor {
-    all<T>(sql: string, params?: readonly SqlParam[]): Promise<T[]>;
-    first<T>(sql: string, params?: readonly SqlParam[]): Promise<T | null>;
-    run(sql: string, params?: readonly SqlParam[]): Promise<{ changes: number }>;
-    batch(statements: readonly SqlStatement[]): Promise<void>;
+  ```rust
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub enum SqlValue { Null, Int(i64), Text(String) }
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct SqlRow(Vec<SqlValue>);
+  impl SqlRow {
+      pub fn new(cols: Vec<SqlValue>) -> Self;
+      pub fn get_str(&self, idx: usize) -> Result<&str, StorageError>;
+      pub fn get_opt_str(&self, idx: usize) -> Result<Option<&str>, StorageError>;
+      pub fn get_i64(&self, idx: usize) -> Result<i64, StorageError>;
+      pub fn get_opt_i64(&self, idx: usize) -> Result<Option<i64>, StorageError>;
   }
-  export function createD1Executor(db: D1Database): SqlExecutor;
-  export const INITIAL_MIGRATION_SQL: string;
-  export function runMigrations(exec: SqlExecutor): Promise<void>;
+  #[derive(Debug, Clone)]
+  pub struct SqlStatement { pub sql: &'static str, pub params: Vec<SqlValue> }
+  pub trait SqlExecutor {
+      fn query_all(&self, sql: &str, params: &[SqlValue]) -> impl Future<Output = Result<Vec<SqlRow>, StorageError>>;
+      fn query_one(&self, sql: &str, params: &[SqlValue]) -> impl Future<Output = Result<Option<SqlRow>, StorageError>>;
+      fn execute(&self, sql: &str, params: &[SqlValue]) -> impl Future<Output = Result<u64, StorageError>>;
+      fn batch(&self, statements: &[SqlStatement]) -> impl Future<Output = Result<(), StorageError>>;
+  }
+  pub struct SqliteExecutor { /* Mutex<rusqlite::Connection> */ }
+  impl SqliteExecutor {
+      pub fn open_in_memory() -> Result<Self, StorageError>;
+      pub fn open_file(path: impl AsRef<std::path::Path>) -> Result<Self, StorageError>;
+  }
+  pub const INITIAL_MIGRATION_STATEMENTS: &[&str];
+  pub async fn run_migrations<E: SqlExecutor>(exec: &E) -> Result<(), StorageError>;
   ```
-- Also create `packages/storage/src/node-sqlite.ts` exporting `createNodeSqliteExecutor(pathOrMemory?: string): SqlExecutor` (kept out of the Cloudflare Workers main barrel so `workerd` never imports `node:sqlite`).
 
-- [ ] **Step 1: Write the failing test in `packages/storage/test/migrations.test.ts`**
-
-```ts
-import { describe, expect, it } from 'vitest';
-import { runMigrations } from '../src/migrations.js';
-import { createNodeSqliteExecutor } from '../src/node-sqlite.js';
-
-describe('migrations', () => {
-  it('applies 0001_initial idempotently and creates all 9 core tables + partial unique index', async () => {
-    const exec = createNodeSqliteExecutor(':memory:');
-    await runMigrations(exec);
-    await runMigrations(exec); // idempotent re-run
-    const tables = await exec.all<{ name: string }>(`SELECT name FROM sqlite_master WHERE type='table'`);
-    const names = new Set(tables.map((t) => t.name));
-    for (const expected of ['users', 'plans', 'plan_members', 'billing_cycles', 'ledger_entries', 'payment_claims', 'reminder_logs', 'outbox_messages', 'setup_sessions']) {
-      expect(names.has(expected)).toBe(true);
-    }
-  });
-});
-```
-
-- [ ] **Step 2: Run test to verify it fails**
-
-Run: `pnpm --filter @cenvy/storage test`
-Expected: FAIL.
-
-- [ ] **Step 3: Create `0001_initial.sql`, `executor.ts`, `node-sqlite.ts`, and `migrations.ts`**
-
-Write the exact 9 tables and constraints from the storage spec into `migrations/0001_initial.sql` (and export the same statements array from `src/migrations.ts` using `CREATE TABLE IF NOT EXISTS` / `CREATE UNIQUE INDEX IF NOT EXISTS`). In `node-sqlite.ts`, wrap `batch()` inside `BEGIN ... COMMIT` with rollback on error to match D1 transactional batch semantics.
-
-- [ ] **Step 4: Run test to verify it passes**
-
-Run: `pnpm --filter @cenvy/storage test`
-Expected: PASS.
-
-- [ ] **Step 5: Commit**
-
-```bash
-git add packages/storage/migrations packages/storage/src/executor.ts packages/storage/src/node-sqlite.ts packages/storage/src/migrations.ts packages/storage/test/migrations.test.ts
-git commit -m "feat(storage): add SqlExecutor adapters (D1 & node:sqlite) and initial SQL migration"
-```
+- [ ] **Step 1: Write `migrations/0001_initial.sql` (all 9 tables + `idx_claims_one_pending`) and failing `tests/migrations_tests.rs`**
+- [ ] **Step 2: Verify RED**
+- [ ] **Step 3: Implement `executor.rs`, `sqlite.rs` (mapping SQLite `UNIQUE` constraint errors to `StorageError::UniqueViolation`, wrapping `batch` in `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`), and `migrations.rs`**
+- [ ] **Step 4: Verify GREEN (`cargo test -p storage`, `cargo check -p storage --no-default-features`, clippy, fmt)**
+- [ ] **Step 5: Commit (`feat(storage): add SqlExecutor trait, bundled SqliteExecutor, and initial SQL migration`)**
 
 ---
 
-### Task 3: Core Repository â€” Users, Plans, Idempotent Cycles, Ledger & Claims
+### Task 3: `CenvyRepository` Core — Users, Encrypted Plans, Idempotent Cycles, Ledger & Claims
 
 **Files:**
-- Create: `packages/storage/src/repository.ts`
-- Test: `packages/storage/test/repository.test.ts`
+- Create: `crates/storage/src/repository.rs`
+- Modify: `crates/storage/src/lib.rs`
+- Test: `crates/storage/tests/repository_tests.rs`
 
 **Interfaces:**
-- Consumes: `SqlExecutor`, `ProxyCipher`, domain types from `@cenvy/ledger-core`
-- Produces: `CenvyRepository` class with methods:
-  - `upsertUser(user: { telegramUserId: string; displayName: string; username?: string | null; dmEnabled?: boolean; privacyAcceptedAt?: string | null; nowIso: string }): Promise<void>`
-  - `setUserDmEnabled(telegramUserId: string, dmEnabled: boolean, nowIso: string): Promise<void>`
-  - `getUser(telegramUserId: string): Promise<UserRecord | null>`
-  - `createPlan(input: CreatePlanInput): Promise<PlanRecord>` (encrypts proxy via `ProxyCipher`)
-  - `getPlan(planId: string): Promise<PlanRecord | null>`
-  - `getDecryptedPlanProxy(planId: string): Promise<{ type: 'mobile' | 'uen'; value: string } | null>`
-  - `listPlansByChat(chatId: string, includeArchived?: boolean): Promise<PlanRecord[]>`
-  - `listDueActivePlans(todaySgt: string): Promise<PlanRecord[]>`
-  - `updatePlan(planId: string, patch: PlanPatch, nowIso: string): Promise<void>`
-  - `upsertPlanMember(planId: string, userId: string, status: MemberStatus, nowIso: string): Promise<void>`
-  - `setMemberSnooze(planId: string, userId: string, snoozedUntilSgt: string, nowIso: string): Promise<void>`
-  - `listPlanMembers(planId: string): Promise<PlanMember[]>`
-  - `recordCycleWithDebits(input: RecordCycleInput): Promise<{ created: boolean }>` (idempotent via `UNIQUE(plan_id, cycle_key)`)
-  - `getLatestCycle(planId: string): Promise<BillingCycleRecord | null>`
-  - `appendLedgerEntry(entry: LedgerEntry): Promise<void>`
-  - `listLedgerEntries(planId: string): Promise<LedgerEntry[]>`
-  - `createPendingClaim(claim: PaymentClaim): Promise<{ created: boolean }>` (returns `{ created: false }` on pending-unique conflict)
-  - `getClaim(claimId: string): Promise<PaymentClaim | null>`
-  - `listPendingClaims(planId: string): Promise<PaymentClaim[]>`
-  - `applyClaimTransition(updatedClaim: PaymentClaim, ledgerEntry: LedgerEntry | null): Promise<void>` (atomic `batch()`)
+- Consumes: `SqlExecutor`, `ProxyCipher`, `ledger_core::*`, `paynow_qr::{PayNowProxy, ProxyKind}`
+- Produces: `CenvyRepository<E: SqlExecutor>` with methods:
+  `upsert_user`, `set_user_dm_enabled`, `get_user`, `create_plan`, `get_plan`, `get_decrypted_plan_proxy`, `list_plans_by_chat`, `list_active_plans_all`, `list_due_active_plans`, `update_plan`, `upsert_plan_member`, `set_member_snooze`, `list_plan_members`, `record_cycle_with_debits`, `get_latest_cycle`, `set_cycle_summary_message_id`, `append_ledger_entry`, `list_ledger_entries`, `create_pending_claim`, `get_claim`, `list_pending_claims`, `apply_claim_transition`.
 
-- [ ] **Step 1: Write the failing test in `packages/storage/test/repository.test.ts`**
-
-```ts
-import { randomBytes } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
-import { createProxyCipher } from '../src/crypto.js';
-import { runMigrations } from '../src/migrations.js';
-import { createNodeSqliteExecutor } from '../src/node-sqlite.js';
-import { CenvyRepository } from '../src/repository.js';
-
-describe('CenvyRepository core flows', () => {
-  it('encrypts PayNow proxies at rest, enforces idempotent cycle creation, and blocks duplicate pending claims', async () => {
-    const exec = createNodeSqliteExecutor(':memory:');
-    await runMigrations(exec);
-    const cipher = await createProxyCipher(randomBytes(32).toString('base64'));
-    const repo = new CenvyRepository(exec, cipher);
-
-    await repo.createPlan({
-      id: 'p1', chatId: '-1001', name: 'Spotify', hostUserId: 'host',
-      proxyType: 'mobile', proxyValue: '+6591234567', proxyMask: '+65 **** 4567',
-      totalCents: 2098, cadence: 'monthly', anchorDay: 1, roundingMode: 'host_safe_ceil',
-      hostParticipates: true, reminderDays: [3, 7, 14], nextBillDate: '2027-01-01', nowIso: '2027-01-01T00:00:00Z',
-    });
-
-    // Verify plaintext never hits DB
-    const raw = await exec.first<{ paynow_proxy_enc: string }>(`SELECT paynow_proxy_enc FROM plans WHERE id = ?`, ['p1']);
-    expect(raw?.paynow_proxy_enc).not.toContain('91234567');
-    expect(await repo.getDecryptedPlanProxy('p1')).toEqual({ type: 'mobile', value: '+6591234567' });
-
-    const debit = { id: 'e1', planId: 'p1', cycleId: 'c1', memberUserId: 'u1', kind: 'debit' as const, amountCents: 350, note: '2027-01', actorUserId: 'host', createdAt: '2027-01-01T01:00:00Z' };
-    const first = await repo.recordCycleWithDebits({ cycleId: 'c1', planId: 'p1', cycleKey: '2027-01', dueDate: '2027-01-01', totalCents: 2098, cycleIndex: 0, nextBillDate: '2027-02-01', debits: [debit], nowIso: '2027-01-01T01:00:00Z' });
-    const second = await repo.recordCycleWithDebits({ cycleId: 'c1_dup', planId: 'p1', cycleKey: '2027-01', dueDate: '2027-01-01', totalCents: 2098, cycleIndex: 0, nextBillDate: '2027-02-01', debits: [{ ...debit, id: 'e2' }], nowIso: '2027-01-01T01:05:00Z' });
-    expect(first.created).toBe(true);
-    expect(second.created).toBe(false);
-    expect((await repo.listLedgerEntries('p1')).length).toBe(1);
-
-    const cl1 = await repo.createPendingClaim({ id: 'cl1', planId: 'p1', memberUserId: 'u1', amountCents: 350, proofFileId: null, status: 'pending', reviewedBy: null, createdAt: '2027-01-02T00:00:00Z', reviewedAt: null });
-    const cl2 = await repo.createPendingClaim({ id: 'cl2', planId: 'p1', memberUserId: 'u1', amountCents: 350, proofFileId: null, status: 'pending', reviewedBy: null, createdAt: '2027-01-02T00:01:00Z', reviewedAt: null });
-    expect(cl1.created).toBe(true);
-    expect(cl2.created).toBe(false);
-  });
-});
-```
-
-- [ ] **Step 2: Run test to verify it fails**
-
-Run: `pnpm --filter @cenvy/storage test`
-Expected: FAIL (`Cannot find module '../src/repository.js'`).
-
-- [ ] **Step 3: Implement `packages/storage/src/repository.ts`**
-
-Use `exec.batch()` for `recordCycleWithDebits` and `applyClaimTransition`. Check existing `(plan_id, cycle_key)` and handle SQLite `UNIQUE constraint failed` gracefully to return `{ created: false }`.
-
-- [ ] **Step 4: Run test to verify it passes**
-
-Run: `pnpm --filter @cenvy/storage test`
-Expected: PASS.
-
-- [ ] **Step 5: Commit**
-
-```bash
-git add packages/storage/src/repository.ts packages/storage/test/repository.test.ts
-git commit -m "feat(storage): implement repository with encrypted proxies and idempotent writes"
-```
+- [ ] **Step 1: Write failing `tests/repository_tests.rs`** verifying encrypted proxy storage (plaintext absent from DB, round-trip decrypts), idempotent `record_cycle_with_debits`, pending-unique `create_pending_claim`, atomic `apply_claim_transition`, `set_user_dm_enabled`, `list_due_active_plans`, and `update_plan` (including proxy re-encryption).
+- [ ] **Step 2: Verify RED**
+- [ ] **Step 3: Implement `repository.rs` and export from `lib.rs`**
+- [ ] **Step 4: Verify GREEN (`cargo test -p storage`, `cargo check -p storage --no-default-features`, clippy, fmt)**
+- [ ] **Step 5: Commit (`feat(storage): implement CenvyRepository with encrypted proxies and idempotent writes`)**
 
 ---
 
-### Task 4: Outbox Queue, Setup Sessions, Reminder Logs & PDPA Export/Forget
+### Task 4: Outbox Queue, Reminder Logs, Setup Sessions & PDPA `/export` + `/forget`
 
 **Files:**
-- Modify: `packages/storage/src/repository.ts`
-- Create: `packages/storage/src/index.ts`
-- Test: `packages/storage/test/outbox-and-pdpa.test.ts`
+- Modify: `crates/storage/src/repository.rs`
+- Modify: `crates/storage/src/lib.rs`
+- Test: `crates/storage/tests/outbox_and_pdpa_tests.rs`
 
 **Interfaces:**
-- Consumes: existing `CenvyRepository`
-- Produces additional methods on `CenvyRepository`:
-  - `enqueueOutbox(msg: { id: string; dedupeKey: string; chatId: string; method: string; payloadJson: string; nowIso: string }): Promise<{ enqueued: boolean }>`
-  - `claimDueOutbox(nowIso: string, limit: number): Promise<OutboxMessageRecord[]>`
-  - `markOutboxSent(id: string, nowIso: string): Promise<void>`
-  - `rescheduleOutbox(id: string, nextAttemptAt: string, error: string, markFailed: boolean): Promise<void>`
-  - `recordReminderSent(planId: string, cycleId: string, memberUserId: string, offsetDays: number, nowIso: string): Promise<void>`
-  - `listSentReminderKeys(cycleId: string): Promise<Set<string>>`
-  - `saveSetupSession(key: string, flow: string, stateJson: string, expiresAt: string): Promise<void>`
-  - `getSetupSession(key: string, nowIso: string): Promise<{ flow: string; stateJson: string } | null>`
-  - `deleteSetupSession(key: string): Promise<void>`
-  - `exportChatLedger(chatId: string): Promise<ChatLedgerExport>`
-  - `forgetUser(telegramUserId: string, nowIso: string): Promise<{ ok: true } | { ok: false; reason: 'active_host_plans'; planNames: string[] }>`
+- Produces additional methods on `CenvyRepository<E>`:
+  `enqueue_outbox`, `claim_due_outbox`, `mark_outbox_sent`, `reschedule_outbox`, `record_reminder_sent`, `list_sent_reminder_offsets`, `save_setup_session`, `get_setup_session`, `delete_setup_session`, `export_chat_ledger`, `forget_user`, plus `ChatLedgerExport::to_csv()`.
 
-- [ ] **Step 1: Write the failing test in `packages/storage/test/outbox-and-pdpa.test.ts`**
-
-```ts
-import { randomBytes } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
-import { createProxyCipher } from '../src/crypto.js';
-import { runMigrations } from '../src/migrations.js';
-import { createNodeSqliteExecutor } from '../src/node-sqlite.js';
-import { CenvyRepository } from '../src/repository.js';
-
-describe('outbox, setup sessions, and PDPA operations', () => {
-  it('deduplicates outbox messages, expires setup sessions, and enforces active-host guard on /forget', async () => {
-    const exec = createNodeSqliteExecutor(':memory:');
-    await runMigrations(exec);
-    const repo = new CenvyRepository(exec, await createProxyCipher(randomBytes(32).toString('base64')));
-
-    const e1 = await repo.enqueueOutbox({ id: 'o1', dedupeKey: 'bill:p1:2027-01', chatId: '-1001', method: 'sendMessage', payloadJson: '{}', nowIso: '2027-01-01T01:00:00Z' });
-    const e2 = await repo.enqueueOutbox({ id: 'o2', dedupeKey: 'bill:p1:2027-01', chatId: '-1001', method: 'sendMessage', payloadJson: '{}', nowIso: '2027-01-01T01:00:00Z' });
-    expect(e1.enqueued).toBe(true);
-    expect(e2.enqueued).toBe(false);
-
-    await repo.saveSetupSession('-1001:u1', 'newplan', '{"step":"name"}', '2027-01-01T01:15:00Z');
-    expect(await repo.getSetupSession('-1001:u1', '2027-01-01T01:10:00Z')).not.toBeNull();
-    expect(await repo.getSetupSession('-1001:u1', '2027-01-01T01:16:00Z')).toBeNull();
-
-    await repo.upsertUser({ telegramUserId: 'host', displayName: 'Alice', nowIso: '2027-01-01T00:00:00Z' });
-    await repo.createPlan({
-      id: 'p1', chatId: '-1001', name: 'Spotify', hostUserId: 'host',
-      proxyType: 'mobile', proxyValue: '+6591234567', proxyMask: '+65 **** 4567',
-      totalCents: 2098, cadence: 'monthly', anchorDay: 1, roundingMode: 'host_safe_ceil',
-      hostParticipates: true, reminderDays: [3, 7, 14], nextBillDate: '2027-01-01', nowIso: '2027-01-01T00:00:00Z',
-    });
-
-    const blocked = await repo.forgetUser('host', '2027-01-02T00:00:00Z');
-    expect(blocked).toEqual({ ok: false, reason: 'active_host_plans', planNames: ['Spotify'] });
-
-    await repo.updatePlan('p1', { status: 'archived' }, '2027-01-02T00:00:00Z');
-    const wiped = await repo.forgetUser('host', '2027-01-02T00:01:00Z');
-    expect(wiped).toEqual({ ok: true });
-    expect((await repo.getUser('host'))?.displayName).toBe('Former Member');
-    const raw = await exec.first<{ paynow_proxy_enc: string }>(`SELECT paynow_proxy_enc FROM plans WHERE id = ?`, ['p1']);
-    expect(raw?.paynow_proxy_enc).toBe('');
-  });
-});
-```
-
-- [ ] **Step 2: Run test to verify it fails**
-
-Run: `pnpm --filter @cenvy/storage test`
-Expected: FAIL.
-
-- [ ] **Step 3: Implement the remaining repository methods & create `packages/storage/src/index.ts`**
-
-Add outbox, reminder log, setup session (filtering `expires_at > ?`), `exportChatLedger`, and `forgetUser` (atomic `batch()` anonymizing `users.display_name = 'Former Member'`, clearing `username = NULL`, `dm_enabled = 0`, wiping `plans.paynow_proxy_enc = ''` and `paynow_proxy_mask = 'REDACTED'` for archived plans hosted by the user, and setting `plan_members.status = 'removed'`). Export everything except `node-sqlite.ts` from `src/index.ts` (expose `node-sqlite` via `"./node-sqlite"` export map in `package.json`).
-
-- [ ] **Step 4: Run tests and typecheck to verify pass**
-
-Run: `pnpm --filter @cenvy/storage test && pnpm --filter @cenvy/storage exec tsc --noEmit`
-Expected: PASS.
-
-- [ ] **Step 5: Commit**
-
-```bash
-git add packages/storage/src packages/storage/package.json packages/storage/test/outbox-and-pdpa.test.ts
-git commit -m "feat(storage): add idempotent outbox, setup sessions, and PDPA export/forget"
-```
+- [ ] **Step 1: Write failing `tests/outbox_and_pdpa_tests.rs`** verifying outbox dedupe + backoff + max-attempt failure, reminder logs, setup session TTL expiry (`expires_at <= now_iso` returns `None`), `export_chat_ledger` JSON & CSV (never including encrypted/raw proxies!), and `forget_user` active-host guard + full erasure after archiving.
+- [ ] **Step 2: Verify RED**
+- [ ] **Step 3: Implement methods in `repository.rs` and export from `lib.rs`**
+- [ ] **Step 4: Verify GREEN (`cargo test --workspace`, `cargo check -p storage --no-default-features`, clippy, fmt)**
+- [ ] **Step 5: Commit (`feat(storage): add idempotent outbox, setup sessions, and PDPA export/forget`)**
