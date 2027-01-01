@@ -1,0 +1,11 @@
+# Copy to crates/runtime/.dev.vars (gitignored) for local `wrangler dev` testing.
+# Generate fresh values for PROXY_ENCRYPTION_KEY_B64 and TELEGRAM_WEBHOOK_SECRET with:
+#   cargo run -p runtime --bin cenvy -- keygen
+
+TELEGRAM_BOT_TOKEN=REPLACE_WITH_BOTFATHER_TOKEN
+TELEGRAM_WEBHOOK_SECRET=REPLACE_WITH_64_HEX_FROM_CENVY_KEYGEN
+PROXY_ENCRYPTION_KEY_B64=REPLACE_WITH_BASE64_KEY_FROM_CENVY_KEYGEN
+
+BOT_USERNAME=CenvyBot
+CRON_BATCH_LIMIT=20
+BILLING_HOUR_SGT=9

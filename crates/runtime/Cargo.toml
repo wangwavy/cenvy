@@ -3,6 +3,11 @@ name = "runtime"
 version = "0.1.0"
 edition.workspace = true
 
+[[bin]]
+name = "cenvy"
+path = "src/bin/cenvy.rs"
+required-features = ["native-server"]
+
 [lints]
 workspace = true
 
