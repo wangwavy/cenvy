@@ -1,12 +1,14 @@
 use ledger_core::{
     Cadence, CivilDate, ExtractedReceipt, PlanStatus, ReceiptLineItem, ReminderTone,
 };
+#[cfg(feature = "http-client")]
+use telegram_bot::ReqwestTelegramClient;
 use telegram_bot::{
     CallbackAction, EphemeralMessageParameters, ForceReply, InlineKeyboardButton,
     InlineKeyboardMarkup, MemberBalanceDisplay, PlanStatusSummary, ReceiptVisionProvider,
-    ReminderMember, ReplyMarkup, ReqwestTelegramClient, SendMessageRequest, TelegramApiError,
-    TelegramUpdate, VisionError, decode_callback, encode_callback, escape_html,
-    format_billing_card, format_reminder_text, format_sgd, format_status_text, parse_sgd_to_cents,
+    ReminderMember, ReplyMarkup, SendMessageRequest, TelegramApiError, TelegramUpdate, VisionError,
+    decode_callback, encode_callback, escape_html, format_billing_card, format_reminder_text,
+    format_sgd, format_status_text, parse_sgd_to_cents,
 };
 
 #[test]
@@ -287,15 +289,19 @@ fn billing_card_and_status_text_escape_html_and_render_masked_proxy() {
     assert!(status.contains("S$3.50"));
 }
 
+#[cfg(feature = "http-client")]
 #[test]
-fn reqwest_client_debug_redacts_bot_token_and_models_serialize() {
+fn reqwest_client_debug_redacts_bot_token() {
     let secret = "123456:ABC-DEF-SECRET-TOKEN";
     let client = ReqwestTelegramClient::new(secret);
     let debug_str = format!("{client:?}");
     assert!(!debug_str.contains(secret));
     assert!(!debug_str.contains("ABC-DEF-SECRET-TOKEN"));
     assert!(debug_str.contains("REDACTED"));
+}
 
+#[test]
+fn telegram_api_models_and_errors_serialize() {
     let err_429 = TelegramApiError {
         status_code: 429,
         description: "Too Many Requests".to_string(),

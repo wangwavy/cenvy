@@ -4,7 +4,7 @@ use crate::callbacks_handler::handle_callback_query;
 use crate::commands::handle_command;
 use crate::context::{BotContext, BotError, IdGenerator};
 use crate::setup_flow::handle_setup_text_reply;
-use crate::telegram_api::{TelegramApi, TelegramUpdate, TelegramUser};
+use crate::telegram_api::{AnswerCallbackQueryRequest, TelegramApi, TelegramUpdate, TelegramUser};
 
 /// Top-level Telegram update router for webhook and polling runtimes.
 ///
@@ -15,7 +15,17 @@ pub async fn handle_telegram_update<E: SqlExecutor, A: TelegramApi, I: IdGenerat
     ctx: &BotContext<'_, E, A, I>,
 ) -> Result<(), BotError> {
     if let Some(cq) = &update.callback_query {
-        upsert_sender(ctx, &cq.from).await?;
+        if let Err(err) = upsert_sender(ctx, &cq.from).await {
+            let _ = ctx
+                .api
+                .answer_callback_query(AnswerCallbackQueryRequest {
+                    callback_query_id: cq.id.clone(),
+                    text: Some("Something went wrong. Please try again.".to_string()),
+                    show_alert: Some(true),
+                })
+                .await;
+            return Err(err);
+        }
         handle_callback_query(cq, ctx).await?;
         return Ok(());
     }

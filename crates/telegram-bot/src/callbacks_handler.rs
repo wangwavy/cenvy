@@ -187,6 +187,18 @@ async fn handle_qr<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         return Ok(());
     };
 
+    if plan_record.paynow_proxy_mask == "REDACTED" {
+        answer_callback(
+            ctx,
+            &cq.id,
+            "This plan's PayNow details have been redacted.",
+            true,
+            answered,
+        )
+        .await?;
+        return Ok(());
+    }
+
     let proxy = match ctx.repo.get_decrypted_plan_proxy(plan_id).await {
         Ok(Some(proxy)) => proxy,
         Ok(None) => {
@@ -472,7 +484,8 @@ async fn handle_paid<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     );
     let card_kb = host_confirm_keyboard(&claim_id, plan_id, &amount_str);
 
-    ctx.api
+    if let Err(err) = ctx
+        .api
         .send_message(SendMessageRequest {
             chat_id: Some(plan_record.plan.chat_id.clone()),
             text: card_text.clone(),
@@ -481,7 +494,23 @@ async fn handle_paid<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
             reply_markup: Some(ReplyMarkup::InlineKeyboard(card_kb.clone())),
             ephemeral: None,
         })
-        .await?;
+        .await
+    {
+        if let Ok(cancel) = transition_claim(
+            &claim,
+            ClaimAction::Cancel,
+            &user_id,
+            &plan_record.plan.host_user_id,
+            ctx.now_iso,
+            String::new(),
+        ) {
+            let _ = ctx
+                .repo
+                .apply_claim_transition(&cancel.updated_claim, None)
+                .await;
+        }
+        return Err(err.into());
+    }
 
     // Best-effort host DM copy when the host has opted into DM notifications.
     if plan_record.plan.host_user_id != plan_record.plan.chat_id

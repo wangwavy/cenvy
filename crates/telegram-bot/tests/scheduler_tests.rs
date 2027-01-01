@@ -1125,3 +1125,56 @@ async fn group_reminder_after_snooze_expiry_same_offset_not_dropped() {
     assert_eq!(stats_repeat, TickStats::default());
     assert!(api.take_calls().is_empty());
 }
+
+#[tokio::test]
+async fn billing_skips_plan_with_zero_billable_members() {
+    let repo = setup_repo().await;
+    let api = MockRawApi::new();
+    let ids = SeqIdGen::new();
+
+    // Case 1: host participates and is enrolled, but 0 other members have joined.
+    seed_plan_with_members(&repo, "pln-empty-host-only", &[]).await;
+
+    // Case 2: host does not participate and 0 members have joined.
+    let proxy = PayNowProxy::parse(RAW_MOBILE).expect("valid proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-empty-no-members".to_string(),
+        chat_id: GROUP_CHAT_ID.to_string(),
+        name: "Empty Collect-Only".to_string(),
+        host_user_id: "1001".to_string(),
+        proxy,
+        total_cents: 1500,
+        cadence: Cadence::Monthly,
+        anchor_day: 1,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: false,
+        reminder_days: vec![3, 7, 14],
+        next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
+        now_iso: "2026-03-01T01:00:00Z".to_string(),
+    })
+    .await
+    .expect("create collect-only plan");
+
+    let ctx = make_ctx(&repo, &api, &ids, T_0900_SGT_UNIX, T_0900_SGT_ISO);
+    let stats = run_scheduled_tick(&ctx, ScheduledTickOptions::default())
+        .await
+        .expect("tick on empty plans");
+    assert_eq!(stats, TickStats::default());
+    assert!(api.take_calls().is_empty());
+
+    for plan_id in ["pln-empty-host-only", "pln-empty-no-members"] {
+        assert!(
+            repo.get_latest_cycle(plan_id)
+                .await
+                .expect("get latest cycle")
+                .is_none(),
+            "no empty cycle should be created for {plan_id}"
+        );
+        let plan = repo.get_plan(plan_id).await.expect("get").expect("exists");
+        assert_eq!(plan.plan.cycle_count, 0);
+        assert_eq!(
+            plan.plan.next_bill_date,
+            CivilDate::new(2026, 4, 1).expect("date")
+        );
+    }
+}

@@ -6,7 +6,9 @@ use ledger_core::{
     PlanStatus, RoundingMode, compute_member_balances,
 };
 use paynow_qr::PayNowProxy;
-use storage::{CenvyRepository, CreatePlanInput, ProxyCipher, SqliteExecutor, run_migrations};
+use storage::{
+    CenvyRepository, CreatePlanInput, PlanPatch, ProxyCipher, SqliteExecutor, run_migrations,
+};
 use telegram_bot::{
     AnswerCallbackQueryRequest, BotContext, CallbackAction, EditMessageTextRequest, IdGenerator,
     ReplyMarkup, SendDocumentRequest, SendMessageRequest, SendPhotoRequest, TelegramApi,
@@ -440,6 +442,17 @@ async fn newplan_full_guided_flow_deletes_proxy_never_leaks_digits_and_posts_joi
     let chat_id = -100555;
     let host = user(500, "Host <Admin>", Some("hostuser"));
     let raw_phone = "98765432";
+    let key = setup_session_key(chat_id, host.id);
+
+    let assert_session_has_no_proxy = |state_json: &str| {
+        assert!(
+            !state_json.contains("proxy_value")
+                && !state_json.contains("proxy_mask")
+                && !state_json.contains(raw_phone)
+                && !state_json.contains("+6598765432"),
+            "setup_sessions.state_json must never contain proxy data: {state_json}"
+        );
+    };
 
     // Start /newplan
     assert!(
@@ -457,6 +470,12 @@ async fn newplan_full_guided_flow_deletes_proxy_never_leaks_digits_and_posts_joi
             Some(ReplyMarkup::ForceReply(fr)) if fr.force_reply && fr.selective
         ));
     }
+    let s0 = repo
+        .get_setup_session(&key, NOW_ISO)
+        .await
+        .expect("sess")
+        .expect("exists");
+    assert_session_has_no_proxy(&s0.state_json);
 
     // Step 1: Name
     assert!(
@@ -467,6 +486,12 @@ async fn newplan_full_guided_flow_deletes_proxy_never_leaks_digits_and_posts_joi
         .await
         .expect("step name")
     );
+    let s1 = repo
+        .get_setup_session(&key, NOW_ISO)
+        .await
+        .expect("sess")
+        .expect("exists");
+    assert_session_has_no_proxy(&s1.state_json);
 
     // Step 2: Total
     assert!(
@@ -474,6 +499,12 @@ async fn newplan_full_guided_flow_deletes_proxy_never_leaks_digits_and_posts_joi
             .await
             .expect("step total")
     );
+    let s2 = repo
+        .get_setup_session(&key, NOW_ISO)
+        .await
+        .expect("sess")
+        .expect("exists");
+    assert_session_has_no_proxy(&s2.state_json);
 
     // Step 3: Cadence (inline callback)
     let cad_query = callback_query(
@@ -489,6 +520,12 @@ async fn newplan_full_guided_flow_deletes_proxy_never_leaks_digits_and_posts_joi
     handle_setup_callback(&ctx, &cad_query, "cad", "monthly")
         .await
         .expect("step cadence");
+    let s3 = repo
+        .get_setup_session(&key, NOW_ISO)
+        .await
+        .expect("sess")
+        .expect("exists");
+    assert_session_has_no_proxy(&s3.state_json);
 
     // Step 4: AnchorDay
     assert!(
@@ -496,8 +533,66 @@ async fn newplan_full_guided_flow_deletes_proxy_never_leaks_digits_and_posts_joi
             .await
             .expect("step anchor day")
     );
+    let s4 = repo
+        .get_setup_session(&key, NOW_ISO)
+        .await
+        .expect("sess")
+        .expect("exists");
+    assert_session_has_no_proxy(&s4.state_json);
 
-    // Step 5: Proxy (must immediately delete_message on message_id=14!)
+    // Step 5: HostSeat
+    let seat_query = callback_query(
+        "cb-2",
+        host.clone(),
+        chat_id,
+        104,
+        &CallbackAction::Setup {
+            key: "seat".to_string(),
+            value: "yes".to_string(),
+        },
+    );
+    handle_setup_callback(&ctx, &seat_query, "seat", "yes")
+        .await
+        .expect("step host seat");
+    let s5 = repo
+        .get_setup_session(&key, NOW_ISO)
+        .await
+        .expect("sess")
+        .expect("exists");
+    assert_session_has_no_proxy(&s5.state_json);
+
+    // Step 6: Rounding
+    let rnd_query = callback_query(
+        "cb-3",
+        host.clone(),
+        chat_id,
+        105,
+        &CallbackAction::Setup {
+            key: "rnd".to_string(),
+            value: "ceil".to_string(),
+        },
+    );
+    handle_setup_callback(&ctx, &rnd_query, "rnd", "ceil")
+        .await
+        .expect("step rounding");
+    let s6 = repo
+        .get_setup_session(&key, NOW_ISO)
+        .await
+        .expect("sess")
+        .expect("exists");
+    assert_session_has_no_proxy(&s6.state_json);
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let prompt = msgs.last().expect("proxy prompt");
+        assert!(prompt.text.contains("New Plan (7/7)"));
+        assert!(matches!(
+            prompt.reply_markup,
+            Some(ReplyMarkup::ForceReply(ref fr)) if fr.force_reply && fr.selective
+        ));
+    }
+
+    // Step 7: Proxy (final step — must immediately delete_message on message_id=14,
+    // encrypt directly into plans, enroll host, delete setup session, and post join card!)
     assert!(
         handle_setup_text_reply(&ctx, &group_msg(chat_id, 14, host.clone(), raw_phone, None))
             .await
@@ -508,38 +603,7 @@ async fn newplan_full_guided_flow_deletes_proxy_never_leaks_digits_and_posts_joi
         assert_eq!(deleted.as_slice(), &[("-100555".to_string(), 14)]);
     }
 
-    // Step 6: HostSeat
-    let seat_query = callback_query(
-        "cb-2",
-        host.clone(),
-        chat_id,
-        105,
-        &CallbackAction::Setup {
-            key: "seat".to_string(),
-            value: "yes".to_string(),
-        },
-    );
-    handle_setup_callback(&ctx, &seat_query, "seat", "yes")
-        .await
-        .expect("step host seat");
-
-    // Step 7: Rounding -> creates plan & posts setup card
-    let rnd_query = callback_query(
-        "cb-3",
-        host.clone(),
-        chat_id,
-        106,
-        &CallbackAction::Setup {
-            key: "rnd".to_string(),
-            value: "ceil".to_string(),
-        },
-    );
-    handle_setup_callback(&ctx, &rnd_query, "rnd", "ceil")
-        .await
-        .expect("step rounding");
-
     // Session must be deleted after completion.
-    let key = setup_session_key(chat_id, host.id);
     assert!(
         repo.get_setup_session(&key, NOW_ISO)
             .await
@@ -547,7 +611,7 @@ async fn newplan_full_guided_flow_deletes_proxy_never_leaks_digits_and_posts_joi
             .is_none()
     );
 
-    // Plan persisted with encrypted proxy & host enrolled.
+    // Plan persisted with encrypted proxy, default reminder days [3, 7, 14], & host enrolled.
     let plans = repo
         .list_plans_by_chat("-100555", false)
         .await
@@ -560,6 +624,7 @@ async fn newplan_full_guided_flow_deletes_proxy_never_leaks_digits_and_posts_joi
     assert_eq!(created.plan.anchor_day, 15);
     assert!(created.plan.host_participates);
     assert_eq!(created.plan.rounding_mode, RoundingMode::HostSafeCeil);
+    assert_eq!(created.plan.reminder_days, vec![3, 7, 14]);
     assert_eq!(created.paynow_proxy_mask, "+65 **** 5432");
 
     let decrypted = repo
@@ -658,6 +723,32 @@ async fn newplan_delete_failure_in_group_warns_host_without_leaking_proxy() {
     handle_setup_text_reply(&ctx, &group_msg(chat_id, 4, host.clone(), "5", None))
         .await
         .expect("anchor");
+    let seat_q = callback_query(
+        "cb-s",
+        host.clone(),
+        chat_id,
+        104,
+        &CallbackAction::Setup {
+            key: "seat".to_string(),
+            value: "yes".to_string(),
+        },
+    );
+    handle_setup_callback(&ctx, &seat_q, "seat", "yes")
+        .await
+        .expect("seat");
+    let rnd_q = callback_query(
+        "cb-r",
+        host.clone(),
+        chat_id,
+        105,
+        &CallbackAction::Setup {
+            key: "rnd".to_string(),
+            value: "ceil".to_string(),
+        },
+    );
+    handle_setup_callback(&ctx, &rnd_q, "rnd", "ceil")
+        .await
+        .expect("rnd");
     handle_setup_text_reply(&ctx, &group_msg(chat_id, 5, host.clone(), raw_phone, None))
         .await
         .expect("proxy should succeed even if delete fails");
@@ -675,6 +766,102 @@ async fn newplan_delete_failure_in_group_warns_host_without_leaking_proxy() {
         "expected manual deletion reminder when delete_message fails: {last}"
     );
     assert!(!api.all_outbound_text().contains(raw_phone));
+}
+
+#[tokio::test]
+async fn newplan_abandoned_or_invalid_proxy_never_persists_raw_proxy_in_session() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let chat_id = -100778;
+    let host = user(502, "Host", None);
+    let key = setup_session_key(chat_id, host.id);
+
+    handle_command(&ctx, &group_msg(chat_id, 1, host.clone(), "/newplan", None))
+        .await
+        .expect("start");
+    handle_setup_text_reply(&ctx, &group_msg(chat_id, 2, host.clone(), "iCloud+", None))
+        .await
+        .expect("name");
+    handle_setup_text_reply(&ctx, &group_msg(chat_id, 3, host.clone(), "13.98", None))
+        .await
+        .expect("total");
+    let cad_q = callback_query(
+        "cb-c2",
+        host.clone(),
+        chat_id,
+        102,
+        &CallbackAction::Setup {
+            key: "cad".to_string(),
+            value: "monthly".to_string(),
+        },
+    );
+    handle_setup_callback(&ctx, &cad_q, "cad", "monthly")
+        .await
+        .expect("cad");
+    handle_setup_text_reply(&ctx, &group_msg(chat_id, 4, host.clone(), "8", None))
+        .await
+        .expect("anchor");
+    let seat_q = callback_query(
+        "cb-s2",
+        host.clone(),
+        chat_id,
+        104,
+        &CallbackAction::Setup {
+            key: "seat".to_string(),
+            value: "no".to_string(),
+        },
+    );
+    handle_setup_callback(&ctx, &seat_q, "seat", "no")
+        .await
+        .expect("seat");
+    let rnd_q = callback_query(
+        "cb-r2",
+        host.clone(),
+        chat_id,
+        105,
+        &CallbackAction::Setup {
+            key: "rnd".to_string(),
+            value: "fair".to_string(),
+        },
+    );
+    handle_setup_callback(&ctx, &rnd_q, "rnd", "fair")
+        .await
+        .expect("rnd");
+
+    // Submit invalid proxy string in step 7 -> must delete message and not persist input.
+    let bad_input = "12345678";
+    handle_setup_text_reply(&ctx, &group_msg(chat_id, 5, host.clone(), bad_input, None))
+        .await
+        .expect("invalid proxy");
+    assert_eq!(
+        api.deleted_messages.lock().expect("lock").as_slice(),
+        &[(chat_id.to_string(), 5)]
+    );
+
+    let session = repo
+        .get_setup_session(&key, NOW_ISO)
+        .await
+        .expect("sess")
+        .expect("still active");
+    assert!(!session.state_json.contains(bad_input));
+    assert!(!session.state_json.contains("proxy_value"));
+    assert!(!session.state_json.contains("proxy_mask"));
+    assert!(
+        repo.list_plans_by_chat(&chat_id.to_string(), true)
+            .await
+            .expect("plans")
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -1266,4 +1453,252 @@ async fn archived_plan_rejects_stale_edit_callbacks_and_price_replies() {
             .expect("no new session")
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn resume_paused_plan_advances_stale_next_bill_date() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX, // 2026-04-01 SGT
+        now_iso: NOW_ISO,
+    };
+
+    let chat_id = -101002;
+    let host = user(810, "Host", Some("host810"));
+    let proxy = PayNowProxy::parse("94567890").expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-stale".to_string(),
+        chat_id: chat_id.to_string(),
+        name: "OneDrive".to_string(),
+        host_user_id: "810".to_string(),
+        proxy,
+        total_cents: 1499,
+        cadence: Cadence::Monthly,
+        anchor_day: 15,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        reminder_days: vec![3, 7, 14],
+        next_bill_date: CivilDate::new(2026, 1, 15).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create plan");
+    repo.update_plan(
+        "pln-stale",
+        &PlanPatch {
+            status: Some(PlanStatus::Paused),
+            ..PlanPatch::default()
+        },
+        NOW_ISO,
+    )
+    .await
+    .expect("pause plan");
+
+    let resume_q = callback_query(
+        "cb-resume-stale",
+        host,
+        chat_id,
+        130,
+        &CallbackAction::Edit {
+            plan_id: "pln-stale".to_string(),
+            field: "resume".to_string(),
+        },
+    );
+    handle_edit_callback(&ctx, &resume_q, "pln-stale", "resume")
+        .await
+        .expect("resume stale plan");
+
+    let resumed = repo
+        .get_plan("pln-stale")
+        .await
+        .expect("get")
+        .expect("plan");
+    assert_eq!(resumed.plan.status, PlanStatus::Active);
+    assert_eq!(
+        resumed.plan.next_bill_date,
+        CivilDate::new(2026, 4, 15).expect("date")
+    );
+    assert!(resumed.plan.next_bill_date >= ctx.today_sgt());
+
+    let edited = api
+        .edited_messages
+        .lock()
+        .expect("lock")
+        .last()
+        .expect("edited msg")
+        .text
+        .clone();
+    assert!(
+        edited.contains("2026-04-15"),
+        "expected upcoming bill date in resume message, got: {edited}"
+    );
+}
+
+#[tokio::test]
+async fn snooze_command_includes_paused_plans_and_skips_archived() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let chat_id = -101003;
+    let member = user(820, "Alice", Some("alice820"));
+
+    for (id, status) in [
+        ("pln-snz-active", PlanStatus::Active),
+        ("pln-snz-paused", PlanStatus::Paused),
+        ("pln-snz-arch", PlanStatus::Archived),
+    ] {
+        let proxy = PayNowProxy::parse("95678901").expect("proxy");
+        repo.create_plan(&CreatePlanInput {
+            id: id.to_string(),
+            chat_id: chat_id.to_string(),
+            name: id.to_string(),
+            host_user_id: "821".to_string(),
+            proxy,
+            total_cents: 1200,
+            cadence: Cadence::Monthly,
+            anchor_day: 10,
+            rounding_mode: RoundingMode::HostSafeCeil,
+            host_participates: true,
+            reminder_days: vec![3, 7, 14],
+            next_bill_date: CivilDate::new(2026, 4, 10).expect("date"),
+            now_iso: NOW_ISO.to_string(),
+        })
+        .await
+        .expect("create plan");
+        repo.upsert_plan_member(id, "820", MemberStatus::Active, NOW_ISO)
+            .await
+            .expect("add member");
+        if status != PlanStatus::Active {
+            repo.update_plan(
+                id,
+                &PlanPatch {
+                    status: Some(status),
+                    ..PlanPatch::default()
+                },
+                NOW_ISO,
+            )
+            .await
+            .expect("update status");
+        }
+    }
+
+    handle_command(&ctx, &group_msg(chat_id, 60, member, "/snooze", None))
+        .await
+        .expect("snooze");
+
+    let expected = Some(ctx.today_sgt().add_days(2).expect("add days"));
+    for id in ["pln-snz-active", "pln-snz-paused"] {
+        let m = repo.list_plan_members(id).await.expect("members");
+        assert_eq!(m[0].snoozed_until_sgt, expected, "expected snooze on {id}");
+    }
+    let arch_members = repo
+        .list_plan_members("pln-snz-arch")
+        .await
+        .expect("arch members");
+    assert_eq!(arch_members[0].snoozed_until_sgt, None);
+
+    let text = api
+        .sent_messages
+        .lock()
+        .expect("lock")
+        .last()
+        .expect("msg")
+        .text
+        .clone();
+    assert!(
+        text.contains("2 plan(s)"),
+        "expected 2 snoozed plans, got: {text}"
+    );
+}
+
+#[tokio::test]
+async fn start_qr_deeplink_returns_friendly_message_when_proxy_redacted() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    repo.upsert_user("830", "Host", None, Some(false), None, NOW_ISO)
+        .await
+        .expect("upsert host");
+    let proxy = PayNowProxy::parse("96789012").expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-red-dm".to_string(),
+        chat_id: "-101004".to_string(),
+        name: "Redacted Plan".to_string(),
+        host_user_id: "830".to_string(),
+        proxy,
+        total_cents: 1000,
+        cadence: Cadence::Monthly,
+        anchor_day: 5,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        reminder_days: vec![3, 7, 14],
+        next_bill_date: CivilDate::new(2026, 4, 5).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create plan");
+    repo.append_ledger_entry(&LedgerEntry {
+        id: "led-red-dm".to_string(),
+        plan_id: "pln-red-dm".to_string(),
+        cycle_id: None,
+        member_user_id: "831".to_string(),
+        kind: LedgerEntryKind::Debit,
+        amount_cents: 500,
+        note: Some("2026-04".to_string()),
+        actor_user_id: "830".to_string(),
+        created_at: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("debit");
+    repo.update_plan(
+        "pln-red-dm",
+        &PlanPatch {
+            status: Some(PlanStatus::Archived),
+            ..PlanPatch::default()
+        },
+        NOW_ISO,
+    )
+    .await
+    .expect("archive");
+    repo.forget_user("830", NOW_ISO).await.expect("forget host");
+
+    let member = user(831, "Bob", Some("bob831"));
+    handle_command(&ctx, &dm_msg(70, member, "/start qr_pln-red-dm"))
+        .await
+        .expect("redacted qr deeplink should return Ok");
+
+    assert!(api.sent_photos.lock().expect("lock").is_empty());
+    let text = api
+        .sent_messages
+        .lock()
+        .expect("lock")
+        .last()
+        .expect("msg")
+        .text
+        .clone();
+    assert_eq!(text, "This plan's PayNow details have been redacted.");
 }

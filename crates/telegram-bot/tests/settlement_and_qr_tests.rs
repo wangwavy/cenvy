@@ -2,13 +2,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ledger_core::{
-    Cadence, CivilDate, ClaimStatus, LedgerEntry, LedgerEntryKind, MemberStatus, RoundingMode,
-    compute_member_balances,
+    Cadence, CivilDate, ClaimStatus, LedgerEntry, LedgerEntryKind, MemberStatus, PlanStatus,
+    RoundingMode, compute_member_balances,
 };
 use paynow_qr::PayNowProxy;
 use storage::{
-    CenvyRepository, CreatePlanInput, ProxyCipher, SqlExecutor, SqlRow, SqlStatement, SqlValue,
-    SqliteExecutor, StorageError, run_migrations,
+    CenvyRepository, CreatePlanInput, PlanPatch, ProxyCipher, SqlExecutor, SqlRow, SqlStatement,
+    SqlValue, SqliteExecutor, StorageError, run_migrations,
 };
 use telegram_bot::{
     AnswerCallbackQueryRequest, BotContext, BotError, CallbackAction, EditMessageTextRequest,
@@ -1347,5 +1347,166 @@ async fn callback_query_is_answered_once_even_when_send_message_or_storage_fails
     assert_eq!(
         answers2[0].text.as_deref(),
         Some("Something went wrong. Please try again.")
+    );
+}
+
+#[tokio::test]
+async fn paid_rolls_back_pending_claim_on_send_message_failure_and_allows_retry() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    api.fail_send_message.store(true, Ordering::Relaxed);
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    seed_plan(&repo, "pln-1", 10).await;
+    add_debit(&repo, "led-d1", "pln-1", 20, 350).await;
+
+    let alice = user(20, "Alice", Some("alice"));
+    let paid_cq = TelegramCallbackQuery {
+        id: "cq-paid-rollback".to_string(),
+        from: alice.clone(),
+        message: Some(group_msg(GROUP_CHAT_ID, 140, alice.clone(), "card")),
+        data: Some(
+            encode_callback(&CallbackAction::Paid {
+                plan_id: "pln-1".to_string(),
+            })
+            .expect("encode"),
+        ),
+    };
+
+    let err = handle_callback_query(&paid_cq, &ctx)
+        .await
+        .expect_err("first send_message failure should propagate");
+    assert!(matches!(err, BotError::Telegram(_)));
+
+    // Pending claim must have been rolled back (cancelled) so member is not wedged.
+    assert!(
+        repo.list_pending_claims("pln-1")
+            .await
+            .expect("pending")
+            .is_empty()
+    );
+    let first_claim = repo
+        .get_claim("clm-1")
+        .await
+        .expect("get")
+        .expect("claim exists");
+    assert_eq!(first_claim.status, ClaimStatus::Cancelled);
+
+    // Retry once Telegram recovers -> succeeds cleanly!
+    api.clear_records();
+    api.fail_send_message.store(false, Ordering::Relaxed);
+    let retry_cq = TelegramCallbackQuery {
+        id: "cq-paid-retry".to_string(),
+        from: alice.clone(),
+        message: Some(group_msg(GROUP_CHAT_ID, 140, alice, "card")),
+        data: Some(
+            encode_callback(&CallbackAction::Paid {
+                plan_id: "pln-1".to_string(),
+            })
+            .expect("encode"),
+        ),
+    };
+    handle_callback_query(&retry_cq, &ctx)
+        .await
+        .expect("retry paid should succeed");
+
+    let pending = repo.list_pending_claims("pln-1").await.expect("pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].status, ClaimStatus::Pending);
+    assert_eq!(api.sent_messages.lock().expect("lock").len(), 1);
+    let answers = api.answered_callbacks.lock().expect("lock");
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].callback_query_id, "cq-paid-retry");
+    assert_eq!(answers[0].show_alert, Some(false));
+}
+
+#[tokio::test]
+async fn router_answers_callback_query_when_upsert_sender_fails() {
+    let failing_repo =
+        CenvyRepository::new(FailingSqlExecutor, ProxyCipher::from_raw_key(&[0x42u8; 32]));
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &failing_repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX_SECS,
+        now_iso: NOW_ISO,
+    };
+
+    let alice = user(20, "Alice", Some("alice"));
+    let update = callback_update(
+        150,
+        "cq-upsert-fail",
+        alice,
+        GROUP_CHAT_ID,
+        150,
+        &CallbackAction::Qr {
+            plan_id: "pln-1".to_string(),
+        },
+    );
+
+    let err = handle_telegram_update(&update, &ctx)
+        .await
+        .expect_err("upsert_sender storage error should propagate");
+    assert!(matches!(err, BotError::Storage(_)));
+
+    let answers = api.answered_callbacks.lock().expect("lock");
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].callback_query_id, "cq-upsert-fail");
+    assert_eq!(answers[0].show_alert, Some(true));
+    assert_eq!(
+        answers[0].text.as_deref(),
+        Some("Something went wrong. Please try again.")
+    );
+}
+
+#[tokio::test]
+async fn qr_callback_returns_friendly_alert_when_proxy_redacted() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    seed_plan(&repo, "pln-red-cb", 10).await;
+    add_debit(&repo, "led-red-cb", "pln-red-cb", 20, 350).await;
+    repo.update_plan(
+        "pln-red-cb",
+        &PlanPatch {
+            status: Some(PlanStatus::Archived),
+            ..PlanPatch::default()
+        },
+        NOW_ISO,
+    )
+    .await
+    .expect("archive");
+    repo.forget_user("10", NOW_ISO).await.expect("forget host");
+
+    let alice = user(20, "Alice", Some("alice"));
+    let update = callback_update(
+        160,
+        "cq-qr-redacted",
+        alice,
+        GROUP_CHAT_ID,
+        160,
+        &CallbackAction::Qr {
+            plan_id: "pln-red-cb".to_string(),
+        },
+    );
+
+    handle_telegram_update(&update, &ctx)
+        .await
+        .expect("redacted qr callback should return Ok");
+
+    assert!(api.sent_photos.lock().expect("lock").is_empty());
+    let answers = api.answered_callbacks.lock().expect("lock");
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].callback_query_id, "cq-qr-redacted");
+    assert_eq!(answers[0].show_alert, Some(true));
+    assert_eq!(
+        answers[0].text.as_deref(),
+        Some("This plan's PayNow details have been redacted.")
     );
 }

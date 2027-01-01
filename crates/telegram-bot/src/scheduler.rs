@@ -108,6 +108,10 @@ async fn enqueue_due_cycles<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
             |_| ctx.ids.next_id("led"),
         )?;
 
+        if debits.is_empty() {
+            continue;
+        }
+
         let created = ctx
             .repo
             .record_cycle_with_debits(&RecordCycleInput {

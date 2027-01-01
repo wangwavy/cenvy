@@ -1,5 +1,3 @@
-use std::fmt;
-
 use ledger_core::{
     Cadence, CivilDate, MemberStatus, PlanStatus, RoundingMode, advance_cycle_date, days_in_month,
 };
@@ -22,7 +20,7 @@ pub const SETUP_SESSION_TTL_SECS: i64 = 900;
 const FLOW_NEWPLAN: &str = "newplan";
 const FLOW_EDITPLAN: &str = "editplan";
 const MAX_PLAN_NAME_CHARS: usize = 80;
-const DEFAULT_REMINDER_DAYS: [u16; 3] = [3, 7, 10];
+const DEFAULT_REMINDER_DAYS: [u16; 3] = [3, 7, 14];
 
 /// Returns the canonical `setup_sessions` key `"{chat_id}:{user_id}"`.
 pub fn setup_session_key(chat_id: i64, user_id: i64) -> String {
@@ -35,39 +33,20 @@ enum NewPlanStep {
     Total,
     Cadence,
     AnchorDay,
-    Proxy,
     HostSeat,
     Rounding,
+    Proxy,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct NewPlanSession {
     step: NewPlanStep,
     name: Option<String>,
     total_cents: Option<u64>,
     cadence: Option<String>,
     anchor_day: Option<u8>,
-    proxy_value: Option<String>,
-    proxy_mask: Option<String>,
     host_participates: Option<bool>,
-}
-
-impl fmt::Debug for NewPlanSession {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NewPlanSession")
-            .field("step", &self.step)
-            .field("name", &self.name)
-            .field("total_cents", &self.total_cents)
-            .field("cadence", &self.cadence)
-            .field("anchor_day", &self.anchor_day)
-            .field(
-                "proxy_value",
-                &self.proxy_value.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("proxy_mask", &self.proxy_mask)
-            .field("host_participates", &self.host_participates)
-            .finish()
-    }
+    rounding_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,9 +82,8 @@ pub async fn start_new_plan_flow<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
         total_cents: None,
         cadence: None,
         anchor_day: None,
-        proxy_value: None,
-        proxy_mask: None,
         host_participates: None,
+        rounding_mode: None,
     };
 
     let key = setup_session_key(msg.chat.id, from.id);
@@ -272,18 +250,18 @@ async fn handle_newplan_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerator
             };
 
             state.anchor_day = Some(day);
-            state.step = NewPlanStep::Proxy;
+            state.step = NewPlanStep::HostSeat;
             save_newplan_session(ctx, session_key, &state).await?;
 
             ctx.api
                 .send_message(SendMessageRequest {
                     chat_id: Some(chat_id_str),
                     text: format!(
-                        "<b>New Plan (5/7)</b>\nBilling day: <b>Day {day}</b>\nReply with your PayNow SG mobile number (e.g., <code>91234567</code>) or UEN. Cenvy will delete your message immediately and store it encrypted."
+                        "<b>New Plan (5/7)</b>\nBilling day: <b>Day {day}</b>\nDoes the host share a seat in the split?"
                     ),
                     parse_mode: Some("HTML"),
                     reply_to_message_id: Some(msg.message_id),
-                    reply_markup: Some(force_reply()),
+                    reply_markup: Some(ReplyMarkup::InlineKeyboard(host_seat_keyboard())),
                     ephemeral: None,
                 })
                 .await?;
@@ -320,22 +298,124 @@ async fn handle_newplan_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerator
                 return Ok(true);
             };
 
-            let mask = proxy.mask();
-            state.proxy_value = Some(proxy.value().to_owned());
-            state.proxy_mask = Some(mask.clone());
-            state.step = NewPlanStep::HostSeat;
-            save_newplan_session(ctx, session_key, &state).await?;
+            let (
+                Some(name),
+                Some(total_cents),
+                Some(cadence_str),
+                Some(anchor_day),
+                Some(host_participates),
+                Some(rounding_str),
+            ) = (
+                state.name,
+                state.total_cents,
+                state.cadence,
+                state.anchor_day,
+                state.host_participates,
+                state.rounding_mode,
+            )
+            else {
+                ctx.repo.delete_setup_session(session_key).await?;
+                ctx.api
+                    .send_message(SendMessageRequest {
+                        chat_id: Some(chat_id_str),
+                        text: format!(
+                            "Setup data was incomplete. Please run /newplan again.{manual_delete_note}"
+                        ),
+                        parse_mode: Some("HTML"),
+                        reply_to_message_id: None,
+                        reply_markup: None,
+                        ephemeral: None,
+                    })
+                    .await?;
+                return Ok(true);
+            };
+
+            let Some(cadence) = parse_cadence_value(&cadence_str) else {
+                ctx.repo.delete_setup_session(session_key).await?;
+                ctx.api
+                    .send_message(SendMessageRequest {
+                        chat_id: Some(chat_id_str),
+                        text: format!(
+                            "Invalid cadence in setup session. Please run /newplan again.{manual_delete_note}"
+                        ),
+                        parse_mode: Some("HTML"),
+                        reply_to_message_id: None,
+                        reply_markup: None,
+                        ephemeral: None,
+                    })
+                    .await?;
+                return Ok(true);
+            };
+
+            let Some(rounding_mode) = parse_rounding_value(&rounding_str) else {
+                ctx.repo.delete_setup_session(session_key).await?;
+                ctx.api
+                    .send_message(SendMessageRequest {
+                        chat_id: Some(chat_id_str),
+                        text: format!(
+                            "Invalid rounding mode in setup session. Please run /newplan again.{manual_delete_note}"
+                        ),
+                        parse_mode: Some("HTML"),
+                        reply_to_message_id: None,
+                        reply_markup: None,
+                        ephemeral: None,
+                    })
+                    .await?;
+                return Ok(true);
+            };
+
+            let next_bill_date = initial_next_bill_date(ctx.today_sgt(), anchor_day)?;
+            let plan_id = ctx.ids.next_id("pln");
+            let host_user_id = user_id.to_string();
+
+            ctx.repo
+                .upsert_user(
+                    &host_user_id,
+                    display_name,
+                    msg.from.as_ref().and_then(|u| u.username.as_deref()),
+                    None,
+                    None,
+                    ctx.now_iso,
+                )
+                .await?;
+
+            let created = ctx
+                .repo
+                .create_plan(&CreatePlanInput {
+                    id: plan_id.clone(),
+                    chat_id: chat_id_str.clone(),
+                    name,
+                    host_user_id: host_user_id.clone(),
+                    proxy,
+                    total_cents,
+                    cadence,
+                    anchor_day,
+                    rounding_mode,
+                    host_participates,
+                    reminder_days: DEFAULT_REMINDER_DAYS.to_vec(),
+                    next_bill_date,
+                    now_iso: ctx.now_iso.to_owned(),
+                })
+                .await?;
+
+            if host_participates {
+                ctx.repo
+                    .upsert_plan_member(&plan_id, &host_user_id, MemberStatus::Active, ctx.now_iso)
+                    .await?;
+            }
+
+            ctx.repo.delete_setup_session(session_key).await?;
+
+            let card_text = format!("{}{manual_delete_note}", format_new_plan_card(&created));
+            let card_kb = new_plan_card_keyboard(&created.plan.id, msg.chat.id, ctx.bot_username);
 
             ctx.api
                 .send_message(SendMessageRequest {
                     chat_id: Some(chat_id_str),
-                    text: format!(
-                        "<b>New Plan (6/7)</b>\nPayNow saved as <code>{}</code>.{manual_delete_note}\nDoes the host share a seat in the split?",
-                        escape_html(&mask)
-                    ),
+                    text: card_text,
                     parse_mode: Some("HTML"),
                     reply_to_message_id: None,
-                    reply_markup: Some(ReplyMarkup::InlineKeyboard(host_seat_keyboard())),
+                    reply_markup: Some(ReplyMarkup::InlineKeyboard(card_kb)),
                     ephemeral: None,
                 })
                 .await?;
@@ -561,7 +641,7 @@ pub async fn handle_setup_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerato
                 .send_message(SendMessageRequest {
                     chat_id: Some(chat_id_str),
                     text: format!(
-                        "<b>New Plan (7/7)</b>\nSeat mode: <b>{seat_label}</b>\nChoose how fractional cents are rounded:"
+                        "<b>New Plan (6/7)</b>\nSeat mode: <b>{seat_label}</b>\nChoose how fractional cents are rounded:"
                     ),
                     parse_mode: Some("HTML"),
                     reply_to_message_id: None,
@@ -571,108 +651,31 @@ pub async fn handle_setup_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerato
                 .await?;
         }
         ("rnd", NewPlanStep::Rounding) => {
-            let rounding_mode = match value {
-                "ceil" => RoundingMode::HostSafeCeil,
-                "fair" => RoundingMode::FairRotation,
-                _ => {
-                    answer_callback(ctx, &query.id, "Invalid rounding mode.", true).await?;
-                    return Ok(());
-                }
-            };
-
-            let (
-                Some(name),
-                Some(total_cents),
-                Some(cadence_str),
-                Some(anchor_day),
-                Some(proxy_value),
-                Some(host_participates),
-            ) = (
-                state.name,
-                state.total_cents,
-                state.cadence,
-                state.anchor_day,
-                state.proxy_value,
-                state.host_participates,
-            )
-            else {
-                ctx.repo.delete_setup_session(&sess_key).await?;
-                answer_callback(
-                    ctx,
-                    &query.id,
-                    "Setup data was incomplete. Please run /newplan again.",
-                    true,
-                )
-                .await?;
+            let Some(rounding_mode) = parse_rounding_value(value) else {
+                answer_callback(ctx, &query.id, "Invalid rounding mode.", true).await?;
                 return Ok(());
             };
 
-            let Some(cadence) = parse_cadence_value(&cadence_str) else {
-                ctx.repo.delete_setup_session(&sess_key).await?;
-                answer_callback(
-                    ctx,
-                    &query.id,
-                    "Invalid cadence in setup session. Please run /newplan again.",
-                    true,
-                )
-                .await?;
-                return Ok(());
+            state.rounding_mode = Some(value.to_owned());
+            state.step = NewPlanStep::Proxy;
+            save_newplan_session(ctx, &sess_key, &state).await?;
+
+            let rounding_label = match rounding_mode {
+                RoundingMode::HostSafeCeil => "Host-safe round up",
+                RoundingMode::FairRotation => "Fair rotation",
             };
+            answer_callback(ctx, &query.id, rounding_label, false).await?;
 
-            let proxy = PayNowProxy::parse(&proxy_value)?;
-            let next_bill_date = initial_next_bill_date(ctx.today_sgt(), anchor_day)?;
-            let plan_id = ctx.ids.next_id("pln");
-            let host_user_id = query.from.id.to_string();
-
-            ctx.repo
-                .upsert_user(
-                    &host_user_id,
-                    &query.from.display_name(),
-                    query.from.username.as_deref(),
-                    None,
-                    None,
-                    ctx.now_iso,
-                )
-                .await?;
-
-            let created = ctx
-                .repo
-                .create_plan(&CreatePlanInput {
-                    id: plan_id.clone(),
-                    chat_id: chat_id_str.clone(),
-                    name,
-                    host_user_id: host_user_id.clone(),
-                    proxy,
-                    total_cents,
-                    cadence,
-                    anchor_day,
-                    rounding_mode,
-                    host_participates,
-                    reminder_days: DEFAULT_REMINDER_DAYS.to_vec(),
-                    next_bill_date,
-                    now_iso: ctx.now_iso.to_owned(),
-                })
-                .await?;
-
-            if host_participates {
-                ctx.repo
-                    .upsert_plan_member(&plan_id, &host_user_id, MemberStatus::Active, ctx.now_iso)
-                    .await?;
-            }
-
-            ctx.repo.delete_setup_session(&sess_key).await?;
-            answer_callback(ctx, &query.id, "Plan created!", false).await?;
-
-            let card_text = format_new_plan_card(&created);
-            let card_kb = new_plan_card_keyboard(&created.plan.id, chat_id, ctx.bot_username);
-
+            let mention = user_mention(query.from.id, &query.from.display_name());
             ctx.api
                 .send_message(SendMessageRequest {
                     chat_id: Some(chat_id_str),
-                    text: card_text,
+                    text: format!(
+                        "<b>New Plan (7/7)</b>\nRounding: <b>{rounding_label}</b>\n{mention}, reply with your PayNow SG mobile number (e.g., <code>91234567</code>) or UEN. Cenvy will delete your message immediately and store it encrypted."
+                    ),
                     parse_mode: Some("HTML"),
                     reply_to_message_id: None,
-                    reply_markup: Some(ReplyMarkup::InlineKeyboard(card_kb)),
+                    reply_markup: Some(force_reply()),
                     ephemeral: None,
                 })
                 .await?;
@@ -786,11 +789,22 @@ pub async fn handle_edit_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator
             edit_or_send(ctx, &chat_id_str, msg.message_id, text, Some(kb)).await?;
         }
         "resume" => {
+            let today = ctx.today_sgt();
+            let mut next_bill_date = plan_record.plan.next_bill_date;
+            while next_bill_date < today {
+                next_bill_date = advance_cycle_date(
+                    plan_record.plan.anchor_day,
+                    next_bill_date,
+                    plan_record.plan.cadence,
+                )?;
+            }
+
             ctx.repo
                 .update_plan(
                     plan_id,
                     &PlanPatch {
                         status: Some(PlanStatus::Active),
+                        next_bill_date: Some(next_bill_date),
                         ..PlanPatch::default()
                     },
                     ctx.now_iso,
@@ -800,8 +814,9 @@ pub async fn handle_edit_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator
 
             let mut updated = plan_record;
             updated.plan.status = PlanStatus::Active;
+            updated.plan.next_bill_date = next_bill_date;
             let text = format!(
-                "▶️ Plan <b>{}</b> is active again.",
+                "▶️ Plan <b>{}</b> is active again. Next bill date: <code>{next_bill_date}</code>.",
                 escape_html(&updated.plan.name)
             );
             let kb = build_edit_plan_keyboard(&[updated]);
@@ -1132,6 +1147,14 @@ fn initial_next_bill_date(today_sgt: CivilDate, anchor_day: u8) -> Result<CivilD
             this_month,
             Cadence::Monthly,
         )?)
+    }
+}
+
+fn parse_rounding_value(value: &str) -> Option<RoundingMode> {
+    match value {
+        "ceil" => Some(RoundingMode::HostSafeCeil),
+        "fair" => Some(RoundingMode::FairRotation),
+        _ => None,
     }
 }
 

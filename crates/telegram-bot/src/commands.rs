@@ -229,6 +229,18 @@ async fn handle_start_qr_deeplink<E: SqlExecutor, A: TelegramApi, I: IdGenerator
         return Ok(());
     };
 
+    if plan_record.paynow_proxy_mask == "REDACTED" {
+        send_html(
+            ctx,
+            dm_chat_id,
+            "This plan's PayNow details have been redacted.",
+            None,
+            None,
+        )
+        .await?;
+        return Ok(());
+    }
+
     let Some(proxy) = ctx.repo.get_decrypted_plan_proxy(plan_id).await? else {
         send_html(
             ctx,
@@ -765,7 +777,7 @@ async fn handle_snooze<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
 
     for rec in plans
         .into_iter()
-        .filter(|p| p.plan.status == PlanStatus::Active)
+        .filter(|p| p.plan.status != PlanStatus::Archived)
     {
         let members = ctx.repo.list_plan_members(&rec.plan.id).await?;
         let is_active_member = members
@@ -783,7 +795,7 @@ async fn handle_snooze<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         send_html(
             ctx,
             &chat_id_str,
-            "You are not an active member of any active plans in this chat.",
+            "You are not an active member of any active or paused plans in this chat.",
             Some(msg.message_id),
             None,
         )
@@ -793,7 +805,7 @@ async fn handle_snooze<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
             ctx,
             &chat_id_str,
             &format!(
-                "😴 Reminders snoozed for 48 hours (until <code>{snoozed_until}</code> SGT) across {snoozed_count} active plan(s)."
+                "😴 Reminders snoozed for 48 hours (until <code>{snoozed_until}</code> SGT) across {snoozed_count} plan(s)."
             ),
             Some(msg.message_id),
             None,
