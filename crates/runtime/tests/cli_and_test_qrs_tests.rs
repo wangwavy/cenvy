@@ -395,6 +395,47 @@ fn cenvy_cli_explicit_missing_env_fails_and_minimal_commands_skip_proxy_key() {
 }
 
 #[test]
+fn cenvy_cli_rejects_invalid_timeout_cron_secs_and_never_echoes_unknown_args() {
+    let bin = env!("CARGO_BIN_EXE_cenvy");
+
+    let bad_timeout = Command::new(bin)
+        .args(["poll", "--timeout", "99"])
+        .output()
+        .expect("run poll --timeout 99");
+    assert!(!bad_timeout.status.success());
+    assert!(String::from_utf8_lossy(&bad_timeout.stderr).contains("--timeout"));
+
+    for subcmd in ["serve", "poll"] {
+        let bad_cron = Command::new(bin)
+            .args([subcmd, "--cron-secs", "5"])
+            .output()
+            .expect("run invalid --cron-secs");
+        assert!(!bad_cron.status.success());
+        assert!(String::from_utf8_lossy(&bad_cron.stderr).contains("--cron-secs"));
+    }
+
+    let secret_like = "SUPER_SECRET_PASTED_TOKEN_XYZ";
+    for args in [
+        vec!["serve", secret_like],
+        vec!["poll", secret_like],
+        vec!["set-commands", secret_like],
+        vec!["set-webhook", "https://cenvy.example/webhook", secret_like],
+        vec!["set-webhook", "--bad-secret-flag"],
+    ] {
+        let output = Command::new(bin)
+            .args(&args)
+            .output()
+            .expect("run unknown arg");
+        assert!(!output.status.success(), "args {args:?} must fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains(secret_like) && !stderr.contains("--bad-secret-flag"),
+            "args {args:?} leaked unknown argument in stderr: {stderr}"
+        );
+    }
+}
+
+#[test]
 fn wrangler_toml_stays_on_workers_free_without_secrets() {
     let wrangler_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wrangler.toml");
     let contents = fs::read_to_string(&wrangler_path).expect("read crates/runtime/wrangler.toml");

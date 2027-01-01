@@ -66,6 +66,10 @@ async fn run_migrations_is_idempotent_and_creates_all_tables_and_indexes() {
         "idx_plans_due",
         "idx_ledger_plan",
         "idx_outbox_due",
+        "idx_plans_host_status",
+        "idx_plan_members_user",
+        "idx_billing_cycles_plan_idx",
+        "idx_setup_sessions_expires",
     ] {
         assert!(
             indexes.contains(expected_idx),

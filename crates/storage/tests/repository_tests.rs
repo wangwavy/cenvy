@@ -836,3 +836,208 @@ async fn list_due_active_plans_and_chat_listings_filter_by_status_and_date() {
     assert_eq!(chat1_with_archived.len(), 5);
     assert!(chat1_with_archived.contains(&"p_archived_due".to_owned()));
 }
+
+#[tokio::test]
+async fn get_users_by_ids_handles_empty_duplicates_missing_and_chunking() {
+    let repo = setup_repo().await;
+
+    assert!(
+        repo.get_users_by_ids(&[])
+            .await
+            .expect("empty slice")
+            .is_empty()
+    );
+
+    let ids: Vec<String> = (0..505).map(|i| format!("u_{i:04}")).collect();
+    for id in &ids {
+        repo.upsert_user(id, id, None, Some(true), None, "2026-01-01T00:00:00Z")
+            .await
+            .expect("upsert user");
+    }
+
+    let mut refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    refs.push("u_0001");
+    refs.push("missing_user");
+
+    let fetched = repo
+        .get_users_by_ids(&refs)
+        .await
+        .expect("batched get_users_by_ids");
+    assert_eq!(fetched.len(), 505);
+    assert!(fetched.contains_key("u_0000"));
+    assert!(fetched.contains_key("u_0504"));
+    assert!(!fetched.contains_key("missing_user"));
+}
+
+#[tokio::test]
+async fn set_member_snooze_if_active_only_updates_active_members() {
+    let repo = setup_repo().await;
+    let plan_input = sample_plan_input(
+        "plan_snz",
+        "chat_snz",
+        CivilDate::new(2026, 2, 1).expect("d"),
+    );
+    repo.create_plan(&plan_input).await.expect("create plan");
+
+    repo.upsert_plan_member(
+        "plan_snz",
+        "active_u",
+        MemberStatus::Active,
+        "2026-01-01T00:00:00Z",
+    )
+    .await
+    .expect("add active_u");
+    repo.upsert_plan_member(
+        "plan_snz",
+        "paused_u",
+        MemberStatus::Paused,
+        "2026-01-01T00:00:00Z",
+    )
+    .await
+    .expect("add paused_u");
+    repo.upsert_plan_member(
+        "plan_snz",
+        "removed_u",
+        MemberStatus::Removed,
+        "2026-01-01T00:00:00Z",
+    )
+    .await
+    .expect("add removed_u");
+
+    let snooze = CivilDate::new(2026, 2, 10).expect("snooze date");
+    assert!(
+        repo.set_member_snooze_if_active("plan_snz", "active_u", snooze, "2026-01-02T00:00:00Z")
+            .await
+            .expect("snooze active_u")
+    );
+    assert!(
+        !repo
+            .set_member_snooze_if_active("plan_snz", "paused_u", snooze, "2026-01-02T00:00:00Z")
+            .await
+            .expect("snooze paused_u")
+    );
+    assert!(
+        !repo
+            .set_member_snooze_if_active("plan_snz", "removed_u", snooze, "2026-01-02T00:00:00Z")
+            .await
+            .expect("snooze removed_u")
+    );
+    assert!(
+        !repo
+            .set_member_snooze_if_active("plan_snz", "ghost_u", snooze, "2026-01-02T00:00:00Z")
+            .await
+            .expect("snooze ghost_u")
+    );
+
+    let members = repo
+        .list_plan_members("plan_snz")
+        .await
+        .expect("list members");
+    let find = |uid: &str| {
+        members
+            .iter()
+            .find(|m| m.user_id == uid)
+            .expect("member exists")
+            .snoozed_until_sgt
+    };
+    assert_eq!(find("active_u"), Some(snooze));
+    assert_eq!(find("paused_u"), None);
+    assert_eq!(find("removed_u"), None);
+}
+
+#[tokio::test]
+async fn repository_invariant_guards_reject_invalid_transitions_missing_plans_and_blank_fields() {
+    let repo = setup_repo().await;
+
+    // apply_claim_transition rejects ClaimStatus::Pending.
+    let pending_claim = PaymentClaim {
+        id: "claim_pending_guard".to_owned(),
+        plan_id: "plan_guard".to_owned(),
+        member_user_id: "u1".to_owned(),
+        amount_cents: 1000,
+        proof_file_id: None,
+        status: ClaimStatus::Pending,
+        reviewed_by: None,
+        created_at: "2026-02-15T00:00:00Z".to_owned(),
+        reviewed_at: None,
+    };
+    let err = repo
+        .apply_claim_transition(&pending_claim, None)
+        .await
+        .expect_err("pending target must be rejected");
+    assert_eq!(
+        err,
+        StorageError::InvalidData("claim transition target cannot be pending".into())
+    );
+
+    // record_cycle_with_debits rejects nonexistent plan without inserting orphaned rows.
+    let missing_cycle = RecordCycleInput {
+        cycle_id: "cyc_missing".to_owned(),
+        plan_id: "no_such_plan".to_owned(),
+        cycle_key: "2026-02".to_owned(),
+        due_date: CivilDate::new(2026, 2, 15).expect("due"),
+        total_cents: 1000,
+        cycle_index: 0,
+        next_bill_date: CivilDate::new(2026, 3, 15).expect("next due"),
+        debits: vec![LedgerEntry {
+            id: "led_orphan".to_owned(),
+            plan_id: "no_such_plan".to_owned(),
+            cycle_id: Some("cyc_missing".to_owned()),
+            member_user_id: "u1".to_owned(),
+            kind: LedgerEntryKind::Debit,
+            amount_cents: 1000,
+            note: None,
+            actor_user_id: "system".to_owned(),
+            created_at: "2026-02-15T00:00:00Z".to_owned(),
+        }],
+        now_iso: "2026-02-15T00:00:00Z".to_owned(),
+    };
+    let cycle_err = repo
+        .record_cycle_with_debits(&missing_cycle)
+        .await
+        .expect_err("missing plan must fail");
+    assert_eq!(
+        cycle_err,
+        StorageError::InvalidData("plan not found".into())
+    );
+    assert_eq!(
+        repo.get_latest_cycle("no_such_plan")
+            .await
+            .expect("no orphaned cycle"),
+        None
+    );
+    assert!(
+        repo.list_ledger_entries("no_such_plan")
+            .await
+            .expect("no orphaned debit")
+            .is_empty()
+    );
+
+    // create_plan rejects blank name, chat_id, and host_user_id.
+    let base = sample_plan_input(
+        "p_blank",
+        "chat_ok",
+        CivilDate::new(2026, 2, 15).expect("d"),
+    );
+    for mut bad in [
+        CreatePlanInput {
+            name: "   ".to_owned(),
+            ..base.clone()
+        },
+        CreatePlanInput {
+            chat_id: "\t".to_owned(),
+            ..base.clone()
+        },
+        CreatePlanInput {
+            host_user_id: "".to_owned(),
+            ..base
+        },
+    ] {
+        bad.id = "p_blank_retry".to_owned();
+        let err = repo
+            .create_plan(&bad)
+            .await
+            .expect_err("blank plan field must fail");
+        assert!(matches!(err, StorageError::InvalidData(_)));
+    }
+}

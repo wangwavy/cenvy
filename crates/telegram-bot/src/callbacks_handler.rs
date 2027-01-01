@@ -2,22 +2,133 @@ use ledger_core::{
     CivilDate, ClaimAction, ClaimStatus, LedgerError, MemberStatus, PaymentClaim, PlanStatus,
     compute_member_balances, transition_claim, validate_new_claim,
 };
-use paynow_qr::{PayNowPayloadOptions, PngOptions, generate_paynow_qr_png};
-use storage::SqlExecutor;
+use paynow_qr::{PayNowPayloadOptions, PayNowProxy, PngOptions, generate_paynow_qr_png};
+use storage::{PlanRecord, SqlExecutor};
 
 use crate::callbacks::{CallbackAction, decode_callback};
 use crate::context::{BotContext, BotError, IdGenerator};
-use crate::formatting::{escape_html, format_sgd};
-use crate::setup_flow::{callback_button, handle_edit_callback, handle_setup_callback};
+use crate::formatting::{
+    escape_html, format_sgd, format_sgd_abs, format_sgd_u64, format_user_mention,
+};
+use crate::setup_flow::{
+    callback_button, edit_or_send, handle_edit_callback, handle_setup_callback,
+};
 use crate::telegram_api::{
-    AnswerCallbackQueryRequest, EditMessageTextRequest, EphemeralMessageParameters,
-    InlineKeyboardButton, InlineKeyboardMarkup, ReplyMarkup, SendMessageRequest, SendPhotoRequest,
-    TelegramApi, TelegramCallbackQuery,
+    AnswerCallbackQueryRequest, EphemeralMessageParameters, InlineKeyboardButton,
+    InlineKeyboardMarkup, ReplyMarkup, SendMessageRequest, SendPhotoRequest, TelegramApi,
+    TelegramCallbackQuery,
 };
 
 const MAX_PAYNOW_REF_LEN: usize = 25;
 const QR_EXPIRY_DAYS: i32 = 14;
 const SNOOZE_DAYS: i32 = 2;
+
+/// Generated PayNow QR image, caption, filename, and inline keyboard shared by group & DM flows.
+pub(crate) struct MemberQrArtifact {
+    pub photo_png: Vec<u8>,
+    pub filename: String,
+    pub caption: String,
+    pub reply_markup: Option<ReplyMarkup>,
+}
+
+/// Outcome of preparing a member's PayNow QR for a plan.
+pub(crate) enum MemberQrOutcome {
+    Ready(MemberQrArtifact),
+    Message(String),
+}
+
+/// Builds a PayNow QR PNG, standardized caption, and `✅ I Paid` keyboard with a 14-day expiry.
+pub(crate) fn build_member_qr_artifact(
+    plan_record: &PlanRecord,
+    proxy: &PayNowProxy,
+    balance_cents: i64,
+    today_sgt: CivilDate,
+) -> Result<MemberQrArtifact, BotError> {
+    let amount_cents = u64::try_from(balance_cents).map_err(|_| LedgerError::InvalidAmount)?;
+    let reference = build_paynow_reference(&plan_record.plan.name, today_sgt);
+    let expiry_date = today_sgt.add_days(QR_EXPIRY_DAYS)?;
+    let expiry_sgt = format!(
+        "{:04}{:02}{:02}",
+        expiry_date.year(),
+        expiry_date.month(),
+        expiry_date.day()
+    );
+
+    let qr = generate_paynow_qr_png(
+        &PayNowPayloadOptions {
+            proxy,
+            amount_cents: Some(amount_cents),
+            editable: false,
+            expiry_sgt: Some(&expiry_sgt),
+            merchant_name: Some(&plan_record.plan.name),
+            reference: Some(&reference),
+        },
+        PngOptions::default(),
+    )?;
+
+    let amount_str = format_sgd(balance_cents);
+    let caption = format!(
+        "<b>{}</b> — <b>{}</b>\nPayNow: <code>{}</code> • Ref: <code>{}</code>\nScan to pay, then tap <b>I Paid</b>.",
+        escape_html(&plan_record.plan.name),
+        amount_str,
+        escape_html(&plan_record.paynow_proxy_mask),
+        escape_html(&reference),
+    );
+    let reply_markup = callback_button(
+        format!("✅ I Paid {amount_str}"),
+        &CallbackAction::Paid {
+            plan_id: plan_record.plan.id.clone(),
+        },
+    )
+    .map(|btn| {
+        ReplyMarkup::InlineKeyboard(InlineKeyboardMarkup {
+            inline_keyboard: vec![vec![btn]],
+        })
+    });
+
+    Ok(MemberQrArtifact {
+        photo_png: qr.png,
+        filename: format!("paynow-{}.png", plan_record.plan.id),
+        caption,
+        reply_markup,
+    })
+}
+
+/// Validates balance/redaction state, loads the plan's PayNow proxy, and builds a QR artifact.
+pub(crate) async fn prepare_member_qr<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    plan_record: &PlanRecord,
+    balance_cents: i64,
+) -> Result<MemberQrOutcome, BotError> {
+    if balance_cents == 0 {
+        return Ok(MemberQrOutcome::Message("You're all settled!".to_string()));
+    }
+    if balance_cents < 0 {
+        let credit = format_sgd_abs(balance_cents);
+        return Ok(MemberQrOutcome::Message(format!(
+            "You're in credit ({credit}) — nothing to pay!"
+        )));
+    }
+
+    if plan_record.paynow_proxy_mask == "REDACTED" {
+        return Ok(MemberQrOutcome::Message(
+            "This plan's PayNow details have been redacted.".to_string(),
+        ));
+    }
+
+    let Some(proxy) = ctx
+        .repo
+        .get_decrypted_plan_proxy(&plan_record.plan.id)
+        .await?
+    else {
+        return Ok(MemberQrOutcome::Message(
+            "No PayNow details configured for this plan.".to_string(),
+        ));
+    };
+
+    let artifact = build_member_qr_artifact(plan_record, &proxy, balance_cents, ctx.today_sgt())?;
+    Ok(MemberQrOutcome::Ready(artifact))
+}
 
 /// Dispatches an incoming Telegram inline-keyboard callback query.
 ///
@@ -104,12 +215,30 @@ async fn handle_join<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     answered: &mut bool,
 ) -> Result<(), BotError> {
     let Some(plan_record) = ctx.repo.get_plan(plan_id).await? else {
-        answer_callback(ctx, &cq.id, "That plan could not be found.", true, answered).await?;
+        answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await?;
         return Ok(());
     };
 
+    if cq
+        .message
+        .as_ref()
+        .map(|m| m.chat.id.to_string())
+        .as_deref()
+        != Some(plan_record.plan.chat_id.as_str())
+    {
+        answer_callback(
+            ctx,
+            &cq.id,
+            "Join from the plan's group chat.",
+            true,
+            answered,
+        )
+        .await?;
+        return Ok(());
+    }
+
     if plan_record.plan.status == PlanStatus::Archived {
-        answer_callback(ctx, &cq.id, "This plan has been archived.", true, answered).await?;
+        answer_callback(ctx, &cq.id, "Plan is archived.", true, answered).await?;
         return Ok(());
     }
 
@@ -135,7 +264,7 @@ async fn handle_qr<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     answered: &mut bool,
 ) -> Result<(), BotError> {
     let Some(plan_record) = ctx.repo.get_plan(plan_id).await? else {
-        answer_callback(ctx, &cq.id, "That plan could not be found.", true, answered).await?;
+        answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await?;
         return Ok(());
     };
 
@@ -158,146 +287,29 @@ async fn handle_qr<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     let user_id = cq.from.id.to_string();
     let bal = balances.get(&user_id).copied().unwrap_or(0);
 
-    if bal == 0 {
-        answer_callback(ctx, &cq.id, "You're all settled!", true, answered).await?;
-        return Ok(());
-    }
-    if bal < 0 {
-        let credit = format_sgd_abs(bal);
-        answer_callback(
-            ctx,
-            &cq.id,
-            &format!("You're in credit ({credit}) — nothing to pay!"),
-            true,
-            answered,
-        )
-        .await?;
-        return Ok(());
-    }
-
-    let Ok(amount_cents) = u64::try_from(bal) else {
-        answer_callback(
-            ctx,
-            &cq.id,
-            "Unable to compute payment amount.",
-            true,
-            answered,
-        )
-        .await?;
-        return Ok(());
-    };
-
-    if plan_record.paynow_proxy_mask == "REDACTED" {
-        answer_callback(
-            ctx,
-            &cq.id,
-            "This plan's PayNow details have been redacted.",
-            true,
-            answered,
-        )
-        .await?;
-        return Ok(());
-    }
-
-    let proxy = match ctx.repo.get_decrypted_plan_proxy(plan_id).await {
-        Ok(Some(proxy)) => proxy,
-        Ok(None) => {
-            answer_callback(
-                ctx,
-                &cq.id,
-                "This plan does not have an active PayNow proxy configured.",
-                true,
-                answered,
-            )
-            .await?;
+    let artifact = match prepare_member_qr(ctx, &plan_record, bal).await {
+        Ok(MemberQrOutcome::Ready(artifact)) => artifact,
+        Ok(MemberQrOutcome::Message(message)) => {
+            answer_callback(ctx, &cq.id, &message, true, answered).await?;
             return Ok(());
         }
         Err(err) => {
-            let _ = answer_callback(
-                ctx,
-                &cq.id,
-                "Unable to load PayNow details for this plan.",
-                true,
-                answered,
-            )
-            .await;
-            return Err(err.into());
-        }
-    };
-
-    let today_sgt = ctx.today_sgt();
-    let reference = build_paynow_reference(&plan_record.plan.name, today_sgt);
-    let expiry_date = match today_sgt.add_days(QR_EXPIRY_DAYS) {
-        Ok(d) => d,
-        Err(err) => {
-            let _ = answer_callback(
-                ctx,
-                &cq.id,
-                "Unable to compute QR expiry date.",
-                true,
-                answered,
-            )
-            .await;
-            return Err(err.into());
-        }
-    };
-    let expiry_sgt = format!(
-        "{:04}{:02}{:02}",
-        expiry_date.year(),
-        expiry_date.month(),
-        expiry_date.day()
-    );
-
-    let qr = match generate_paynow_qr_png(
-        &PayNowPayloadOptions {
-            proxy: &proxy,
-            amount_cents: Some(amount_cents),
-            editable: false,
-            expiry_sgt: Some(&expiry_sgt),
-            merchant_name: Some(&plan_record.plan.name),
-            reference: Some(&reference),
-        },
-        PngOptions::default(),
-    ) {
-        Ok(qr) => qr,
-        Err(err) => {
             let _ =
                 answer_callback(ctx, &cq.id, "Unable to generate PayNow QR.", true, answered).await;
-            return Err(err.into());
+            return Err(err);
         }
     };
-
-    let amount_str = format_sgd(bal);
-    let caption = format!(
-        "<b>{}</b>\nAmount due: <b>{}</b>\nPayNow: <code>{}</code>\nRef: <code>{}</code>\n\nScan with your banking app, then tap <b>I've Paid</b>.",
-        escape_html(&plan_record.plan.name),
-        amount_str,
-        escape_html(&plan_record.paynow_proxy_mask),
-        escape_html(&reference),
-    );
-    let reply_markup = callback_button(
-        format!("✅ I've Paid {amount_str}"),
-        &CallbackAction::Paid {
-            plan_id: plan_id.to_owned(),
-        },
-    )
-    .map(|btn| {
-        ReplyMarkup::InlineKeyboard(InlineKeyboardMarkup {
-            inline_keyboard: vec![vec![btn]],
-        })
-    });
-    let filename = format!("paynow-{plan_id}.png");
 
     // Primary: Bot API 10.3 ephemeral private photo bound to this callback query.
     let ephemeral_res = ctx
         .api
         .send_photo(SendPhotoRequest {
             chat_id: None,
-            photo_png: qr.png.clone(),
-            filename: filename.clone(),
-            caption: Some(caption.clone()),
+            photo_png: artifact.photo_png.clone(),
+            filename: artifact.filename.clone(),
+            caption: Some(artifact.caption.clone()),
             parse_mode: Some("HTML"),
-            reply_markup: reply_markup.clone(),
+            reply_markup: artifact.reply_markup.clone(),
             ephemeral: Some(EphemeralMessageParameters {
                 callback_query_id: Some(cq.id.clone()),
                 receiver_user_id: None,
@@ -319,18 +331,27 @@ async fn handle_qr<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
             .api
             .send_photo(SendPhotoRequest {
                 chat_id: Some(user_id.clone()),
-                photo_png: qr.png,
-                filename,
-                caption: Some(caption),
+                photo_png: artifact.photo_png,
+                filename: artifact.filename,
+                caption: Some(artifact.caption),
                 parse_mode: Some("HTML"),
-                reply_markup,
+                reply_markup: artifact.reply_markup,
                 ephemeral: None,
             })
             .await;
 
-        if dm_res.is_ok() {
-            answer_callback(ctx, &cq.id, "Sent your PayNow QR in DM!", false, answered).await?;
-            return Ok(());
+        match dm_res {
+            Ok(_) => {
+                answer_callback(ctx, &cq.id, "Sent your PayNow QR in DM!", false, answered).await?;
+                return Ok(());
+            }
+            Err(err) if err.is_forbidden() => {
+                let _ = ctx
+                    .repo
+                    .set_user_dm_enabled(&user_id, false, ctx.now_iso)
+                    .await;
+            }
+            Err(_) => {}
         }
     }
 
@@ -338,7 +359,7 @@ async fn handle_qr<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     answer_callback(
         ctx,
         &cq.id,
-        "Tap the link in chat to receive your private PayNow QR in DM.",
+        "Tap the link in chat to get your QR in DM.",
         false,
         answered,
     )
@@ -353,7 +374,7 @@ async fn handle_qr<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     let deeplink_url = format!("https://t.me/{}?start=qr_{plan_id}", ctx.bot_username);
     let kb = InlineKeyboardMarkup {
         inline_keyboard: vec![vec![InlineKeyboardButton::url(
-            "💳 Get Private PayNow QR",
+            "💳 Get PayNow QR",
             deeplink_url,
         )]],
     };
@@ -362,7 +383,7 @@ async fn handle_qr<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         .send_message(SendMessageRequest {
             chat_id: Some(target_chat_id),
             text: format!(
-                "{mention}, tap below to open a private DM and receive your PayNow QR for <b>{}</b>.",
+                "{mention}, tap below to get your PayNow QR in DM for <b>{}</b>.",
                 escape_html(&plan_record.plan.name)
             ),
             parse_mode: Some("HTML"),
@@ -382,7 +403,7 @@ async fn handle_paid<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     answered: &mut bool,
 ) -> Result<(), BotError> {
     let Some(plan_record) = ctx.repo.get_plan(plan_id).await? else {
-        answer_callback(ctx, &cq.id, "That plan could not be found.", true, answered).await?;
+        answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await?;
         return Ok(());
     };
 
@@ -428,7 +449,7 @@ async fn handle_paid<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
             answer_callback(
                 ctx,
                 &cq.id,
-                "You already have a pending payment claim waiting for host confirmation.",
+                "You already have a pending claim.",
                 true,
                 answered,
             )
@@ -466,7 +487,7 @@ async fn handle_paid<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         answer_callback(
             ctx,
             &cq.id,
-            "You already have a pending payment claim waiting for host confirmation.",
+            "You already have a pending claim.",
             true,
             answered,
         )
@@ -477,12 +498,10 @@ async fn handle_paid<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     let amount_str = format_sgd(bal);
     let member_mention = format_user_mention(&user_id, &cq.from.display_name());
     let card_text = format!(
-        "💸 <b>Payment Claim</b> — <b>{}</b>\n\
-         {member_mention} reported paying <b>{amount_str}</b>.\n\
-         Host: please confirm once received in your bank app.",
+        "💸 <b>{}</b>: {member_mention} paid <b>{amount_str}</b>\nHost: confirm once received.",
         escape_html(&plan_record.plan.name)
     );
-    let card_kb = host_confirm_keyboard(&claim_id, plan_id, &amount_str);
+    let card_kb = host_confirm_keyboard(&claim_id, plan_id);
 
     if let Err(err) = ctx
         .api
@@ -516,8 +535,7 @@ async fn handle_paid<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     if plan_record.plan.host_user_id != plan_record.plan.chat_id
         && let Ok(Some(host_user)) = ctx.repo.get_user(&plan_record.plan.host_user_id).await
         && host_user.dm_enabled
-    {
-        let _ = ctx
+        && let Err(err) = ctx
             .api
             .send_message(SendMessageRequest {
                 chat_id: Some(plan_record.plan.host_user_id.clone()),
@@ -527,13 +545,19 @@ async fn handle_paid<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 reply_markup: Some(ReplyMarkup::InlineKeyboard(card_kb)),
                 ephemeral: None,
             })
+            .await
+        && err.is_forbidden()
+    {
+        let _ = ctx
+            .repo
+            .set_user_dm_enabled(&plan_record.plan.host_user_id, false, ctx.now_iso)
             .await;
     }
 
     answer_callback(
         ctx,
         &cq.id,
-        "Payment claim submitted! Waiting for host confirmation.",
+        "Claim sent — waiting for host.",
         false,
         answered,
     )
@@ -634,14 +658,12 @@ async fn handle_review_claim<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     let (toast, updated_html) = match action {
         ClaimAction::Confirm => (
             format!("Confirmed {amount_str}!"),
-            format!(
-                "✓ Confirmed — <b>{amount_str}</b> from {member_mention} for <b>{escaped_plan}</b>."
-            ),
+            format!("✓ Confirmed <b>{amount_str}</b> from {member_mention} ({escaped_plan})."),
         ),
         ClaimAction::Reject | ClaimAction::Cancel => (
             "Marked not received.".to_string(),
             format!(
-                "✗ Marked not received — <b>{amount_str}</b> claim from {member_mention} for <b>{escaped_plan}</b>."
+                "✗ Marked not received — <b>{amount_str}</b> from {member_mention} ({escaped_plan})."
             ),
         ),
     };
@@ -649,7 +671,14 @@ async fn handle_review_claim<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     answer_callback(ctx, &cq.id, &toast, false, answered).await?;
 
     if let Some(msg) = &cq.message {
-        edit_or_send(ctx, &msg.chat.id.to_string(), msg.message_id, updated_html).await?;
+        edit_or_send(
+            ctx,
+            &msg.chat.id.to_string(),
+            msg.message_id,
+            updated_html,
+            None,
+        )
+        .await?;
     } else {
         ctx.api
             .send_message(SendMessageRequest {
@@ -730,14 +759,7 @@ async fn handle_bulk_confirm<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     }
 
     if confirmed_count == 0 {
-        answer_callback(
-            ctx,
-            &cq.id,
-            "No pending payments to confirm.",
-            false,
-            answered,
-        )
-        .await?;
+        answer_callback(ctx, &cq.id, "No pending payments.", false, answered).await?;
         return Ok(());
     }
 
@@ -746,7 +768,7 @@ async fn handle_bulk_confirm<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     } else {
         "payments"
     };
-    let toast = format!("Confirmed {confirmed_count} pending {noun}.");
+    let toast = format!("Confirmed {confirmed_count} {noun}.");
     let summary_html = format!(
         "✓ Confirmed {confirmed_count} pending {noun} (<b>{}</b>) for <b>{}</b>.",
         format_sgd_u64(total_confirmed_cents),
@@ -756,7 +778,14 @@ async fn handle_bulk_confirm<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     answer_callback(ctx, &cq.id, &toast, false, answered).await?;
 
     if let Some(msg) = &cq.message {
-        edit_or_send(ctx, &msg.chat.id.to_string(), msg.message_id, summary_html).await?;
+        edit_or_send(
+            ctx,
+            &msg.chat.id.to_string(),
+            msg.message_id,
+            summary_html,
+            None,
+        )
+        .await?;
     } else {
         ctx.api
             .send_message(SendMessageRequest {
@@ -779,10 +808,15 @@ async fn handle_snooze<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     plan_id: &str,
     answered: &mut bool,
 ) -> Result<(), BotError> {
-    let Some(_plan_record) = ctx.repo.get_plan(plan_id).await? else {
-        answer_callback(ctx, &cq.id, "That plan could not be found.", true, answered).await?;
+    let Some(plan_record) = ctx.repo.get_plan(plan_id).await? else {
+        answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await?;
         return Ok(());
     };
+
+    if plan_record.plan.status == PlanStatus::Archived {
+        answer_callback(ctx, &cq.id, "Plan is archived.", true, answered).await?;
+        return Ok(());
+    }
 
     let snoozed_until = match ctx.today_sgt().add_days(SNOOZE_DAYS) {
         Ok(d) => d,
@@ -794,24 +828,23 @@ async fn handle_snooze<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     };
 
     let user_id = cq.from.id.to_string();
-    ctx.repo
-        .set_member_snooze(plan_id, &user_id, snoozed_until, ctx.now_iso)
+    let updated = ctx
+        .repo
+        .set_member_snooze_if_active(plan_id, &user_id, snoozed_until, ctx.now_iso)
         .await?;
 
-    answer_callback(
-        ctx,
-        &cq.id,
-        "Reminders snoozed for 48 hours.",
-        false,
-        answered,
-    )
-    .await
+    if !updated {
+        answer_callback(ctx, &cq.id, "Join this plan first.", true, answered).await?;
+        return Ok(());
+    }
+
+    answer_callback(ctx, &cq.id, "Snoozed for 48 hours.", false, answered).await
 }
 
-fn host_confirm_keyboard(claim_id: &str, plan_id: &str, amount_str: &str) -> InlineKeyboardMarkup {
+fn host_confirm_keyboard(claim_id: &str, plan_id: &str) -> InlineKeyboardMarkup {
     let mut row1 = Vec::new();
     if let Some(btn) = callback_button(
-        format!("✓ Confirm {amount_str}"),
+        "✓ Confirm",
         &CallbackAction::ConfirmClaim {
             claim_id: claim_id.to_owned(),
         },
@@ -832,7 +865,7 @@ fn host_confirm_keyboard(claim_id: &str, plan_id: &str, amount_str: &str) -> Inl
         rows.push(row1);
     }
     if let Some(btn) = callback_button(
-        "✓✓ Bulk Confirm All Pending",
+        "✓✓ Confirm All",
         &CallbackAction::BulkConfirm {
             plan_id: plan_id.to_owned(),
         },
@@ -877,65 +910,6 @@ async fn answer_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         })
         .await?;
     Ok(())
-}
-
-async fn edit_or_send<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
-    ctx: &BotContext<'_, E, A, I>,
-    chat_id: &str,
-    message_id: i64,
-    text: String,
-) -> Result<(), BotError> {
-    let edit_res = ctx
-        .api
-        .edit_message_text(EditMessageTextRequest {
-            chat_id: chat_id.to_owned(),
-            message_id,
-            text: text.clone(),
-            parse_mode: Some("HTML"),
-            reply_markup: None,
-        })
-        .await;
-
-    if edit_res.is_err() {
-        ctx.api
-            .send_message(SendMessageRequest {
-                chat_id: Some(chat_id.to_owned()),
-                text,
-                parse_mode: Some("HTML"),
-                reply_to_message_id: None,
-                reply_markup: None,
-                ephemeral: None,
-            })
-            .await?;
-    }
-
-    Ok(())
-}
-
-fn format_user_mention(user_id: &str, display_name: &str) -> String {
-    format!(
-        r#"<a href="tg://user?id={}">{}</a>"#,
-        escape_html(user_id),
-        escape_html(display_name)
-    )
-}
-
-fn format_sgd_u64(cents: u64) -> String {
-    match i64::try_from(cents) {
-        Ok(v) => format_sgd(v),
-        Err(_) => {
-            let dollars = cents / 100;
-            let rem = cents % 100;
-            format!("S${dollars}.{rem:02}")
-        }
-    }
-}
-
-fn format_sgd_abs(cents: i64) -> String {
-    let abs_cents = i128::from(cents).abs();
-    let dollars = abs_cents / 100;
-    let rem = abs_cents % 100;
-    format!("S${dollars}.{rem:02}")
 }
 
 #[cfg(test)]

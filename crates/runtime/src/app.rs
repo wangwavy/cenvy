@@ -144,6 +144,11 @@ impl<E: SqlExecutor, A: TelegramApi, I: IdGenerator> RuntimeApp<E, A, I> {
             return HttpResponse::json(401, r#"{"ok":false,"error":"unauthorized"}"#);
         }
 
+        self.handle_webhook_verified(body, now_unix_secs).await
+    }
+
+    /// Handles a pre-authenticated `POST /webhook` body with size cap and JSON validation.
+    pub async fn handle_webhook_verified(&self, body: &[u8], now_unix_secs: i64) -> HttpResponse {
         if body.len() > MAX_WEBHOOK_BODY_BYTES {
             return HttpResponse::json(413, r#"{"ok":false,"error":"payload_too_large"}"#);
         }
@@ -155,7 +160,10 @@ impl<E: SqlExecutor, A: TelegramApi, I: IdGenerator> RuntimeApp<E, A, I> {
 
         match self.handle_update(&update, now_unix_secs).await {
             Ok(()) => HttpResponse::json(200, r#"{"ok":true}"#),
-            Err(_) => HttpResponse::json(500, r#"{"ok":false,"error":"internal_error"}"#),
+            Err(_) => {
+                eprintln!("[cenvy] webhook update failed with internal error");
+                HttpResponse::json(500, r#"{"ok":false,"error":"internal_error"}"#)
+            }
         }
     }
 

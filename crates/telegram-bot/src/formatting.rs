@@ -61,9 +61,16 @@ pub fn format_sgd(cents: i64) -> String {
     }
 }
 
-fn format_sgd_u64(cents: u64) -> String {
+pub(crate) fn format_sgd_u64(cents: u64) -> String {
     let dollars = cents / 100;
     let rem = cents % 100;
+    format!("S${dollars}.{rem:02}")
+}
+
+pub(crate) fn format_sgd_abs(cents: i64) -> String {
+    let abs_cents = i128::from(cents).abs();
+    let dollars = abs_cents / 100;
+    let rem = abs_cents % 100;
     format!("S${dollars}.{rem:02}")
 }
 
@@ -115,7 +122,7 @@ pub fn parse_sgd_to_cents(input: &str) -> Option<u64> {
     }
 }
 
-fn format_user_mention(user_id: &str, display_name: &str) -> String {
+pub(crate) fn format_user_mention(user_id: &str, display_name: &str) -> String {
     format!(
         r#"<a href="tg://user?id={}">{}</a>"#,
         escape_html(user_id),
@@ -123,7 +130,18 @@ fn format_user_mention(user_id: &str, display_name: &str) -> String {
     )
 }
 
-fn cadence_label(cadence: Cadence) -> &'static str {
+pub(crate) fn truncate_label(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_owned()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+pub(crate) fn cadence_label(cadence: Cadence) -> &'static str {
     match cadence {
         Cadence::Monthly => "Monthly",
         Cadence::Quarterly => "Quarterly",
@@ -142,11 +160,7 @@ fn plan_status_label(status: PlanStatus) -> &'static str {
 
 fn append_member_balance_line(out: &mut String, member: &MemberBalanceDisplay<'_>) {
     let mention = format_user_mention(member.user_id, member.display_name);
-    let pending_tag = if member.has_pending_claim {
-        " (pending confirmation)"
-    } else {
-        ""
-    };
+    let pending_tag = if member.has_pending_claim { " ⏳" } else { "" };
 
     if member.balance_cents > 0 {
         let _ = writeln!(
@@ -155,12 +169,10 @@ fn append_member_balance_line(out: &mut String, member: &MemberBalanceDisplay<'_
             format_sgd(member.balance_cents)
         );
     } else if member.balance_cents < 0 {
-        let credit = i128::from(member.balance_cents).abs();
-        let dollars = credit / 100;
-        let rem = credit % 100;
         let _ = writeln!(
             out,
-            "• {mention}: credit <b>S${dollars}.{rem:02}</b>{pending_tag}"
+            "• {mention}: credit <b>{}</b>{pending_tag}",
+            format_sgd_abs(member.balance_cents)
         );
     } else {
         let _ = writeln!(out, "• {mention}: settled{pending_tag}");
@@ -178,12 +190,16 @@ pub fn format_billing_card(
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "<b>{}</b> — Cycle <code>{}</code>",
+        "<b>{}</b> (<code>{}</code>)",
         escape_html(plan_name),
         escape_html(cycle_key)
     );
-    let _ = writeln!(out, "Total: <b>{}</b>", format_sgd_u64(total_cents));
-    let _ = writeln!(out, "PayNow: <code>{}</code>", escape_html(proxy_mask));
+    let _ = writeln!(
+        out,
+        "Total: <b>{}</b> • PayNow: <code>{}</code>",
+        format_sgd_u64(total_cents),
+        escape_html(proxy_mask)
+    );
 
     if !members.is_empty() {
         out.push('\n');
@@ -212,23 +228,20 @@ pub fn format_reminder_text(
         ReminderTone::Gentle => {
             let _ = writeln!(
                 out,
-                "👋 Gentle reminder for <b>{escaped_plan}</b> (<code>{escaped_cycle}</code>):"
+                "👋 <b>{escaped_plan}</b> (<code>{escaped_cycle}</code>) — friendly reminder:"
             );
-            out.push_str("Whenever you have a moment, your share is ready to settle:\n");
         }
         ReminderTone::Firm => {
             let _ = writeln!(
                 out,
-                "🔔 Payment follow-up for <b>{escaped_plan}</b> (<code>{escaped_cycle}</code>):"
+                "🔔 <b>{escaped_plan}</b> (<code>{escaped_cycle}</code>) — still unpaid:"
             );
-            out.push_str("These shares are still outstanding — please tap below to pay:\n");
         }
         ReminderTone::Final => {
             let _ = writeln!(
                 out,
-                "⏳ Final nudge for <b>{escaped_plan}</b> (<code>{escaped_cycle}</code>):"
+                "⏳ <b>{escaped_plan}</b> (<code>{escaped_cycle}</code>) — final reminder:"
             );
-            out.push_str("Please settle when you can so the host isn't left covering the bill:\n");
         }
     }
 
@@ -248,7 +261,7 @@ pub fn format_reminder_text(
 /// Formats a `/status` overview of all non-archived plans in a chat.
 pub fn format_status_text(plans: &[PlanStatusSummary<'_>]) -> String {
     if plans.is_empty() {
-        return "No active plans in this chat yet. Use /newplan to create one.".to_string();
+        return "No plans yet. Run /newplan to create one.".to_string();
     }
 
     let mut out = String::new();

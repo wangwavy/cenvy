@@ -21,6 +21,7 @@ ENV CENVY_BIND_ADDR=0.0.0.0:8080 \
     CENVY_DB_PATH=/var/lib/cenvy/cenvy.db
 
 WORKDIR /var/lib/cenvy
+VOLUME /var/lib/cenvy
 USER cenvy
 EXPOSE 8080
 

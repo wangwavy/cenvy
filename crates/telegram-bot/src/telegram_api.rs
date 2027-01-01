@@ -1,6 +1,8 @@
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
+#[cfg(feature = "http-client")]
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -406,8 +408,14 @@ impl ReqwestTelegramClient {
 
     /// Creates a client pointing at a custom Bot API base URL (useful for local testing).
     pub fn with_base_url(bot_token: impl Into<String>, base_url: impl Into<String>) -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
         Self {
-            client: reqwest::Client::new(),
+            client,
             bot_token: bot_token.into(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
         }
@@ -475,14 +483,33 @@ impl ReqwestTelegramClient {
         method: &str,
         body: &B,
     ) -> Result<T, TelegramApiError> {
-        let response = self
-            .client
-            .post(self.endpoint(method))
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| self.map_reqwest_err(e))?;
+        self.post_json_with_timeout(method, body, None).await
+    }
+
+    async fn post_json_with_timeout<B: Serialize, T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        body: &B,
+        timeout: Option<Duration>,
+    ) -> Result<T, TelegramApiError> {
+        let mut req = self.client.post(self.endpoint(method)).json(body);
+        if let Some(duration) = timeout {
+            req = req.timeout(duration);
+        }
+        let response = req.send().await.map_err(|e| self.map_reqwest_err(e))?;
         self.parse_response(response).await
+    }
+}
+
+#[cfg(feature = "http-client")]
+fn raw_call_timeout(method: &str, payload: &serde_json::Value) -> Option<Duration> {
+    if method == "getUpdates" {
+        payload
+            .get("timeout")
+            .and_then(serde_json::Value::as_u64)
+            .map(|t| Duration::from_secs(t.saturating_add(15).clamp(15, 120)))
+    } else {
+        None
     }
 }
 
@@ -605,6 +632,33 @@ impl TelegramApi for ReqwestTelegramClient {
         method: &str,
         payload: &serde_json::Value,
     ) -> Result<serde_json::Value, TelegramApiError> {
-        self.post_json(method, payload).await
+        let timeout = raw_call_timeout(method, payload);
+        self.post_json_with_timeout(method, payload, timeout).await
+    }
+}
+
+#[cfg(all(test, feature = "http-client"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_call_timeout_extends_get_updates_and_clamps() {
+        assert_eq!(
+            raw_call_timeout("getUpdates", &serde_json::json!({ "timeout": 30 })),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(
+            raw_call_timeout("getUpdates", &serde_json::json!({ "timeout": 0 })),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            raw_call_timeout("getUpdates", &serde_json::json!({ "timeout": 500 })),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(raw_call_timeout("getUpdates", &serde_json::json!({})), None);
+        assert_eq!(
+            raw_call_timeout("sendMessage", &serde_json::json!({ "timeout": 30 })),
+            None
+        );
     }
 }

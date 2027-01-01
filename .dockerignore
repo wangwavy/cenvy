@@ -6,6 +6,7 @@ tmp-test-qrs/
 .env.*
 **/.env
 **/.env.*
+.dev.vars
 **/.dev.vars
 *.db
 *.db-wal

@@ -1,8 +1,12 @@
 /target
 /.superpowers
 /tmp-test-qrs
+tmp-test-qrs/
 .dev.vars
+**/.dev.vars
 .env
+.env.*
+!.env.example
 *.db
 *.db-wal
 *.db-shm

@@ -107,9 +107,7 @@ fn parse_mobile(input: &str) -> Option<String> {
 
     let mut normalized = String::with_capacity(11);
     normalized.push_str("+65");
-    for &b in local {
-        normalized.push(b as char);
-    }
+    normalized.push_str(std::str::from_utf8(local).ok()?);
     Some(normalized)
 }
 
@@ -133,11 +131,7 @@ fn parse_uen(input: &str) -> Option<String> {
         return None;
     }
 
-    let mut normalized = String::with_capacity(len);
-    for &b in candidate {
-        normalized.push(b as char);
-    }
-    Some(normalized)
+    std::str::from_utf8(candidate).ok().map(str::to_owned)
 }
 
 fn is_valid_uen_suffix(suffix: &[u8]) -> bool {

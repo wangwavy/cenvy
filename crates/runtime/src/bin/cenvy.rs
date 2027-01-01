@@ -129,13 +129,14 @@ fn run_serve(args: &[String]) -> Result<(), RuntimeError> {
         } else if let Some(val) = take_flag_value(args, &mut i, "--cron-secs")? {
             cron_secs = parse_u64(&val, "--cron-secs")?;
         } else {
-            return Err(RuntimeError::Config(format!(
-                "unknown argument for serve: {}",
-                args[i]
-            )));
+            return Err(RuntimeError::Config(
+                "unknown argument for serve (expected optional --env <path> and --cron-secs <0|>=10>)"
+                    .to_owned(),
+            ));
         }
     }
 
+    validate_cron_secs(cron_secs)?;
     let config = load_runtime_config(env_path.as_deref(), false)?;
     run_async(async move {
         let handle = start_native_server(&config, cron_secs).await?;
@@ -143,9 +144,13 @@ fn run_serve(args: &[String]) -> Result<(), RuntimeError> {
             "[cenvy] serving on http://{} (db={}, bot=@{}, cron={}s)",
             handle.local_addr, config.db_path, config.bot_username, cron_secs
         );
-        wait_for_shutdown_signal().await?;
-        println!("[cenvy] shutting down...");
-        handle.shutdown().await
+        let signal_result = wait_for_shutdown_signal().await;
+        if signal_result.is_ok() {
+            println!("[cenvy] shutting down...");
+        }
+        let shutdown_result = handle.shutdown().await;
+        signal_result?;
+        shutdown_result
     })
 }
 
@@ -163,13 +168,19 @@ fn run_poll(args: &[String]) -> Result<(), RuntimeError> {
         } else if let Some(val) = take_flag_value(args, &mut i, "--cron-secs")? {
             cron_secs = parse_u64(&val, "--cron-secs")?;
         } else {
-            return Err(RuntimeError::Config(format!(
-                "unknown argument for poll: {}",
-                args[i]
-            )));
+            return Err(RuntimeError::Config(
+                "unknown argument for poll (expected optional --env <path>, --timeout <1..=50>, and --cron-secs <0|>=10>)"
+                    .to_owned(),
+            ));
         }
     }
 
+    if !(1..=50).contains(&timeout_secs) {
+        return Err(RuntimeError::Config(
+            "invalid --timeout value: expected integer in 1..=50".to_owned(),
+        ));
+    }
+    validate_cron_secs(cron_secs)?;
     let config = load_runtime_config(env_path.as_deref(), true)?;
     run_async(async move {
         let app = build_native_app(&config).await?;
@@ -217,18 +228,18 @@ fn run_set_webhook(args: &[String]) -> Result<(), RuntimeError> {
         if let Some(val) = take_flag_value(args, &mut i, "--env")? {
             env_path = Some(PathBuf::from(val));
         } else if args[i].starts_with("--") {
-            return Err(RuntimeError::Config(format!(
-                "unknown flag for set-webhook: {}",
-                args[i]
-            )));
+            return Err(RuntimeError::Config(
+                "unknown flag for set-webhook (expected <https-url> and optional --env <path>)"
+                    .to_owned(),
+            ));
         } else if webhook_url.is_none() {
             webhook_url = Some(args[i].clone());
             i += 1;
         } else {
-            return Err(RuntimeError::Config(format!(
-                "unexpected extra argument for set-webhook: {}",
-                args[i]
-            )));
+            return Err(RuntimeError::Config(
+                "unexpected extra argument for set-webhook (expected <https-url> and optional --env <path>)"
+                    .to_owned(),
+            ));
         }
     }
 
@@ -255,10 +266,9 @@ fn run_set_commands(args: &[String]) -> Result<(), RuntimeError> {
         if let Some(val) = take_flag_value(args, &mut i, "--env")? {
             env_path = Some(PathBuf::from(val));
         } else {
-            return Err(RuntimeError::Config(format!(
-                "unknown argument for set-commands: {}",
-                args[i]
-            )));
+            return Err(RuntimeError::Config(
+                "unknown argument for set-commands (expected optional --env <path>)".to_owned(),
+            ));
         }
     }
 
@@ -372,12 +382,21 @@ fn take_flag_value(
     Ok(None)
 }
 
+fn validate_cron_secs(cron_secs: u64) -> Result<(), RuntimeError> {
+    if cron_secs != 0 && cron_secs < 10 {
+        return Err(RuntimeError::Config(
+            "invalid --cron-secs value: expected 0 (disabled) or >= 10".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_u64(raw: &str, flag: &str) -> Result<u64, RuntimeError> {
     raw.parse::<u64>()
-        .map_err(|_| RuntimeError::Config(format!("invalid integer value for {flag}: {raw}")))
+        .map_err(|_| RuntimeError::Config(format!("invalid integer value for {flag}")))
 }
 
 fn parse_u32(raw: &str, flag: &str) -> Result<u32, RuntimeError> {
     raw.parse::<u32>()
-        .map_err(|_| RuntimeError::Config(format!("invalid integer value for {flag}: {raw}")))
+        .map_err(|_| RuntimeError::Config(format!("invalid integer value for {flag}")))
 }

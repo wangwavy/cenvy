@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
 use ledger_core::{
-    Cadence, CivilDate, ClaimAction, ClaimStatus, ClaimTransition, CycleDebitRequest, LedgerEntry,
-    LedgerEntryKind, LedgerError, MemberStatus, PaymentClaim, Plan, PlanMember, PlanStatus,
-    RoundingMode, build_cycle_debits, compute_member_balances, transition_claim,
-    validate_new_claim,
+    Cadence, CivilDate, ClaimAction, ClaimStatus, ClaimTransition, CycleDebitRequest,
+    CycleDebitSpec, LedgerEntry, LedgerEntryKind, LedgerError, MemberStatus, PaymentClaim, Plan,
+    PlanMember, PlanStatus, RoundingMode, build_cycle_debits, compute_member_balances,
+    transition_claim, validate_new_claim,
 };
 
 fn entry(id: &str, member_user_id: &str, kind: LedgerEntryKind, amount_cents: i64) -> LedgerEntry {
@@ -647,4 +647,104 @@ fn build_cycle_debits_ignores_foreign_plan_members() {
         .map(|entry| (entry.member_user_id.as_str(), entry.amount_cents))
         .collect();
     assert_eq!(amounts, vec![("alice", 500), ("bob", 500)]);
+}
+
+#[test]
+fn build_cycle_debits_skips_paused_and_archived_plans_and_accepts_cycle_debit_spec() {
+    let members = vec![
+        member("alice", MemberStatus::Active),
+        member("bob", MemberStatus::Active),
+    ];
+
+    for status in [PlanStatus::Paused, PlanStatus::Archived] {
+        let mut plan = sample_plan(false, RoundingMode::HostSafeCeil, 1000);
+        plan.status = status;
+        let spec: CycleDebitSpec<'_> = CycleDebitRequest {
+            plan: &plan,
+            members: &members,
+            cycle_id: "cyc-inactive",
+            cycle_key: "2027-05",
+            cycle_index: 0,
+            created_at: "2027-05-01T00:00:00Z",
+        };
+        let mut factory_called = false;
+        let debits = build_cycle_debits(&spec, |uid| {
+            factory_called = true;
+            format!("debit-{uid}")
+        })
+        .expect("inactive plan should return empty debits");
+        assert!(debits.is_empty(), "expected no debits for {status:?}");
+        assert!(!factory_called, "id_factory must not run for {status:?}");
+    }
+}
+
+#[test]
+fn transition_claim_rejects_blank_ids_and_host_self_review() {
+    let pending = claim("c-20", "alice", 500, ClaimStatus::Pending);
+
+    // Blank / whitespace actor or host IDs are rejected for every action.
+    for action in [
+        ClaimAction::Confirm,
+        ClaimAction::Reject,
+        ClaimAction::Cancel,
+    ] {
+        for (actor, host) in [
+            ("", "host-1"),
+            ("   ", "host-1"),
+            ("host-1", ""),
+            ("host-1", "   "),
+            ("", ""),
+        ] {
+            assert_eq!(
+                transition_claim(
+                    &pending,
+                    action,
+                    actor,
+                    host,
+                    "2027-01-03T10:00:00Z",
+                    "le-1".to_owned(),
+                ),
+                Err(LedgerError::Unauthorized),
+                "expected Unauthorized for action={action:?}, actor={actor:?}, host={host:?}"
+            );
+        }
+    }
+
+    // Host cannot self-confirm or self-reject their own member claim, even if actor == host.
+    let host_claim = claim("c-21", "host-1", 500, ClaimStatus::Pending);
+    assert_eq!(
+        transition_claim(
+            &host_claim,
+            ClaimAction::Confirm,
+            "host-1",
+            "host-1",
+            "2027-01-03T10:00:00Z",
+            "le-1".to_owned(),
+        ),
+        Err(LedgerError::Unauthorized)
+    );
+    assert_eq!(
+        transition_claim(
+            &host_claim,
+            ClaimAction::Reject,
+            "host-1",
+            "host-1",
+            "2027-01-03T10:00:00Z",
+            "le-1".to_owned(),
+        ),
+        Err(LedgerError::Unauthorized)
+    );
+
+    // Host cancelling their own claim remains allowed.
+    let cancelled = transition_claim(
+        &host_claim,
+        ClaimAction::Cancel,
+        "host-1",
+        "host-1",
+        "2027-01-03T10:00:00Z",
+        "le-unused".to_owned(),
+    )
+    .expect("host cancel of own claim should succeed");
+    assert_eq!(cancelled.updated_claim.status, ClaimStatus::Cancelled);
+    assert_eq!(cancelled.ledger_entry, None);
 }

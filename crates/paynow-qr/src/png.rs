@@ -7,6 +7,12 @@ use crate::qr_matrix::{QrMatrix, encode_qr_matrix};
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const MAX_SCALE: u32 = 32;
 const MAX_QUIET_ZONE: u32 = 16;
+const MAX_MATRIX_SIZE: usize = 57; // Version 10: 17 + 4 * 10
+const MAX_ROW_BYTES: usize = 357; // 1 filter byte + ceil(((57 + 2 * 16) * 32) / 8)
+const _: () = assert!(
+    MAX_ROW_BYTES
+        == 1 + ((MAX_MATRIX_SIZE + 2 * MAX_QUIET_ZONE as usize) * MAX_SCALE as usize).div_ceil(8)
+);
 const ZLIB_MAX_STORED_BLOCK: usize = 65_535;
 const ADLER32_MOD: u32 = 65_521;
 const ADLER32_NMAX: usize = 5_552;
@@ -95,7 +101,10 @@ impl fmt::Debug for GeneratedPayNowQr {
 /// or `opts.quiet_zone` is greater than `16`.
 pub fn render_qr_png(matrix: &QrMatrix, opts: PngOptions) -> Result<Vec<u8>, PayNowError> {
     validate_png_options(opts)?;
+    Ok(render_qr_png_validated(matrix, opts))
+}
 
+fn render_qr_png_validated(matrix: &QrMatrix, opts: PngOptions) -> Vec<u8> {
     let dim_u32 = (matrix.size() as u32 + 2 * opts.quiet_zone) * opts.scale;
     let dim = dim_u32 as usize;
     let scale = opts.scale as usize;
@@ -103,6 +112,7 @@ pub fn render_qr_png(matrix: &QrMatrix, opts: PngOptions) -> Result<Vec<u8>, Pay
     let quiet_px = quiet_modules * scale;
     let row_bytes = dim.div_ceil(8);
     let scanline_len = 1 + row_bytes;
+    debug_assert!(scanline_len <= MAX_ROW_BYTES);
     let raw_len = dim * scanline_len;
 
     let num_blocks = if raw_len == 0 {
@@ -129,12 +139,13 @@ pub fn render_qr_png(matrix: &QrMatrix, opts: PngOptions) -> Result<Vec<u8>, Pay
 
     // IDAT chunk (RFC 1950 stored-block zlib stream, streamed directly into `out`)
     let mut idat = ZlibIdatWriter::begin(&mut out, raw_len, zlib_len);
-    let mut row_buf = vec![0xFFu8; scanline_len];
+    let mut row_storage = [0xFFu8; MAX_ROW_BYTES];
+    let row_buf = &mut row_storage[..scanline_len];
     row_buf[0] = 0x00; // PNG filter type 0 (None)
 
     // Top quiet zone
     for _ in 0..quiet_px {
-        idat.write_bytes(&row_buf);
+        idat.write_bytes(row_buf);
     }
 
     // Matrix module rows
@@ -156,7 +167,7 @@ pub fn render_qr_png(matrix: &QrMatrix, opts: PngOptions) -> Result<Vec<u8>, Pay
             }
         }
         for _ in 0..scale {
-            idat.write_bytes(&row_buf);
+            idat.write_bytes(row_buf);
         }
     }
 
@@ -164,7 +175,7 @@ pub fn render_qr_png(matrix: &QrMatrix, opts: PngOptions) -> Result<Vec<u8>, Pay
     if quiet_px > 0 {
         row_buf[1..].fill(0xFF);
         for _ in 0..quiet_px {
-            idat.write_bytes(&row_buf);
+            idat.write_bytes(row_buf);
         }
     }
 
@@ -173,7 +184,7 @@ pub fn render_qr_png(matrix: &QrMatrix, opts: PngOptions) -> Result<Vec<u8>, Pay
     // IEND chunk
     write_chunk(&mut out, *b"IEND", &[]);
 
-    Ok(out)
+    out
 }
 
 /// Builds an EMVCo PayNow payload, encodes it into a QR matrix, and renders a 1-bit PNG.
@@ -191,7 +202,7 @@ pub fn generate_paynow_qr_png(
     let matrix = encode_qr_matrix(payload.as_bytes())?;
     let qr_version = matrix.version();
     let dim = (matrix.size() as u32 + 2 * png_opts.quiet_zone) * png_opts.scale;
-    let png = render_qr_png(&matrix, png_opts)?;
+    let png = render_qr_png_validated(&matrix, png_opts);
 
     Ok(GeneratedPayNowQr {
         payload,

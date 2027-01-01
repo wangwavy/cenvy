@@ -12,7 +12,7 @@
   * Compute civil dates strictly in **`Asia/Singapore` (UTC+8)** via a lightweight `CivilDate { year: u16, month: u8, day: u8 }` value type with safe `anchor_day` clamping (`31` → `2027-02-28` → `2027-03-31`, `2028-02-29`).
   * Split recurring totals with two auditable rounding modes:
     * `RoundingMode::HostSafeCeil` (default): `total_cents.div_ceil(slot_count)` per non-host active member so the host is never short, reporting exact `over_collection_cents`.
-    * `RoundingMode::FairRotation`: exact total preserved (`over_collection_cents == 0`); base `total_cents / slot_count` plus `+1` cent assigned to `total_cents % slot_count` slots rotated deterministically by `(cycle_index + slot_idx) % slot_count`.
+    * `RoundingMode::FairRotation`: exact total preserved (`over_collection_cents == 0`); base `total_cents / slot_count` plus `+1` cent assigned to `total_cents % slot_count` slots rotated forward deterministically by `(slot_idx + slot_count - cycle_index % slot_count) % slot_count`.
   * Provide **Phase-2 seams** right in `ledger-core`:
     * `compute_one_off_split` (equal or exact custom amounts excluding payer).
     * `verify_receipt_totals` (deterministic Rust verifier checking `sum(items) + service_charge + gst - discount == total_cents` for future Vision LLM receipt extraction).

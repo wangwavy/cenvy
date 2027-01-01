@@ -43,6 +43,10 @@ fn tone_for_offset(offset: u16) -> ReminderTone {
 }
 
 /// Evaluates which overdue members should receive a reminder for the latest billing cycle.
+///
+/// # Preconditions
+/// Callers must ensure `input.balances` is scoped to `input.plan.id` and `input.sent_offsets`
+/// is scoped to `input.plan.id` / `input.latest_cycle.id`.
 pub fn evaluate_reminders(input: &ReminderEvalInput<'_>) -> Vec<ReminderAction> {
     if input.plan.status == PlanStatus::Archived
         || input.today_sgt < input.latest_cycle.due_date

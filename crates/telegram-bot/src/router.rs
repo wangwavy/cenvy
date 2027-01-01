@@ -8,8 +8,9 @@ use crate::telegram_api::{AnswerCallbackQueryRequest, TelegramApi, TelegramUpdat
 
 /// Top-level Telegram update router for webhook and polling runtimes.
 ///
-/// Always upserts the sender with `dm_enabled: None` (preserving any existing DM opt-in) before
-/// dispatching callback queries, slash commands, or active setup-flow text replies.
+/// Upserts callback query senders (preserving any existing DM opt-in) before dispatching callback
+/// handlers. Message senders are NOT upserted unconditionally (PDPA data minimization): only
+/// recognized non-`/forget` commands and verified active setup-flow replies persist user metadata.
 pub async fn handle_telegram_update<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     update: &TelegramUpdate,
     ctx: &BotContext<'_, E, A, I>,
@@ -31,10 +32,6 @@ pub async fn handle_telegram_update<E: SqlExecutor, A: TelegramApi, I: IdGenerat
     }
 
     if let Some(msg) = &update.message {
-        if let Some(from) = &msg.from {
-            upsert_sender(ctx, from).await?;
-        }
-
         let is_command = msg
             .text
             .as_deref()
@@ -51,7 +48,7 @@ pub async fn handle_telegram_update<E: SqlExecutor, A: TelegramApi, I: IdGenerat
     Ok(())
 }
 
-async fn upsert_sender<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+pub(crate) async fn upsert_sender<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     user: &TelegramUser,
 ) -> Result<(), BotError> {

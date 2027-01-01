@@ -21,6 +21,8 @@ use crate::error::RuntimeError;
 
 const WEBHOOK_SECRET_HEADER: &str = "x-telegram-bot-api-secret-token";
 const DEFAULT_CRON_INTERVAL_SECS: u64 = 900;
+const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
+const SHUTDOWN_CRON_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Options controlling the native Axum HTTP listener and optional background scheduler.
 #[derive(Debug, Clone)]
@@ -92,6 +94,7 @@ where
 
     let join_handle = tokio::spawn(async move {
         let (cron_stop_tx, cron_stop_rx) = oneshot::channel::<()>();
+        let mut cron_stop_tx = Some(cron_stop_tx);
         let cron_handle = if cron_interval_secs > 0 {
             let cron_app = Arc::clone(&app);
             Some(tokio::spawn(async move {
@@ -105,13 +108,19 @@ where
         let server_result = axum::serve(listener, router)
             .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
+                if let Some(tx) = cron_stop_tx.take() {
+                    let _ = tx.send(());
+                }
             })
             .await
             .map_err(|err| RuntimeError::Io(format!("server error: {err}")));
 
-        let _ = cron_stop_tx.send(());
-        if let Some(handle) = cron_handle {
-            let _ = handle.await;
+        if let Some(mut handle) = cron_handle
+            && tokio::time::timeout(SHUTDOWN_CRON_TIMEOUT, &mut handle)
+                .await
+                .is_err()
+        {
+            handle.abort();
         }
 
         server_result
@@ -220,12 +229,13 @@ where
     E: SqlExecutor + Send + Sync + 'static,
     A: TelegramApi + Send + Sync + 'static,
 {
-    // Verify the webhook secret before reading or buffering the request body.
+    // Verify a single webhook secret header before reading or buffering the request body.
     let authorized = {
-        let secret_header = req
-            .headers()
-            .get(WEBHOOK_SECRET_HEADER)
-            .and_then(|value| value.to_str().ok());
+        let mut secret_headers = req.headers().get_all(WEBHOOK_SECRET_HEADER).iter();
+        let secret_header = match (secret_headers.next(), secret_headers.next()) {
+            (Some(value), None) => value.to_str().ok(),
+            _ => None,
+        };
         app.verify_webhook_secret(secret_header)
     };
     if !authorized {
@@ -235,32 +245,25 @@ where
         ));
     }
 
-    let secret_header = req
-        .headers()
-        .get(WEBHOOK_SECRET_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
+    let result = tokio::time::timeout(WEBHOOK_REQUEST_TIMEOUT, async move {
+        let body = match Bytes::from_request(req, &()).await {
+            Ok(bytes) => bytes,
+            Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                return HttpResponse::json(413, r#"{"ok":false,"error":"payload_too_large"}"#);
+            }
+            Err(_) => {
+                return HttpResponse::json(400, r#"{"ok":false,"error":"invalid_body"}"#);
+            }
+        };
 
-    let body = match Bytes::from_request(req, &()).await {
-        Ok(bytes) => bytes,
-        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            return into_axum_response(HttpResponse::json(
-                413,
-                r#"{"ok":false,"error":"payload_too_large"}"#,
-            ));
-        }
-        Err(_) => {
-            return into_axum_response(HttpResponse::json(
-                400,
-                r#"{"ok":false,"error":"invalid_body"}"#,
-            ));
-        }
-    };
+        app.handle_webhook_verified(&body, current_unix_secs())
+            .await
+    })
+    .await;
 
-    into_axum_response(
-        app.handle_webhook(secret_header.as_deref(), &body, current_unix_secs())
-            .await,
-    )
+    let resp = result
+        .unwrap_or_else(|_| HttpResponse::json(504, r#"{"ok":false,"error":"request_timeout"}"#));
+    into_axum_response(resp)
 }
 
 fn into_axum_response(resp: HttpResponse) -> Response {

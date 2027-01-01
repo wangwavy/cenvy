@@ -10,7 +10,8 @@ use crate::app::RuntimeApp;
 use crate::error::RuntimeError;
 use crate::server::{current_unix_secs, run_scheduler_loop};
 
-const POLL_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+const POLL_RETRY_BASE_BACKOFF: Duration = Duration::from_secs(2);
+const POLL_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(30);
 const ALLOWED_UPDATES: [&str; 2] = ["message", "callback_query"];
 
 /// Summary of a single `getUpdates` long-poll batch.
@@ -25,16 +26,16 @@ pub struct PollBatchStats {
 /// Returns the 10 Telegram slash commands registered via `setMyCommands`.
 pub fn default_bot_commands() -> Value {
     json!([
-        { "command": "start", "description": "Start Cenvy or open a private PayNow QR" },
-        { "command": "newplan", "description": "Create a recurring PayNow split plan" },
-        { "command": "status", "description": "View active plans and balances" },
-        { "command": "credit", "description": "Reply to a member to credit a prepayment" },
-        { "command": "editplan", "description": "Edit price, pause/resume, or archive a plan" },
-        { "command": "snooze", "description": "Snooze your reminders for 48 hours" },
-        { "command": "export", "description": "Export chat ledger as CSV" },
-        { "command": "forget", "description": "PDPA erasure of your personal data" },
-        { "command": "cancel", "description": "Abort an in-progress setup flow" },
-        { "command": "help", "description": "Show Cenvy commands and help" }
+        { "command": "start", "description": "Start Cenvy" },
+        { "command": "newplan", "description": "Create a shared plan" },
+        { "command": "status", "description": "View plans and balances" },
+        { "command": "credit", "description": "Log advance payment (host)" },
+        { "command": "editplan", "description": "Edit, pause, or archive a plan" },
+        { "command": "snooze", "description": "Pause reminders for 48h" },
+        { "command": "export", "description": "Download group CSV" },
+        { "command": "forget", "description": "Erase your data" },
+        { "command": "cancel", "description": "Cancel current setup" },
+        { "command": "help", "description": "Show commands" }
     ])
 }
 
@@ -56,14 +57,25 @@ pub async fn register_webhook<A: TelegramApi>(
     secret_token: &str,
 ) -> Result<(), RuntimeError> {
     let trimmed_url = webhook_url.trim();
-    if !trimmed_url.starts_with("https://") || trimmed_url.len() <= "https://".len() {
+    let after_scheme = trimmed_url.strip_prefix("https://").unwrap_or("");
+    let host = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if !trimmed_url.starts_with("https://")
+        || host.is_empty()
+        || trimmed_url.chars().any(char::is_whitespace)
+    {
         return Err(RuntimeError::Config(
-            "webhook URL must start with https://".to_owned(),
+            "webhook URL must start with https:// and include a valid host without whitespace"
+                .to_owned(),
         ));
     }
-    if secret_token.trim().is_empty() {
+    if !(1..=256).contains(&secret_token.len())
+        || !secret_token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
         return Err(RuntimeError::Config(
-            "webhook secret token must not be empty".to_owned(),
+            "webhook secret token must be 1..=256 ASCII characters matching [A-Za-z0-9_-]"
+                .to_owned(),
         ));
     }
 
@@ -163,10 +175,13 @@ where
     E: SqlExecutor + Send + Sync + 'static,
     A: TelegramApi + Send + Sync + 'static,
 {
-    let _ = app
+    if let Err(err) = app
         .api()
         .raw_call("deleteWebhook", &json!({ "drop_pending_updates": false }))
-        .await;
+        .await
+    {
+        eprintln!("[cenvy] deleteWebhook warning: status={}", err.status_code);
+    }
 
     let (cron_stop_tx, cron_stop_rx) = oneshot::channel::<()>();
     let cron_handle = if cron_interval_secs > 0 {
@@ -180,17 +195,26 @@ where
     };
 
     let mut offset = 0_i64;
+    let mut retry_backoff = POLL_RETRY_BASE_BACKOFF;
     loop {
         tokio::select! {
             _ = &mut shutdown_rx => break,
             result = poll_updates_once_with_clock(&app, offset, timeout_secs, current_unix_secs) => {
                 match result {
-                    Ok(stats) => offset = stats.next_offset,
+                    Ok(stats) => {
+                        offset = stats.next_offset;
+                        retry_backoff = POLL_RETRY_BASE_BACKOFF;
+                    }
                     Err(err) => {
-                        eprintln!("[cenvy] polling batch failed: {err}");
+                        let sleep_dur = poll_error_sleep(&err, retry_backoff);
+                        retry_backoff = next_retry_backoff(retry_backoff);
+                        eprintln!(
+                            "[cenvy] polling batch failed (retrying in {}s): {err}",
+                            sleep_dur.as_secs()
+                        );
                         tokio::select! {
                             _ = &mut shutdown_rx => break,
-                            _ = tokio::time::sleep(POLL_RETRY_BACKOFF) => {}
+                            _ = tokio::time::sleep(sleep_dur) => {}
                         }
                     }
                 }
@@ -204,6 +228,22 @@ where
     }
 
     Ok(())
+}
+
+fn next_retry_backoff(current: Duration) -> Duration {
+    current.saturating_mul(2).min(POLL_RETRY_MAX_BACKOFF)
+}
+
+fn poll_error_sleep(err: &RuntimeError, backoff: Duration) -> Duration {
+    match err {
+        RuntimeError::Bot(BotError::Telegram(api_err)) if api_err.is_rate_limited() => {
+            if let Some(secs) = api_err.retry_after_sec {
+                return Duration::from_secs(secs.max(1));
+            }
+            backoff
+        }
+        _ => backoff,
+    }
 }
 
 #[cfg(test)]
@@ -379,5 +419,51 @@ mod tests {
             format_utc_rfc3339(pre_poll_unix + advance_by_secs)
         );
         assert_ne!(created_at, format_utc_rfc3339(pre_poll_unix));
+    }
+
+    #[test]
+    fn poll_retry_backoff_caps_at_30s_and_honors_429_retry_after() {
+        let mut backoff = POLL_RETRY_BASE_BACKOFF;
+        assert_eq!(backoff, Duration::from_secs(2));
+        backoff = next_retry_backoff(backoff);
+        assert_eq!(backoff, Duration::from_secs(4));
+        backoff = next_retry_backoff(backoff);
+        assert_eq!(backoff, Duration::from_secs(8));
+        backoff = next_retry_backoff(backoff);
+        assert_eq!(backoff, Duration::from_secs(16));
+        backoff = next_retry_backoff(backoff);
+        assert_eq!(backoff, Duration::from_secs(30));
+        backoff = next_retry_backoff(backoff);
+        assert_eq!(backoff, Duration::from_secs(30));
+
+        let rate_limited = RuntimeError::Bot(BotError::Telegram(TelegramApiError {
+            status_code: 429,
+            description: "Too Many Requests".to_owned(),
+            retry_after_sec: Some(12),
+        }));
+        assert_eq!(
+            poll_error_sleep(&rate_limited, Duration::from_secs(4)),
+            Duration::from_secs(12)
+        );
+
+        let rate_limited_zero = RuntimeError::Bot(BotError::Telegram(TelegramApiError {
+            status_code: 429,
+            description: "Too Many Requests".to_owned(),
+            retry_after_sec: Some(0),
+        }));
+        assert_eq!(
+            poll_error_sleep(&rate_limited_zero, Duration::from_secs(4)),
+            Duration::from_secs(1)
+        );
+
+        let server_err = RuntimeError::Bot(BotError::Telegram(TelegramApiError {
+            status_code: 500,
+            description: "Internal Server Error".to_owned(),
+            retry_after_sec: Some(99),
+        }));
+        assert_eq!(
+            poll_error_sleep(&server_err, Duration::from_secs(4)),
+            Duration::from_secs(4)
+        );
     }
 }

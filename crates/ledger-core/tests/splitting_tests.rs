@@ -429,6 +429,25 @@ fn one_off_split_rejects_invalid_inputs_and_overflow() {
         Err(LedgerError::InvalidAmount)
     );
 
+    // Equal split u64 overflow: per = ceil(u64::MAX / 2) = 2^63, per * 2 overflows u64
+    assert_eq!(
+        compute_one_off_split(&OneOffSplitInput {
+            total_cents: u64::MAX,
+            payer_user_id: "payer",
+            participants: &[
+                OneOffParticipant {
+                    user_id: "payer",
+                    exact_cents: None,
+                },
+                OneOffParticipant {
+                    user_id: "alice",
+                    exact_cents: None,
+                },
+            ],
+        }),
+        Err(LedgerError::ArithmeticOverflow)
+    );
+
     // Exact sum u64 overflow
     assert_eq!(
         compute_one_off_split(&OneOffSplitInput {

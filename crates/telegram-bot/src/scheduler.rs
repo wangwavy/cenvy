@@ -5,7 +5,7 @@ use ledger_core::{
     build_cycle_debits, compute_member_balances, evaluate_reminders,
     sgt_date_and_hour_from_unix_secs,
 };
-use storage::{OutboxOutcome, PlanRecord, RecordCycleInput, SqlExecutor, UserRecord};
+use storage::{OutboxOutcome, PlanPatch, PlanRecord, RecordCycleInput, SqlExecutor, UserRecord};
 
 use crate::callbacks::CallbackAction;
 use crate::context::{BotContext, BotError, IdGenerator};
@@ -19,8 +19,10 @@ use crate::telegram_api::{
 
 const MIN_OUTBOX_BATCH: usize = 1;
 const MAX_OUTBOX_BATCH: usize = 25;
+const OUTBOX_LEASE_SECS: i64 = 120;
 const BASE_BACKOFF_SECS: i64 = 60;
 const MAX_BACKOFF_SECS: i64 = 3_600;
+const RATE_LIMIT_ATTEMPT_MULTIPLIER: u32 = 3;
 
 /// Options controlling a single scheduled billing, reminder, and outbox drain tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,9 +61,10 @@ struct OwnedMemberBalance {
 
 /// Executes an idempotent scheduled billing tick, polite reminder enqueue, and bounded outbox drain.
 ///
-/// Phase A (due billing cycles and escalating reminders) runs only once the `Asia/Singapore` hour
-/// reaches `options.billing_hour_sgt`. Phase B (outbox drain) runs on every tick with batch size
-/// clamped to `1..=25` and persists all outcomes in a single `apply_outbox_outcomes` call.
+/// Phase A (expired setup session cleanup, due billing cycles, and escalating reminders) runs only
+/// once the `Asia/Singapore` hour reaches `options.billing_hour_sgt`. Phase B (outbox drain) runs
+/// on every tick with batch size clamped to `1..=25`, atomically leasing due rows and persisting
+/// all outcomes and 403 DM-disable updates in a single `apply_outbox_outcomes_and_disable_dms` call.
 pub async fn run_scheduled_tick<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     options: ScheduledTickOptions,
@@ -70,6 +73,7 @@ pub async fn run_scheduled_tick<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     let mut stats = TickStats::default();
 
     if sgt_hour >= options.billing_hour_sgt {
+        ctx.repo.purge_expired_setup_sessions(ctx.now_iso).await?;
         let mut user_cache: BTreeMap<String, Option<UserRecord>> = BTreeMap::new();
         enqueue_due_cycles(ctx, today_sgt, &mut user_cache, &mut stats).await?;
         enqueue_due_reminders(ctx, today_sgt, &mut user_cache, &mut stats).await?;
@@ -109,6 +113,27 @@ async fn enqueue_due_cycles<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         )?;
 
         if debits.is_empty() {
+            // Fast-forward stale empty plans so joining months later never triggers a catch-up storm.
+            if due_date < today_sgt {
+                let mut advanced = due_date;
+                while advanced < today_sgt {
+                    advanced = advance_cycle_date(
+                        plan_rec.plan.anchor_day,
+                        advanced,
+                        plan_rec.plan.cadence,
+                    )?;
+                }
+                ctx.repo
+                    .update_plan(
+                        &plan_rec.plan.id,
+                        &PlanPatch {
+                            next_bill_date: Some(advanced),
+                            ..PlanPatch::default()
+                        },
+                        ctx.now_iso,
+                    )
+                    .await?;
+            }
             continue;
         }
 
@@ -221,10 +246,19 @@ async fn enqueue_due_reminders<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         let offset = first.offset_days;
         let tone = first.tone;
 
+        let action_user_ids: Vec<String> = actions
+            .iter()
+            .map(|action| action.member_user_id.clone())
+            .collect();
+        populate_user_cache(ctx, user_cache, &action_user_ids).await?;
+
         let mut member_users: Vec<Option<UserRecord>> = Vec::with_capacity(actions.len());
         let mut display_names: Vec<String> = Vec::with_capacity(actions.len());
         for action in &actions {
-            let user = fetch_cached_user(ctx, user_cache, &action.member_user_id).await?;
+            let user = user_cache
+                .get(&action.member_user_id)
+                .cloned()
+                .unwrap_or(None);
             let display_name = user
                 .as_ref()
                 .map(|u| u.display_name.clone())
@@ -274,6 +308,8 @@ async fn enqueue_due_reminders<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
             )
             .await?;
 
+        let mut sent_log_entries: Vec<(&str, &str, &str, u16, &str)> =
+            Vec::with_capacity(actions.len());
         for (action, (user, rm)) in actions
             .iter()
             .zip(member_users.iter().zip(reminder_members.iter()))
@@ -305,17 +341,19 @@ async fn enqueue_due_reminders<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                     .await?;
             }
 
-            ctx.repo
-                .record_reminder_sent(
-                    &plan_rec.plan.id,
-                    &latest_cycle.id,
-                    &action.member_user_id,
-                    action.offset_days,
-                    ctx.now_iso,
-                )
-                .await?;
-            stats.reminders_enqueued += 1;
+            sent_log_entries.push((
+                &plan_rec.plan.id,
+                &latest_cycle.id,
+                &action.member_user_id,
+                action.offset_days,
+                ctx.now_iso,
+            ));
         }
+
+        ctx.repo
+            .record_reminders_sent_batch(&sent_log_entries)
+            .await?;
+        stats.reminders_enqueued += sent_log_entries.len();
     }
 
     Ok(())
@@ -327,7 +365,11 @@ async fn drain_outbox<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     stats: &mut TickStats,
 ) -> Result<(), BotError> {
     let batch_limit = options.max_batch.clamp(MIN_OUTBOX_BATCH, MAX_OUTBOX_BATCH);
-    let due = ctx.repo.claim_due_outbox(ctx.now_iso, batch_limit).await?;
+    let lease_until_iso = ctx.iso_plus_secs(OUTBOX_LEASE_SECS);
+    let due = ctx
+        .repo
+        .claim_due_outbox_with_lease(ctx.now_iso, &lease_until_iso, batch_limit)
+        .await?;
     if due.is_empty() {
         return Ok(());
     }
@@ -376,7 +418,14 @@ async fn drain_outbox<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                     exponential_backoff_secs(msg.attempts)
                 };
                 let next_attempt_at = ctx.iso_plus_secs(backoff_secs);
-                let mark_failed = msg.attempts.saturating_add(1) >= options.max_attempts;
+                let effective_max_attempts = if err.is_rate_limited() {
+                    options
+                        .max_attempts
+                        .saturating_mul(RATE_LIMIT_ATTEMPT_MULTIPLIER)
+                } else {
+                    options.max_attempts
+                };
+                let mark_failed = msg.attempts.saturating_add(1) >= effective_max_attempts;
                 outcomes.push(OutboxOutcome::Reschedule {
                     id: msg.id,
                     next_attempt_at,
@@ -392,12 +441,10 @@ async fn drain_outbox<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         }
     }
 
-    ctx.repo.apply_outbox_outcomes(&outcomes).await?;
-    for user_id in dm_disable_ids {
-        ctx.repo
-            .set_user_dm_enabled(&user_id, false, ctx.now_iso)
-            .await?;
-    }
+    let dm_disable_vec: Vec<String> = dm_disable_ids.into_iter().collect();
+    ctx.repo
+        .apply_outbox_outcomes_and_disable_dms(&outcomes, &dm_disable_vec, ctx.now_iso)
+        .await?;
     Ok(())
 }
 
@@ -421,11 +468,14 @@ async fn build_member_display_rows<E: SqlExecutor, A: TelegramApi, I: IdGenerato
         }
     }
 
+    populate_user_cache(ctx, user_cache, &user_ids).await?;
+
     let mut rows = Vec::with_capacity(user_ids.len());
     for uid in user_ids {
-        let display_name = fetch_cached_user(ctx, user_cache, &uid)
-            .await?
-            .map(|u| u.display_name)
+        let display_name = user_cache
+            .get(&uid)
+            .and_then(|u| u.as_ref())
+            .map(|u| u.display_name.clone())
             .unwrap_or_else(|| format!("User {uid}"));
         let balance_cents = balances.get(&uid).copied().unwrap_or(0);
         let has_pending_claim = pending_users.contains(uid.as_str());
@@ -440,17 +490,25 @@ async fn build_member_display_rows<E: SqlExecutor, A: TelegramApi, I: IdGenerato
     Ok(rows)
 }
 
-async fn fetch_cached_user<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+async fn populate_user_cache<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     cache: &mut BTreeMap<String, Option<UserRecord>>,
-    user_id: &str,
-) -> Result<Option<UserRecord>, BotError> {
-    if let Some(cached) = cache.get(user_id) {
-        return Ok(cached.clone());
+    user_ids: &[String],
+) -> Result<(), BotError> {
+    let missing: Vec<&str> = user_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|uid| !cache.contains_key(*uid))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
     }
-    let fetched = ctx.repo.get_user(user_id).await?;
-    cache.insert(user_id.to_owned(), fetched.clone());
-    Ok(fetched)
+
+    let fetched = ctx.repo.get_users_by_ids(&missing).await?;
+    for uid in missing {
+        cache.insert(uid.to_owned(), fetched.get(uid).cloned());
+    }
+    Ok(())
 }
 
 fn billing_card_keyboard(plan_id: &str, chat_id: &str, bot_username: &str) -> InlineKeyboardMarkup {
@@ -477,7 +535,7 @@ fn billing_card_keyboard(plan_id: &str, chat_id: &str, bot_username: &str) -> In
     }
 
     rows.push(vec![InlineKeyboardButton::url(
-        "🔔 Enable DM Reminders",
+        "🔔 DM Reminders",
         format!("https://t.me/{bot_username}?start=dm_{chat_id}"),
     )]);
 

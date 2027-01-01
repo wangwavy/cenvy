@@ -32,6 +32,7 @@ fn civil_date_parse_display_and_cycle_key() {
     assert_eq!(date.month(), 1);
     assert_eq!(date.day(), 31);
     assert_eq!(date.to_string(), "2027-01-31");
+    assert_eq!(date.format(), "2027-01-31");
     assert_eq!(date.cycle_key(), "2027-01");
 
     let min_date = CivilDate::parse("1970-01-01").expect("min date");
@@ -174,10 +175,14 @@ fn sgt_date_and_hour_from_unix_secs_handles_boundaries_and_overflow() {
         Err(LedgerError::InvalidDate)
     );
 
-    // Overflow in checked_add(28_800)
+    // Overflow in checked_add(28_800) and out-of-range i64::MIN
     assert_eq!(
         sgt_date_and_hour_from_unix_secs(i64::MAX),
         Err(LedgerError::ArithmeticOverflow)
+    );
+    assert_eq!(
+        sgt_date_and_hour_from_unix_secs(i64::MIN),
+        Err(LedgerError::InvalidDate)
     );
 }
 

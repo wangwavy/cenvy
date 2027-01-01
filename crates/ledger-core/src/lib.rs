@@ -13,8 +13,8 @@ pub use calendar::{
 };
 pub use error::LedgerError;
 pub use ledger::{
-    ClaimAction, ClaimTransition, CycleDebitRequest, build_cycle_debits, compute_member_balances,
-    transition_claim, validate_new_claim,
+    ClaimAction, ClaimTransition, CycleDebitRequest, CycleDebitSpec, build_cycle_debits,
+    compute_member_balances, transition_claim, validate_new_claim,
 };
 pub use reminders::{CycleRef, ReminderAction, ReminderEvalInput, evaluate_reminders};
 pub use splitting::{

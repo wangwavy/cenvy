@@ -1,5 +1,5 @@
-# Cloudflare Workers Free + D1 Free + single Cron Trigger configuration.
-# Set runtime secrets via `wrangler secret put <NAME>` (never commit secrets here).
+# Template for Cloudflare Workers Free + D1 Free + single Cron Trigger using the `--no-default-features` WASM-ready core.
+# Pending a `workers-rs` `D1Executor` entrypoint shim. Set runtime secrets via `wrangler secret put <NAME>`.
 name = "cenvy-bot"
 compatibility_date = "2026-12-01"
 main = "build/worker/shim.mjs"

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -107,6 +107,7 @@ struct MockTelegramApi {
     api_calls: AtomicUsize,
     sent_messages: Mutex<Vec<SendMessageRequest>>,
     raw_calls: Mutex<Vec<(String, serde_json::Value)>>,
+    forbidden_chat_ids: Mutex<BTreeSet<String>>,
 }
 
 impl Default for MockTelegramApi {
@@ -115,6 +116,7 @@ impl Default for MockTelegramApi {
             api_calls: AtomicUsize::new(0),
             sent_messages: Mutex::new(Vec::new()),
             raw_calls: Mutex::new(Vec::new()),
+            forbidden_chat_ids: Mutex::new(BTreeSet::new()),
         }
     }
 }
@@ -122,6 +124,13 @@ impl Default for MockTelegramApi {
 impl MockTelegramApi {
     fn call_count(&self) -> usize {
         self.api_calls.load(Ordering::SeqCst)
+    }
+
+    fn forbid_chat_id(&self, chat_id: impl Into<String>) {
+        self.forbidden_chat_ids
+            .lock()
+            .expect("lock")
+            .insert(chat_id.into());
     }
 
     fn fake_message(chat_id: i64) -> TelegramMessage {
@@ -212,6 +221,17 @@ impl TelegramApi for MockTelegramApi {
             .lock()
             .expect("lock")
             .push((method.to_owned(), payload.clone()));
+        let is_forbidden = payload
+            .get("chat_id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|id| self.forbidden_chat_ids.lock().expect("lock").contains(id));
+        if is_forbidden {
+            return Err(TelegramApiError {
+                status_code: 403,
+                description: "Forbidden: bot was blocked by the user".to_owned(),
+                retry_after_sec: None,
+            });
+        }
         Ok(serde_json::json!({ "ok": true, "message_id": 42 }))
     }
 }
@@ -607,4 +627,134 @@ async fn scheduled_outbox_drain_of_20_messages_uses_at_most_35_subrequests() {
         "subrequest budget exceeded: sql_calls={sql_calls}, api_calls={api_calls}, total={}",
         sql_calls + api_calls
     );
+}
+
+#[tokio::test]
+async fn multi_plan_tick_with_dm_disables_stays_within_45_subrequests() {
+    let app = setup_app().await;
+    let cipher = ProxyCipher::from_base64_key(&valid_test_key_b64()).expect("cipher");
+    let now_iso = "2026-04-02T01:00:00Z";
+    let due_iso = "2026-04-02T00:00:00Z";
+
+    // Seed 2 shared active members and 5 DM users that will return 403 Forbidden.
+    for (id, name) in [("1001", "Host"), ("1002", "Member")] {
+        app.repo()
+            .upsert_user(id, name, None, Some(true), Some(now_iso), now_iso)
+            .await
+            .expect("upsert shared user");
+    }
+    for i in 1..=5 {
+        let uid = format!("2000{i}");
+        app.repo()
+            .upsert_user(
+                &uid,
+                &format!("Blocked {i}"),
+                None,
+                Some(true),
+                Some(now_iso),
+                now_iso,
+            )
+            .await
+            .expect("upsert blocked user");
+        app.api().forbid_chat_id(&uid);
+    }
+
+    // Seed 2 active due plans on 2026-04-02 (no reminders due on day 0).
+    for idx in 1..=2 {
+        let plan_id = format!("pln_budget_{idx}");
+        let chat_id = format!("-100100{idx}");
+        let proxy_enc = cipher.encrypt("+6591234567", &chat_id).expect("encrypt");
+        app.repo()
+            .executor()
+            .execute(
+                "INSERT INTO plans (
+                    id, chat_id, name, host_user_id,
+                    paynow_proxy_type, paynow_proxy_enc, paynow_proxy_mask,
+                    total_cents, cadence, anchor_day, rounding_mode, host_participates,
+                    reminder_days_json, next_bill_date, cycle_count, status, created_at, updated_at
+                ) VALUES (?, ?, ?, '1001', 'mobile', ?, '+65 **** 4567', 2000, 'monthly', 2, 'host_safe_ceil', 1, '[3,7]', '2026-04-02', 0, 'active', ?, ?)",
+                &[
+                    SqlValue::Text(plan_id.clone()),
+                    SqlValue::Text(chat_id),
+                    SqlValue::Text(format!("Plan {idx}")),
+                    SqlValue::Text(proxy_enc),
+                    SqlValue::Text(now_iso.to_owned()),
+                    SqlValue::Text(now_iso.to_owned()),
+                ],
+            )
+            .await
+            .expect("insert due plan");
+        for uid in ["1001", "1002"] {
+            app.repo()
+                .executor()
+                .execute(
+                    "INSERT INTO plan_members (plan_id, user_id, status, snoozed_until, joined_at, updated_at)
+                     VALUES (?, ?, 'active', NULL, ?, ?)",
+                    &[
+                        SqlValue::Text(plan_id.clone()),
+                        SqlValue::Text(uid.to_owned()),
+                        SqlValue::Text(now_iso.to_owned()),
+                        SqlValue::Text(now_iso.to_owned()),
+                    ],
+                )
+                .await
+                .expect("insert plan member");
+        }
+    }
+
+    // Seed 15 pending outbox messages: 10 normal + 5 DMs returning 403.
+    for i in 0..15 {
+        let chat_id = if i < 5 {
+            format!("2000{}", i + 1)
+        } else {
+            format!("-100900{i}")
+        };
+        let payload = serde_json::json!({
+            "chat_id": chat_id,
+            "text": format!("Pending {i}")
+        })
+        .to_string();
+        app.repo()
+            .enqueue_outbox(
+                &format!("obx_mp_{i}"),
+                &format!("mp_dedupe_{i}"),
+                &chat_id,
+                "sendMessage",
+                &payload,
+                due_iso,
+            )
+            .await
+            .expect("enqueue pending outbox");
+    }
+
+    app.repo().executor().reset();
+
+    let stats = app
+        .handle_scheduled(TEST_UNIX_2026_04_02_0900_SGT)
+        .await
+        .expect("handle_scheduled");
+    let sql_calls = app.repo().executor().count();
+    let api_calls = app.api().call_count();
+    let total = sql_calls + api_calls;
+    println!("multi-plan subrequests: sql_calls={sql_calls}, api_calls={api_calls}, total={total}");
+
+    assert_eq!(stats.cycles_created, 2);
+    assert_eq!(stats.outbox_sent, 12);
+    assert_eq!(stats.outbox_retried, 0);
+    assert_eq!(stats.outbox_failed, 5);
+    assert_eq!(api_calls, 17);
+    assert!(
+        total <= 45,
+        "multi-plan subrequest budget exceeded: sql_calls={sql_calls}, api_calls={api_calls}, total={total}"
+    );
+
+    for i in 1..=5 {
+        let user = app
+            .repo()
+            .get_user(&format!("2000{i}"))
+            .await
+            .expect("get user")
+            .expect("user exists");
+        assert!(!user.dm_enabled, "expected dm_enabled=false for 2000{i}");
+    }
 }

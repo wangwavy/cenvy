@@ -4,6 +4,7 @@ use crate::error::LedgerError;
 use crate::splitting::{CycleSplitInput, compute_cycle_shares};
 use crate::types::{
     ClaimStatus, LedgerEntry, LedgerEntryKind, MemberStatus, PaymentClaim, Plan, PlanMember,
+    PlanStatus,
 };
 
 /// Input parameters for generating a recurring cycle's member debit entries.
@@ -16,6 +17,9 @@ pub struct CycleDebitRequest<'a> {
     pub cycle_index: u64,
     pub created_at: &'a str,
 }
+
+/// Spec-compatible alias for [`CycleDebitRequest`].
+pub type CycleDebitSpec<'a> = CycleDebitRequest<'a>;
 
 /// Host or member action applied to a pending payment claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,38 +46,41 @@ pub fn compute_member_balances(
     let mut balances: BTreeMap<String, i64> = BTreeMap::new();
 
     for entry in entries {
-        let current = balances.get(&entry.member_user_id).copied().unwrap_or(0);
-        let updated = match entry.kind {
-            LedgerEntryKind::Debit | LedgerEntryKind::OneOffDebit => {
-                if entry.amount_cents <= 0 {
-                    return Err(LedgerError::InvalidAmount);
+        let apply_delta = |current: i64| -> Result<i64, LedgerError> {
+            match entry.kind {
+                LedgerEntryKind::Debit | LedgerEntryKind::OneOffDebit => {
+                    if entry.amount_cents <= 0 {
+                        return Err(LedgerError::InvalidAmount);
+                    }
+                    current
+                        .checked_add(entry.amount_cents)
+                        .ok_or(LedgerError::ArithmeticOverflow)
                 }
-                current
-                    .checked_add(entry.amount_cents)
-                    .ok_or(LedgerError::ArithmeticOverflow)?
-            }
-            LedgerEntryKind::PaymentConfirmed | LedgerEntryKind::CreditPrepay => {
-                if entry.amount_cents <= 0 {
-                    return Err(LedgerError::InvalidAmount);
+                LedgerEntryKind::PaymentConfirmed | LedgerEntryKind::CreditPrepay => {
+                    if entry.amount_cents <= 0 {
+                        return Err(LedgerError::InvalidAmount);
+                    }
+                    current
+                        .checked_sub(entry.amount_cents)
+                        .ok_or(LedgerError::ArithmeticOverflow)
                 }
-                current
-                    .checked_sub(entry.amount_cents)
-                    .ok_or(LedgerError::ArithmeticOverflow)?
-            }
-            LedgerEntryKind::Adjustment => {
-                if entry.amount_cents == 0 {
-                    return Err(LedgerError::InvalidAmount);
+                LedgerEntryKind::Adjustment => {
+                    if entry.amount_cents == 0 {
+                        return Err(LedgerError::InvalidAmount);
+                    }
+                    current
+                        .checked_add(entry.amount_cents)
+                        .ok_or(LedgerError::ArithmeticOverflow)
                 }
-                current
-                    .checked_add(entry.amount_cents)
-                    .ok_or(LedgerError::ArithmeticOverflow)?
             }
         };
 
-        if let Some(slot) = balances.get_mut(&entry.member_user_id) {
-            *slot = updated;
-        } else {
-            balances.insert(entry.member_user_id.clone(), updated);
+        match balances.get_mut(&entry.member_user_id) {
+            Some(slot) => *slot = apply_delta(*slot)?,
+            None => {
+                let updated = apply_delta(0)?;
+                balances.insert(entry.member_user_id.clone(), updated);
+            }
         }
     }
 
@@ -85,6 +92,10 @@ pub fn build_cycle_debits(
     req: &CycleDebitRequest<'_>,
     mut id_factory: impl FnMut(&str) -> String,
 ) -> Result<Vec<LedgerEntry>, LedgerError> {
+    if req.plan.status != PlanStatus::Active {
+        return Ok(Vec::new());
+    }
+
     let billable_member_ids: Vec<&str> = req
         .members
         .iter()
@@ -160,9 +171,14 @@ pub fn transition_claim(
     if claim.status != ClaimStatus::Pending {
         return Err(LedgerError::ClaimNotPending);
     }
+    if actor_user_id.trim().is_empty() || host_user_id.trim().is_empty() {
+        return Err(LedgerError::Unauthorized);
+    }
 
     let is_authorized = match action {
-        ClaimAction::Confirm | ClaimAction::Reject => actor_user_id == host_user_id,
+        ClaimAction::Confirm | ClaimAction::Reject => {
+            actor_user_id == host_user_id && actor_user_id != claim.member_user_id
+        }
         ClaimAction::Cancel => {
             actor_user_id == host_user_id || actor_user_id == claim.member_user_id
         }

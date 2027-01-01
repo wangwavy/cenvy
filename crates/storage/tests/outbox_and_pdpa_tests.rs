@@ -7,9 +7,9 @@ use ledger_core::{
 };
 use paynow_qr::PayNowProxy;
 use storage::{
-    CenvyRepository, CreatePlanInput, ExportedLedgerRow, ForgetResult, OutboxMessageRecord,
-    OutboxOutcome, PlanPatch, ProxyCipher, SetupSessionRecord, SqlExecutor, SqlValue,
-    SqliteExecutor, run_migrations,
+    CenvyRepository, ChatLedgerExport, CreatePlanInput, ExportedLedgerRow, ForgetResult,
+    OutboxMessageRecord, OutboxOutcome, PlanPatch, ProxyCipher, SetupSessionRecord, SqlExecutor,
+    SqlValue, SqliteExecutor, run_migrations,
 };
 
 fn test_cipher() -> ProxyCipher {
@@ -791,5 +791,419 @@ async fn apply_outbox_outcomes_batches_sent_reschedule_and_failed_atomically() {
     assert_eq!(
         fail_row.get_opt_str(2).expect("last_error"),
         Some("403 Bot Blocked")
+    );
+}
+
+#[tokio::test]
+async fn export_chat_ledger_csv_neutralizes_formula_injection_in_text_fields() {
+    let cases = [
+        (
+            r#"=HYPERLINK("http://evil")"#,
+            r#""'=HYPERLINK(""http://evil"")""#,
+            "@SUM(1+1)",
+            "'@SUM(1+1)",
+            -1200_i64,
+        ),
+        ("-1+1", "'-1+1", "+2+2", "'+2+2", 500_i64),
+        ("\tcmd", "'\tcmd", "\r\n=1+1", "\"'\r\n=1+1\"", 0_i64),
+    ];
+
+    let rows = cases
+        .iter()
+        .enumerate()
+        .map(
+            |(idx, (plan_name, _, note, _, amount_cents))| ExportedLedgerRow {
+                plan_id: format!("p{idx}"),
+                plan_name: (*plan_name).to_owned(),
+                proxy_mask: "+65 **** 4567".to_owned(),
+                entry_id: format!("e{idx}"),
+                cycle_id: None,
+                member_user_id: "u1".to_owned(),
+                kind: "adjustment".to_owned(),
+                amount_cents: *amount_cents,
+                note: Some((*note).to_owned()),
+                created_at: "2026-02-15T00:00:00Z".to_owned(),
+            },
+        )
+        .collect();
+
+    let export = ChatLedgerExport {
+        chat_id: "chat_formula".to_owned(),
+        rows,
+    };
+    let csv = export.to_csv();
+
+    let mut expected = String::from(
+        "plan_id,plan_name,proxy_mask,entry_id,cycle_id,member_user_id,kind,amount_cents,note,created_at\r\n",
+    );
+    for (idx, (_, expected_name, _, expected_note, amount_cents)) in cases.iter().enumerate() {
+        expected.push_str(&format!(
+            "p{idx},{expected_name},+65 **** 4567,e{idx},,u1,adjustment,{amount_cents},{expected_note},2026-02-15T00:00:00Z\r\n"
+        ));
+    }
+
+    assert_eq!(csv, expected);
+}
+
+#[tokio::test]
+async fn forget_user_purges_pending_dm_outbox_and_cross_chat_setup_sessions_only() {
+    let repo = setup_repo().await;
+
+    repo.upsert_user(
+        "u1",
+        "Alice",
+        Some("alice"),
+        Some(true),
+        Some("2026-01-01T00:00:00Z"),
+        "2026-01-01T00:00:00Z",
+    )
+    .await
+    .expect("upsert u1");
+
+    // Enqueue pending DM for u1, already-sent DM for u1, group message, and DM for u2.
+    assert!(
+        repo.enqueue_outbox(
+            "ob_u1_pending",
+            "k1",
+            "u1",
+            "sendMessage",
+            r#"{"text":"rem"}"#,
+            "2026-02-15T01:00:00Z",
+        )
+        .await
+        .expect("enqueue u1 pending")
+    );
+    assert!(
+        repo.enqueue_outbox(
+            "ob_u1_sent",
+            "k2",
+            "u1",
+            "sendMessage",
+            r#"{"text":"old"}"#,
+            "2026-02-15T01:00:00Z",
+        )
+        .await
+        .expect("enqueue u1 sent")
+    );
+    repo.mark_outbox_sent("ob_u1_sent", "2026-02-15T01:01:00Z")
+        .await
+        .expect("mark u1 sent");
+    assert!(
+        repo.enqueue_outbox(
+            "ob_group",
+            "k3",
+            "-100123",
+            "sendMessage",
+            r#"{"text":"group"}"#,
+            "2026-02-15T01:00:00Z",
+        )
+        .await
+        .expect("enqueue group")
+    );
+    assert!(
+        repo.enqueue_outbox(
+            "ob_u2_pending",
+            "k4",
+            "u2",
+            "sendMessage",
+            r#"{"text":"u2"}"#,
+            "2026-02-15T01:00:00Z",
+        )
+        .await
+        .expect("enqueue u2")
+    );
+
+    // Save setup sessions across multiple chats for u1 plus unrelated and suffix-colliding users.
+    for key in [
+        "-1001:u1",
+        "-1002:u1",
+        "dm:u1",
+        "-1001:u10",
+        "-1001:other_u1",
+        "-1001:u2",
+    ] {
+        repo.save_setup_session(key, "newplan", "{}", "2026-02-20T00:00:00Z")
+            .await
+            .expect("save setup session");
+    }
+
+    let result = repo
+        .forget_user("u1", "2026-02-15T02:00:00Z")
+        .await
+        .expect("forget_user u1");
+    assert_eq!(result, ForgetResult::Forgotten);
+
+    let remaining_outbox: Vec<String> = repo
+        .executor()
+        .query_all("SELECT id FROM outbox_messages ORDER BY id ASC", &[])
+        .await
+        .expect("query outbox")
+        .iter()
+        .map(|row| row.get_str(0).expect("id").to_owned())
+        .collect();
+    assert_eq!(
+        remaining_outbox,
+        vec!["ob_group", "ob_u1_sent", "ob_u2_pending"]
+    );
+
+    let remaining_sessions: Vec<String> = repo
+        .executor()
+        .query_all("SELECT key FROM setup_sessions ORDER BY key ASC", &[])
+        .await
+        .expect("query setup_sessions")
+        .iter()
+        .map(|row| row.get_str(0).expect("key").to_owned())
+        .collect();
+    assert_eq!(
+        remaining_sessions,
+        vec!["-1001:other_u1", "-1001:u10", "-1001:u2"]
+    );
+}
+
+#[tokio::test]
+async fn claim_due_outbox_with_lease_prevents_duplicate_claims_until_expiry() {
+    let repo = setup_repo().await;
+
+    assert!(
+        repo.enqueue_outbox(
+            "ob_lease_1",
+            "kl_1",
+            "u1",
+            "sendMessage",
+            r#"{"text":"1"}"#,
+            "2026-02-15T01:00:00Z",
+        )
+        .await
+        .expect("enqueue ob_lease_1")
+    );
+    assert!(
+        repo.enqueue_outbox(
+            "ob_lease_2",
+            "kl_2",
+            "u2",
+            "sendMessage",
+            r#"{"text":"2"}"#,
+            "2026-02-15T01:01:00Z",
+        )
+        .await
+        .expect("enqueue ob_lease_2")
+    );
+
+    assert!(
+        repo.claim_due_outbox_with_lease("2026-02-15T01:02:00Z", "2026-02-15T01:05:00Z", 0)
+            .await
+            .expect("limit 0")
+            .is_empty()
+    );
+
+    let first_claim = repo
+        .claim_due_outbox_with_lease("2026-02-15T01:02:00Z", "2026-02-15T01:05:00Z", 1)
+        .await
+        .expect("first leased claim");
+    assert_eq!(first_claim.len(), 1);
+    assert_eq!(first_claim[0].id, "ob_lease_1");
+    assert_eq!(first_claim[0].next_attempt_at, "2026-02-15T01:05:00Z");
+
+    // Second caller during the lease window gets only the unleased item, not ob_lease_1.
+    let second_claim = repo
+        .claim_due_outbox_with_lease("2026-02-15T01:02:30Z", "2026-02-15T01:05:30Z", 10)
+        .await
+        .expect("second leased claim");
+    assert_eq!(second_claim.len(), 1);
+    assert_eq!(second_claim[0].id, "ob_lease_2");
+
+    // Third caller while both leases are active gets nothing.
+    let third_claim = repo
+        .claim_due_outbox_with_lease("2026-02-15T01:04:59Z", "2026-02-15T01:08:00Z", 10)
+        .await
+        .expect("third leased claim");
+    assert!(third_claim.is_empty());
+
+    // Once ob_lease_1's lease expires at 01:05:00Z, it can be reclaimed.
+    let reclaimed = repo
+        .claim_due_outbox_with_lease("2026-02-15T01:05:00Z", "2026-02-15T01:08:00Z", 10)
+        .await
+        .expect("reclaim expired lease");
+    assert_eq!(reclaimed.len(), 1);
+    assert_eq!(reclaimed[0].id, "ob_lease_1");
+}
+
+#[tokio::test]
+async fn apply_outbox_outcomes_and_disable_dms_updates_outbox_and_users_in_one_batch() {
+    let repo = setup_repo().await;
+
+    repo.apply_outbox_outcomes_and_disable_dms(&[], &[], "2026-02-15T01:00:00Z")
+        .await
+        .expect("empty batch is no-op");
+
+    for uid in ["dm_u1", "dm_u2", "dm_u3"] {
+        repo.upsert_user(uid, uid, None, Some(true), None, "2026-01-01T00:00:00Z")
+            .await
+            .expect("upsert user");
+    }
+
+    for (id, dedupe, chat_id) in [
+        ("ob_ok", "dk_ok", "dm_u3"),
+        ("ob_403_1", "dk_403_1", "dm_u1"),
+        ("ob_403_2", "dk_403_2", "dm_u2"),
+    ] {
+        assert!(
+            repo.enqueue_outbox(
+                id,
+                dedupe,
+                chat_id,
+                "sendMessage",
+                r#"{"text":"rem"}"#,
+                "2026-02-15T01:00:00Z",
+            )
+            .await
+            .expect("enqueue outbox")
+        );
+    }
+
+    let outcomes = [
+        OutboxOutcome::Sent {
+            id: "ob_ok".to_owned(),
+            now_iso: "2026-02-15T01:00:10Z".to_owned(),
+        },
+        OutboxOutcome::Reschedule {
+            id: "ob_403_1".to_owned(),
+            next_attempt_at: "2026-02-15T01:00:10Z".to_owned(),
+            error: "403 Forbidden".to_owned(),
+            mark_failed: true,
+        },
+        OutboxOutcome::Reschedule {
+            id: "ob_403_2".to_owned(),
+            next_attempt_at: "2026-02-15T01:05:00Z".to_owned(),
+            error: "429 Too Many Requests".to_owned(),
+            mark_failed: false,
+        },
+    ];
+    let disable_ids = vec!["dm_u1".to_owned(), "dm_u2".to_owned()];
+
+    repo.apply_outbox_outcomes_and_disable_dms(&outcomes, &disable_ids, "2026-02-15T01:00:10Z")
+        .await
+        .expect("combined batch");
+
+    assert!(
+        !repo
+            .get_user("dm_u1")
+            .await
+            .expect("u1")
+            .expect("exists")
+            .dm_enabled
+    );
+    assert!(
+        !repo
+            .get_user("dm_u2")
+            .await
+            .expect("u2")
+            .expect("exists")
+            .dm_enabled
+    );
+    assert!(
+        repo.get_user("dm_u3")
+            .await
+            .expect("u3")
+            .expect("exists")
+            .dm_enabled
+    );
+
+    let ok_status = repo
+        .executor()
+        .query_one("SELECT status FROM outbox_messages WHERE id = 'ob_ok'", &[])
+        .await
+        .expect("query ob_ok")
+        .expect("exists");
+    assert_eq!(ok_status.get_str(0).expect("status"), "sent");
+
+    let failed_status = repo
+        .executor()
+        .query_one(
+            "SELECT status, attempts FROM outbox_messages WHERE id = 'ob_403_1'",
+            &[],
+        )
+        .await
+        .expect("query ob_403_1")
+        .expect("exists");
+    assert_eq!(failed_status.get_str(0).expect("status"), "failed");
+    assert_eq!(failed_status.get_i64(1).expect("attempts"), 1);
+
+    let retry_due = repo
+        .claim_due_outbox("2026-02-15T01:05:00Z", 10)
+        .await
+        .expect("claim retry");
+    assert_eq!(retry_due.len(), 1);
+    assert_eq!(retry_due[0].id, "ob_403_2");
+}
+
+#[tokio::test]
+async fn record_reminders_sent_batch_is_idempotent_and_handles_empty() {
+    let repo = setup_repo().await;
+
+    repo.record_reminders_sent_batch(&[])
+        .await
+        .expect("empty batch");
+
+    repo.record_reminders_sent_batch(&[
+        ("plan_b", "cyc_b", "u1", 7, "2026-02-08T09:00:00Z"),
+        ("plan_b", "cyc_b", "u1", 7, "2026-02-08T09:05:00Z"),
+        ("plan_b", "cyc_b", "u1", 3, "2026-02-12T09:00:00Z"),
+        ("plan_b", "cyc_b", "u2", 0, "2026-02-15T09:00:00Z"),
+    ])
+    .await
+    .expect("batch insert reminders");
+
+    let sent = repo
+        .list_sent_reminder_offsets("cyc_b")
+        .await
+        .expect("list sent offsets");
+    assert_eq!(
+        sent,
+        BTreeSet::from([
+            ("u1".to_owned(), 3),
+            ("u1".to_owned(), 7),
+            ("u2".to_owned(), 0),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn purge_expired_setup_sessions_removes_only_expired_and_boundary_rows() {
+    let repo = setup_repo().await;
+
+    repo.save_setup_session("s_old", "newplan", "{}", "2026-02-15T00:59:59Z")
+        .await
+        .expect("save s_old");
+    repo.save_setup_session("s_boundary", "newplan", "{}", "2026-02-15T01:00:00Z")
+        .await
+        .expect("save s_boundary");
+    repo.save_setup_session("s_live", "newplan", "{}", "2026-02-15T01:00:01Z")
+        .await
+        .expect("save s_live");
+
+    let deleted = repo
+        .purge_expired_setup_sessions("2026-02-15T01:00:00Z")
+        .await
+        .expect("purge expired");
+    assert_eq!(deleted, 2);
+
+    assert_eq!(
+        repo.get_setup_session("s_old", "2026-02-15T00:00:00Z")
+            .await
+            .expect("get s_old"),
+        None
+    );
+    assert_eq!(
+        repo.get_setup_session("s_boundary", "2026-02-15T00:00:00Z")
+            .await
+            .expect("get s_boundary"),
+        None
+    );
+    assert!(
+        repo.get_setup_session("s_live", "2026-02-15T01:00:00Z")
+            .await
+            .expect("get s_live")
+            .is_some()
     );
 }

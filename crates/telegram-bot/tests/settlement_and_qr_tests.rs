@@ -57,7 +57,9 @@ struct MockTelegramApi {
     fail_ephemeral_photo: AtomicBool,
     fail_dm_photo: AtomicBool,
     fail_send_message: AtomicBool,
+    fail_dm_send_message_403: AtomicBool,
     next_message_id: AtomicU64,
+    sent_message_ids: Mutex<Vec<i64>>,
 }
 
 impl MockTelegramApi {
@@ -70,11 +72,39 @@ impl MockTelegramApi {
 
     fn clear_records(&self) {
         self.sent_messages.lock().expect("lock").clear();
+        self.sent_message_ids.lock().expect("lock").clear();
         self.sent_photos.lock().expect("lock").clear();
         self.sent_documents.lock().expect("lock").clear();
         self.edited_messages.lock().expect("lock").clear();
         self.answered_callbacks.lock().expect("lock").clear();
         self.deleted_messages.lock().expect("lock").clear();
+    }
+
+    fn last_prompt_msg(&self, chat_id: i64) -> TelegramMessage {
+        let message_id = *self
+            .sent_message_ids
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("at least one sent message");
+        TelegramMessage {
+            message_id,
+            from: None,
+            chat: TelegramChat {
+                id: chat_id,
+                chat_type: if chat_id < 0 {
+                    "supergroup".to_string()
+                } else {
+                    "private".to_string()
+                },
+                title: None,
+                username: None,
+            },
+            text: Some("bot prompt".to_string()),
+            caption: None,
+            photo: Vec::new(),
+            reply_to_message: None,
+        }
     }
 
     fn all_outbound_text(&self) -> String {
@@ -144,7 +174,19 @@ impl TelegramApi for MockTelegramApi {
                 retry_after_sec: None,
             });
         }
-        Ok(self.fake_msg(chat_id, text))
+        if chat_id > 0 && self.fail_dm_send_message_403.load(Ordering::Relaxed) {
+            return Err(TelegramApiError {
+                status_code: 403,
+                description: "Forbidden: bot was blocked by the user".to_string(),
+                retry_after_sec: None,
+            });
+        }
+        let msg = self.fake_msg(chat_id, text);
+        self.sent_message_ids
+            .lock()
+            .expect("lock")
+            .push(msg.message_id);
+        Ok(msg)
     }
 
     async fn send_photo(&self, req: SendPhotoRequest) -> Result<TelegramMessage, TelegramApiError> {
@@ -388,7 +430,7 @@ async fn qr_callback_sends_ephemeral_paynow_png_with_masked_proxy_and_exact_amou
     assert!(caption.contains(MASKED_MOBILE));
     assert!(caption.contains("202604"));
 
-    // Verify `[ ✅ I've Paid S$3.50 ]` button with CallbackAction::Paid.
+    // Verify `[ ✅ I Paid S$3.50 ]` button with CallbackAction::Paid.
     let Some(ReplyMarkup::InlineKeyboard(kb)) = &photo.reply_markup else {
         panic!("expected inline keyboard on QR photo");
     };
@@ -396,7 +438,7 @@ async fn qr_callback_sends_ephemeral_paynow_png_with_masked_proxy_and_exact_amou
         .inline_keyboard
         .iter()
         .flatten()
-        .find(|b| b.text.contains("I've Paid S$3.50"))
+        .find(|b| b.text.contains("I Paid S$3.50"))
         .expect("paid button");
     assert_eq!(
         paid_btn.callback_data.as_deref().and_then(decode_callback),
@@ -1044,7 +1086,7 @@ async fn join_and_snooze_callbacks_update_membership_and_snooze_date() {
         api.answered_callbacks.lock().expect("lock")[0]
             .text
             .as_deref(),
-        Some("Reminders snoozed for 48 hours.")
+        Some("Snoozed for 48 hours.")
     );
 }
 
@@ -1097,7 +1139,7 @@ async fn router_preserves_dm_opt_in_and_ignores_unrelated_group_text() {
     assert!(
         api.sent_messages.lock().expect("lock")[0]
             .text
-            .contains("Cenvy Commands")
+            .contains("<b>Commands</b>")
     );
 
     // Unknown callback payload still answers callback query.
@@ -1225,9 +1267,11 @@ async fn paid_sends_host_dm_copy_when_enabled_and_router_handles_setup_replies()
         .await
         .expect("newplan");
 
+    let mut name_msg = group_msg(GROUP_CHAT_ID, 122, host, "Netflix Ultra");
+    name_msg.reply_to_message = Some(Box::new(api.last_prompt_msg(GROUP_CHAT_ID)));
     let name_reply = TelegramUpdate {
         update_id: 92,
-        message: Some(group_msg(GROUP_CHAT_ID, 122, host, "Netflix Ultra")),
+        message: Some(name_msg),
         callback_query: None,
     };
     handle_telegram_update(&name_reply, &ctx)
@@ -1236,9 +1280,8 @@ async fn paid_sends_host_dm_copy_when_enabled_and_router_handles_setup_replies()
 
     let msgs = api.sent_messages.lock().expect("lock");
     assert_eq!(msgs.len(), 2);
-    assert!(msgs[0].text.contains("New Plan (1/7)"));
-    assert!(msgs[1].text.contains("New Plan (2/7)"));
-    assert!(msgs[1].text.contains("Netflix Ultra"));
+    assert!(msgs[0].text.contains("<b>1/7</b>"));
+    assert!(msgs[1].text.contains("<b>2/7</b>"));
 }
 
 struct FailingSqlExecutor;
@@ -1508,5 +1551,280 @@ async fn qr_callback_returns_friendly_alert_when_proxy_redacted() {
     assert_eq!(
         answers[0].text.as_deref(),
         Some("This plan's PayNow details have been redacted.")
+    );
+}
+
+#[tokio::test]
+async fn casual_group_message_and_forget_do_not_insert_or_reinsert_user_row() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    // 1. Casual group message from an unseen user MUST NOT create a row in `users`.
+    let stranger = user(777, "Stranger", Some("stranger"));
+    let chatter = TelegramUpdate {
+        update_id: 170,
+        message: Some(group_msg(
+            GROUP_CHAT_ID,
+            170,
+            stranger,
+            "anyone free for lunch?",
+        )),
+        callback_query: None,
+    };
+    handle_telegram_update(&chatter, &ctx)
+        .await
+        .expect("casual message");
+    assert!(repo.get_user("777").await.expect("get user").is_none());
+
+    // 2. Unrecognized slash command from an unseen user MUST NOT create a row in `users`.
+    let unknown_cmd_user = user(778, "OtherBotUser", None);
+    let unknown_cmd = TelegramUpdate {
+        update_id: 171,
+        message: Some(group_msg(
+            GROUP_CHAT_ID,
+            171,
+            unknown_cmd_user,
+            "/otherbotcmd",
+        )),
+        callback_query: None,
+    };
+    handle_telegram_update(&unknown_cmd, &ctx)
+        .await
+        .expect("unknown cmd");
+    assert!(repo.get_user("778").await.expect("get user").is_none());
+
+    // 3. Forgotten user who runs /forget and then chats in group MUST NOT be re-inserted / overwritten.
+    let alice = user(779, "Alice Tan", Some("alicetan"));
+    repo.upsert_user(
+        "779",
+        "Alice Tan",
+        Some("alicetan"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("seed alice");
+
+    let forget_upd = TelegramUpdate {
+        update_id: 172,
+        message: Some(group_msg(GROUP_CHAT_ID, 172, alice.clone(), "/forget")),
+        callback_query: None,
+    };
+    handle_telegram_update(&forget_upd, &ctx)
+        .await
+        .expect("forget");
+    let forgotten = repo
+        .get_user("779")
+        .await
+        .expect("get")
+        .expect("erased row");
+    assert_eq!(forgotten.display_name, "Former Member");
+    assert!(!forgotten.dm_enabled);
+
+    let after_forget_chat = TelegramUpdate {
+        update_id: 173,
+        message: Some(group_msg(GROUP_CHAT_ID, 173, alice, "just chatting here")),
+        callback_query: None,
+    };
+    handle_telegram_update(&after_forget_chat, &ctx)
+        .await
+        .expect("post-forget chatter");
+    let still_forgotten = repo
+        .get_user("779")
+        .await
+        .expect("get")
+        .expect("erased row");
+    assert_eq!(still_forgotten.display_name, "Former Member");
+    assert!(!still_forgotten.dm_enabled);
+}
+
+#[tokio::test]
+async fn join_callback_rejects_wrong_chat_id() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    seed_plan(&repo, "pln-1", 10).await;
+    let intruder = user(30, "Intruder", None);
+
+    let wrong_chat_join = callback_update(
+        180,
+        "cq-join-wrong-chat",
+        intruder,
+        -1009999999,
+        180,
+        &CallbackAction::Join {
+            plan_id: "pln-1".to_string(),
+        },
+    );
+    handle_telegram_update(&wrong_chat_join, &ctx)
+        .await
+        .expect("wrong chat join");
+
+    assert!(
+        repo.list_plan_members("pln-1")
+            .await
+            .expect("members")
+            .is_empty()
+    );
+    let answers = api.answered_callbacks.lock().expect("lock");
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].show_alert, Some(true));
+    assert_eq!(
+        answers[0].text.as_deref(),
+        Some("Join from the plan's group chat.")
+    );
+}
+
+#[tokio::test]
+async fn snooze_callback_rejects_non_member_and_archived_plan() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    seed_plan(&repo, "pln-snz", 10).await;
+    let outsider = user(40, "Outsider", None);
+
+    // 1. Non-member tapping Snooze gets "Join this plan first." and is not inserted.
+    let non_member_snz = callback_update(
+        190,
+        "cq-snz-nonmember",
+        outsider,
+        GROUP_CHAT_ID,
+        190,
+        &CallbackAction::Snooze {
+            plan_id: "pln-snz".to_string(),
+        },
+    );
+    handle_telegram_update(&non_member_snz, &ctx)
+        .await
+        .expect("non-member snooze");
+
+    assert!(
+        repo.list_plan_members("pln-snz")
+            .await
+            .expect("members")
+            .is_empty()
+    );
+    {
+        let answers = api.answered_callbacks.lock().expect("lock");
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].show_alert, Some(true));
+        assert_eq!(answers[0].text.as_deref(), Some("Join this plan first."));
+    }
+
+    // 2. Active member on an archived plan gets "Plan is archived." and snooze is not set.
+    api.clear_records();
+    let member = user(41, "Member", None);
+    repo.upsert_plan_member("pln-snz", "41", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("add member");
+    repo.update_plan(
+        "pln-snz",
+        &PlanPatch {
+            status: Some(PlanStatus::Archived),
+            ..PlanPatch::default()
+        },
+        NOW_ISO,
+    )
+    .await
+    .expect("archive");
+
+    let arch_snz = callback_update(
+        191,
+        "cq-snz-archived",
+        member,
+        GROUP_CHAT_ID,
+        191,
+        &CallbackAction::Snooze {
+            plan_id: "pln-snz".to_string(),
+        },
+    );
+    handle_telegram_update(&arch_snz, &ctx)
+        .await
+        .expect("archived snooze");
+
+    let members = repo.list_plan_members("pln-snz").await.expect("members");
+    assert_eq!(members[0].snoozed_until_sgt, None);
+    let answers = api.answered_callbacks.lock().expect("lock");
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].show_alert, Some(true));
+    assert_eq!(answers[0].text.as_deref(), Some("Plan is archived."));
+}
+
+#[tokio::test]
+async fn direct_dm_403_in_qr_and_paid_auto_disables_dm_enabled() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    api.fail_ephemeral_photo.store(true, Ordering::Relaxed);
+    api.fail_dm_photo.store(true, Ordering::Relaxed);
+    api.fail_dm_send_message_403.store(true, Ordering::Relaxed);
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    seed_plan(&repo, "pln-403", 10).await;
+    repo.set_user_dm_enabled("10", true, NOW_ISO)
+        .await
+        .expect("enable host dm");
+    repo.upsert_user("20", "Alice", None, Some(true), Some(NOW_ISO), NOW_ISO)
+        .await
+        .expect("enable alice dm");
+    add_debit(&repo, "led-403", "pln-403", 20, 350).await;
+
+    let alice = user(20, "Alice", None);
+
+    // 1. handle_qr: DM photo 403 auto-disables Alice's dm_enabled and falls back to deep link.
+    handle_telegram_update(
+        &callback_update(
+            200,
+            "cq-qr-403",
+            alice.clone(),
+            GROUP_CHAT_ID,
+            200,
+            &CallbackAction::Qr {
+                plan_id: "pln-403".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("qr 403");
+    assert!(
+        !repo
+            .get_user("20")
+            .await
+            .expect("get alice")
+            .expect("exists")
+            .dm_enabled
+    );
+
+    // 2. handle_paid: host DM copy 403 auto-disables Host's dm_enabled.
+    handle_telegram_update(
+        &callback_update(
+            201,
+            "cq-paid-403",
+            alice,
+            GROUP_CHAT_ID,
+            201,
+            &CallbackAction::Paid {
+                plan_id: "pln-403".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("paid host dm 403");
+    assert!(
+        !repo
+            .get_user("10")
+            .await
+            .expect("get host")
+            .expect("exists")
+            .dm_enabled
     );
 }

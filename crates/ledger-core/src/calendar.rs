@@ -84,6 +84,11 @@ impl CivilDate {
         self.day
     }
 
+    /// Formats the civil date as `"YYYY-MM-DD"`.
+    pub fn format(self) -> String {
+        self.to_string()
+    }
+
     /// Formats the billing cycle key as `"YYYY-MM"`.
     pub fn cycle_key(self) -> String {
         format!("{:04}-{:02}", self.year, self.month)

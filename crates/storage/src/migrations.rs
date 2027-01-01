@@ -115,6 +115,14 @@ pub const INITIAL_MIGRATION_STATEMENTS: &[&str] = &[
     ON ledger_entries(plan_id, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_outbox_due
     ON outbox_messages(status, next_attempt_at)",
+    "CREATE INDEX IF NOT EXISTS idx_plans_host_status
+    ON plans(host_user_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_plan_members_user
+    ON plan_members(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_billing_cycles_plan_idx
+    ON billing_cycles(plan_id, cycle_index DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_setup_sessions_expires
+    ON setup_sessions(expires_at)",
 ];
 
 /// Runs all initial schema migrations atomically and idempotently.

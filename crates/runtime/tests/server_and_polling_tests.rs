@@ -237,6 +237,17 @@ async fn axum_server_enforces_routes_auth_limits_and_persists_start_update() {
         .expect("wrong secret request");
     assert_eq!(wrong_secret.status(), 401);
 
+    // POST /webhook with duplicate secret headers -> 401
+    let dup_secret = client
+        .post(format!("{base_url}/webhook"))
+        .header("X-Telegram-Bot-Api-Secret-Token", TEST_WEBHOOK_SECRET)
+        .header("X-Telegram-Bot-Api-Secret-Token", TEST_WEBHOOK_SECRET)
+        .body(r#"{"update_id":1}"#)
+        .send()
+        .await
+        .expect("duplicate secret request");
+    assert_eq!(dup_secret.status(), 401);
+
     // POST /webhook with valid secret + malformed JSON -> 400
     let bad_json = client
         .post(format!("{base_url}/webhook"))
@@ -423,20 +434,33 @@ async fn register_webhook_validates_inputs_and_calls_set_webhook() {
         "http://example.com/webhook",
         "ftp://example.com/webhook",
         "https://",
+        "https:///webhook",
+        "https://example.com/my webhook",
+        "https://exa mple.com/webhook",
         "",
     ] {
         let err = register_webhook(&api, bad_url, TEST_WEBHOOK_SECRET)
             .await
-            .expect_err("non-https url rejected");
+            .expect_err("invalid url rejected");
         assert!(matches!(err, RuntimeError::Config(_)));
         assert!(!err.to_string().contains(TEST_WEBHOOK_SECRET));
     }
 
-    for bad_secret in ["", "   "] {
+    let too_long_secret = "a".repeat(257);
+    for bad_secret in [
+        "",
+        "   ",
+        "bad!secret",
+        "has space",
+        too_long_secret.as_str(),
+    ] {
         let err = register_webhook(&api, "https://cenvy.example/webhook", bad_secret)
             .await
-            .expect_err("empty secret rejected");
+            .expect_err("invalid secret rejected");
         assert!(matches!(err, RuntimeError::Config(_)));
+        if !bad_secret.trim().is_empty() {
+            assert!(!err.to_string().contains(bad_secret));
+        }
     }
 
     assert!(api.raw_calls.lock().expect("lock").is_empty());

@@ -367,8 +367,12 @@ fn rs_compute_ecc(data: &[u8], generator: &[u8]) -> [u8; MAX_ECC_PER_BLOCK] {
         rem.copy_within(1..ecc_len, 0);
         rem[ecc_len - 1] = 0;
         if factor != 0 {
+            let log_factor = usize::from(GF_LOG[factor as usize]);
             for j in 0..ecc_len {
-                rem[j] ^= gf_mul(generator[j], factor);
+                let coeff = generator[j];
+                if coeff != 0 {
+                    rem[j] ^= GF_EXP[usize::from(GF_LOG[coeff as usize]) + log_factor];
+                }
             }
         }
     }

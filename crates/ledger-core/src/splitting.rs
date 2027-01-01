@@ -73,13 +73,15 @@ pub fn compute_cycle_shares(input: &CycleSplitInput<'_>) -> Result<CycleSplitRes
         return Err(LedgerError::InvalidAmount);
     }
 
-    let mut unique_members = BTreeSet::new();
+    let mut unique_members: Vec<&str> = Vec::with_capacity(input.billable_member_ids.len());
     for &member_id in input.billable_member_ids {
         if member_id.trim().is_empty() {
             return Err(LedgerError::InvalidParticipants);
         }
-        unique_members.insert(member_id);
+        unique_members.push(member_id);
     }
+    unique_members.sort_unstable();
+    unique_members.dedup();
 
     if unique_members.is_empty() {
         return Ok(CycleSplitResult {
@@ -197,6 +199,9 @@ pub fn compute_one_off_split(
         let count =
             u64::try_from(input.participants.len()).map_err(|_| LedgerError::ArithmeticOverflow)?;
         let per = input.total_cents.div_ceil(count);
+        let _ = per
+            .checked_mul(count)
+            .ok_or(LedgerError::ArithmeticOverflow)?;
         for participant in input.participants {
             if participant.user_id != input.payer_user_id {
                 owes.insert(participant.user_id.to_string(), per);

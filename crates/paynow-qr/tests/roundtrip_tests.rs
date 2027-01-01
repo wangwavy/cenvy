@@ -267,6 +267,100 @@ fn roundtrip_non_multiple_of_8_scale_and_dimensions() {
 }
 
 #[test]
+fn roundtrip_boundary_valid_png_options() {
+    let mobile = PayNowProxy::parse("+6591234567").unwrap();
+    let opts = PayNowPayloadOptions {
+        proxy: &mobile,
+        amount_cents: Some(1250),
+        editable: false,
+        expiry_sgt: Some("20271231"),
+        merchant_name: Some("Kopitiam Pte Ltd"),
+        reference: Some("INV-2027-001"),
+    };
+
+    // Minimum valid boundary: scale = 1, quiet_zone = 0.
+    // Decode PNG pixels and add a 4px white quiet zone in memory if needed for rqrr detection.
+    let min_out = generate_paynow_qr_png(
+        &opts,
+        PngOptions {
+            scale: 1,
+            quiet_zone: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(min_out.width, (17 + 4 * min_out.qr_version) as u32);
+    assert_eq!(min_out.height, min_out.width);
+    {
+        let decoder = png::Decoder::new(Cursor::new(&min_out.png));
+        let mut reader = decoder.read_info().expect("valid PNG header");
+        let mut buf = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).expect("valid PNG frame");
+        assert_eq!(info.color_type, png::ColorType::Grayscale);
+        assert_eq!(info.bit_depth, png::BitDepth::One);
+        assert_eq!(info.width, min_out.width);
+        assert_eq!(info.height, min_out.height);
+
+        let w = info.width as usize;
+        let row_bytes = w.div_ceil(8);
+        let pad = 4usize;
+        let mut prepared =
+            rqrr::PreparedImage::prepare_from_greyscale(w + 2 * pad, w + 2 * pad, |x, y| {
+                if x < pad || y < pad || x >= w + pad || y >= w + pad {
+                    return 255u8;
+                }
+                let sx = x - pad;
+                let sy = y - pad;
+                let byte = buf[sy * row_bytes + (sx / 8)];
+                let bit = (byte >> (7 - (sx % 8))) & 1;
+                if bit == 1 { 255u8 } else { 0u8 }
+            });
+        let grids = prepared.detect_grids();
+        assert_eq!(
+            grids.len(),
+            1,
+            "expected 1 QR grid at scale=1, quiet_zone=0"
+        );
+        let (_meta, decoded) = grids[0].decode().expect("QR decode should succeed");
+        assert_eq!(decoded, min_out.payload);
+    }
+
+    // Valid large quiet zone boundary: scale = 8, quiet_zone = 16.
+    let wide_qz = generate_paynow_qr_png(
+        &opts,
+        PngOptions {
+            scale: 8,
+            quiet_zone: 16,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        wide_qz.width,
+        ((17 + 4 * wide_qz.qr_version) as u32 + 32) * 8
+    );
+    assert_eq!(wide_qz.height, wide_qz.width);
+    assert_eq!(decode_1bit_png_to_qr(&wide_qz.png), wide_qz.payload);
+
+    // Maximum stack row buffer boundary (MAX_ROW_BYTES = 357): v10, scale = 32, quiet_zone = 16.
+    let v10_matrix = encode_qr_matrix(&[b'M'; 213]).unwrap();
+    assert_eq!(v10_matrix.version(), 10);
+    let max_png = render_qr_png(
+        &v10_matrix,
+        PngOptions {
+            scale: 32,
+            quiet_zone: 16,
+        },
+    )
+    .unwrap();
+    let decoder = png::Decoder::new(Cursor::new(&max_png));
+    let mut reader = decoder.read_info().expect("valid max PNG header");
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).expect("valid max PNG frame");
+    assert_eq!(info.width, (57 + 32) * 32);
+    assert_eq!(info.height, info.width);
+    assert_eq!(info.buffer_size(), 2848 * 356);
+}
+
+#[test]
 fn generate_paynow_qr_png_performance_budget() {
     let proxy = PayNowProxy::parse("+6591234567").unwrap();
     let opts = PayNowPayloadOptions {
