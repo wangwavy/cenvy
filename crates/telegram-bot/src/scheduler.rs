@@ -1,0 +1,549 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use ledger_core::{
+    CycleDebitRequest, CycleRef, MemberStatus, ReminderEvalInput, advance_cycle_date,
+    build_cycle_debits, compute_member_balances, evaluate_reminders,
+    sgt_date_and_hour_from_unix_secs,
+};
+use storage::{OutboxOutcome, PlanRecord, RecordCycleInput, SqlExecutor, UserRecord};
+
+use crate::callbacks::CallbackAction;
+use crate::context::{BotContext, BotError, IdGenerator};
+use crate::formatting::{
+    MemberBalanceDisplay, ReminderMember, format_billing_card, format_reminder_text,
+};
+use crate::setup_flow::callback_button;
+use crate::telegram_api::{
+    InlineKeyboardButton, InlineKeyboardMarkup, ReplyMarkup, SendMessageRequest, TelegramApi,
+};
+
+const MIN_OUTBOX_BATCH: usize = 1;
+const MAX_OUTBOX_BATCH: usize = 25;
+const BASE_BACKOFF_SECS: i64 = 60;
+const MAX_BACKOFF_SECS: i64 = 3_600;
+
+/// Options controlling a single scheduled billing, reminder, and outbox drain tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScheduledTickOptions {
+    pub billing_hour_sgt: u8,
+    pub max_batch: usize,
+    pub max_attempts: u32,
+}
+
+impl Default for ScheduledTickOptions {
+    fn default() -> Self {
+        Self {
+            billing_hour_sgt: 9,
+            max_batch: 20,
+            max_attempts: 5,
+        }
+    }
+}
+
+/// Summary counters produced by [`run_scheduled_tick`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TickStats {
+    pub cycles_created: usize,
+    pub reminders_enqueued: usize,
+    pub outbox_sent: usize,
+    pub outbox_retried: usize,
+    pub outbox_failed: usize,
+}
+
+struct OwnedMemberBalance {
+    user_id: String,
+    display_name: String,
+    balance_cents: i64,
+    has_pending_claim: bool,
+}
+
+/// Executes an idempotent scheduled billing tick, polite reminder enqueue, and bounded outbox drain.
+///
+/// Phase A (due billing cycles and escalating reminders) runs only once the `Asia/Singapore` hour
+/// reaches `options.billing_hour_sgt`. Phase B (outbox drain) runs on every tick with batch size
+/// clamped to `1..=25` and persists all outcomes in a single `apply_outbox_outcomes` call.
+pub async fn run_scheduled_tick<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    options: ScheduledTickOptions,
+) -> Result<TickStats, BotError> {
+    let (today_sgt, sgt_hour) = sgt_date_and_hour_from_unix_secs(ctx.now_unix_secs)?;
+    let mut stats = TickStats::default();
+
+    if sgt_hour >= options.billing_hour_sgt {
+        let mut user_cache: BTreeMap<String, Option<UserRecord>> = BTreeMap::new();
+        enqueue_due_cycles(ctx, today_sgt, &mut user_cache, &mut stats).await?;
+        enqueue_due_reminders(ctx, today_sgt, &mut user_cache, &mut stats).await?;
+    }
+
+    drain_outbox(ctx, options, &mut stats).await?;
+    Ok(stats)
+}
+
+async fn enqueue_due_cycles<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    today_sgt: ledger_core::CivilDate,
+    user_cache: &mut BTreeMap<String, Option<UserRecord>>,
+    stats: &mut TickStats,
+) -> Result<(), BotError> {
+    let due_plans = ctx.repo.list_due_active_plans(today_sgt).await?;
+
+    for plan_rec in &due_plans {
+        let due_date = plan_rec.plan.next_bill_date;
+        let cycle_key = due_date.cycle_key();
+        let next_bill_date =
+            advance_cycle_date(plan_rec.plan.anchor_day, due_date, plan_rec.plan.cadence)?;
+        let cycle_id = ctx.ids.next_id("cyc");
+        let cycle_index = plan_rec.plan.cycle_count;
+
+        let members = ctx.repo.list_plan_members(&plan_rec.plan.id).await?;
+        let debits = build_cycle_debits(
+            &CycleDebitRequest {
+                plan: &plan_rec.plan,
+                members: &members,
+                cycle_id: &cycle_id,
+                cycle_key: &cycle_key,
+                cycle_index,
+                created_at: ctx.now_iso,
+            },
+            |_| ctx.ids.next_id("led"),
+        )?;
+
+        let created = ctx
+            .repo
+            .record_cycle_with_debits(&RecordCycleInput {
+                cycle_id,
+                plan_id: plan_rec.plan.id.clone(),
+                cycle_key: cycle_key.clone(),
+                due_date,
+                total_cents: plan_rec.plan.total_cents,
+                cycle_index,
+                next_bill_date,
+                debits,
+                now_iso: ctx.now_iso.to_owned(),
+            })
+            .await?;
+
+        if !created {
+            continue;
+        }
+        stats.cycles_created += 1;
+
+        let entries = ctx.repo.list_ledger_entries(&plan_rec.plan.id).await?;
+        let balances = compute_member_balances(&entries)?;
+        let pending_claims = ctx.repo.list_pending_claims(&plan_rec.plan.id).await?;
+        let pending_users: BTreeSet<&str> = pending_claims
+            .iter()
+            .map(|c| c.member_user_id.as_str())
+            .collect();
+
+        let owned_rows =
+            build_member_display_rows(ctx, &members, &balances, &pending_users, user_cache).await?;
+        let display_rows: Vec<MemberBalanceDisplay<'_>> = owned_rows
+            .iter()
+            .map(|row| MemberBalanceDisplay {
+                user_id: &row.user_id,
+                display_name: &row.display_name,
+                balance_cents: row.balance_cents,
+                has_pending_claim: row.has_pending_claim,
+            })
+            .collect();
+
+        let text = format_billing_card(
+            &plan_rec.plan.name,
+            &cycle_key,
+            plan_rec.plan.total_cents,
+            &plan_rec.paynow_proxy_mask,
+            &display_rows,
+        );
+        let kb = billing_card_keyboard(&plan_rec.plan.id, &plan_rec.plan.chat_id, ctx.bot_username);
+        let payload_json = serialize_send_message(&plan_rec.plan.chat_id, text, kb)?;
+
+        let dedupe_key = format!("bill:{}:{cycle_key}", plan_rec.plan.id);
+        let outbox_id = ctx.ids.next_id("obx");
+        ctx.repo
+            .enqueue_outbox(
+                &outbox_id,
+                &dedupe_key,
+                &plan_rec.plan.chat_id,
+                "sendMessage",
+                &payload_json,
+                ctx.now_iso,
+            )
+            .await?;
+    }
+
+    Ok(())
+}
+
+async fn enqueue_due_reminders<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    today_sgt: ledger_core::CivilDate,
+    user_cache: &mut BTreeMap<String, Option<UserRecord>>,
+    stats: &mut TickStats,
+) -> Result<(), BotError> {
+    let plans: Vec<PlanRecord> = ctx.repo.list_non_archived_plans_all().await?;
+
+    for plan_rec in &plans {
+        let Some(latest_cycle) = ctx.repo.get_latest_cycle(&plan_rec.plan.id).await? else {
+            continue;
+        };
+
+        let members = ctx.repo.list_plan_members(&plan_rec.plan.id).await?;
+        let entries = ctx.repo.list_ledger_entries(&plan_rec.plan.id).await?;
+        let balances = compute_member_balances(&entries)?;
+        let pending_claims = ctx.repo.list_pending_claims(&plan_rec.plan.id).await?;
+        let sent_offsets = ctx
+            .repo
+            .list_sent_reminder_offsets(&latest_cycle.id)
+            .await?;
+
+        let actions = evaluate_reminders(&ReminderEvalInput {
+            plan: &plan_rec.plan,
+            latest_cycle: CycleRef {
+                id: &latest_cycle.id,
+                cycle_key: &latest_cycle.cycle_key,
+                due_date: latest_cycle.due_date,
+            },
+            members: &members,
+            balances: &balances,
+            pending_claims: &pending_claims,
+            sent_offsets: &sent_offsets,
+            today_sgt,
+        });
+
+        let Some(first) = actions.first() else {
+            continue;
+        };
+        let offset = first.offset_days;
+        let tone = first.tone;
+
+        let mut member_users: Vec<Option<UserRecord>> = Vec::with_capacity(actions.len());
+        let mut display_names: Vec<String> = Vec::with_capacity(actions.len());
+        for action in &actions {
+            let user = fetch_cached_user(ctx, user_cache, &action.member_user_id).await?;
+            let display_name = user
+                .as_ref()
+                .map(|u| u.display_name.clone())
+                .unwrap_or_else(|| format!("User {}", action.member_user_id));
+            display_names.push(display_name);
+            member_users.push(user);
+        }
+
+        let reminder_members: Vec<ReminderMember<'_>> = actions
+            .iter()
+            .zip(display_names.iter())
+            .map(|(action, name)| ReminderMember {
+                user_id: &action.member_user_id,
+                display_name: name,
+                amount_owed_cents: action.amount_owed_cents,
+            })
+            .collect();
+
+        let group_text = format_reminder_text(
+            &plan_rec.plan.name,
+            &latest_cycle.cycle_key,
+            tone,
+            &reminder_members,
+            &plan_rec.paynow_proxy_mask,
+        );
+        let reminder_kb = reminder_keyboard(&plan_rec.plan.id);
+        let group_payload =
+            serialize_send_message(&plan_rec.plan.chat_id, group_text, reminder_kb.clone())?;
+        let group_dedupe_key = format!("rem:{}:{}:{offset}", plan_rec.plan.id, latest_cycle.id);
+        let group_outbox_id = ctx.ids.next_id("obx");
+        ctx.repo
+            .enqueue_outbox(
+                &group_outbox_id,
+                &group_dedupe_key,
+                &plan_rec.plan.chat_id,
+                "sendMessage",
+                &group_payload,
+                ctx.now_iso,
+            )
+            .await?;
+
+        for (action, (user, rm)) in actions
+            .iter()
+            .zip(member_users.iter().zip(reminder_members.iter()))
+        {
+            if user.as_ref().is_some_and(|u| u.dm_enabled) {
+                let dm_text = format_reminder_text(
+                    &plan_rec.plan.name,
+                    &latest_cycle.cycle_key,
+                    tone,
+                    std::slice::from_ref(rm),
+                    &plan_rec.paynow_proxy_mask,
+                );
+                let dm_payload =
+                    serialize_send_message(&action.member_user_id, dm_text, reminder_kb.clone())?;
+                let dm_dedupe_key = format!(
+                    "rem_dm:{}:{}:{}:{offset}",
+                    plan_rec.plan.id, latest_cycle.id, action.member_user_id
+                );
+                let dm_outbox_id = ctx.ids.next_id("obx");
+                ctx.repo
+                    .enqueue_outbox(
+                        &dm_outbox_id,
+                        &dm_dedupe_key,
+                        &action.member_user_id,
+                        "sendMessage",
+                        &dm_payload,
+                        ctx.now_iso,
+                    )
+                    .await?;
+            }
+
+            ctx.repo
+                .record_reminder_sent(
+                    &plan_rec.plan.id,
+                    &latest_cycle.id,
+                    &action.member_user_id,
+                    action.offset_days,
+                    ctx.now_iso,
+                )
+                .await?;
+            stats.reminders_enqueued += 1;
+        }
+    }
+
+    Ok(())
+}
+
+async fn drain_outbox<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    options: ScheduledTickOptions,
+    stats: &mut TickStats,
+) -> Result<(), BotError> {
+    let batch_limit = options.max_batch.clamp(MIN_OUTBOX_BATCH, MAX_OUTBOX_BATCH);
+    let due = ctx.repo.claim_due_outbox(ctx.now_iso, batch_limit).await?;
+    if due.is_empty() {
+        return Ok(());
+    }
+
+    let mut outcomes = Vec::with_capacity(due.len());
+    for msg in due {
+        let payload: serde_json::Value = match serde_json::from_str(&msg.payload_json) {
+            Ok(value) => value,
+            Err(err) => {
+                outcomes.push(OutboxOutcome::Reschedule {
+                    id: msg.id,
+                    next_attempt_at: ctx.now_iso.to_owned(),
+                    error: format!("invalid payload_json: {err}"),
+                    mark_failed: true,
+                });
+                stats.outbox_failed += 1;
+                continue;
+            }
+        };
+
+        match ctx.api.raw_call(&msg.method, &payload).await {
+            Ok(_) => {
+                outcomes.push(OutboxOutcome::Sent {
+                    id: msg.id,
+                    now_iso: ctx.now_iso.to_owned(),
+                });
+                stats.outbox_sent += 1;
+            }
+            Err(err) if err.is_forbidden() && !msg.chat_id.starts_with('-') => {
+                ctx.repo
+                    .set_user_dm_enabled(&msg.chat_id, false, ctx.now_iso)
+                    .await?;
+                outcomes.push(OutboxOutcome::Reschedule {
+                    id: msg.id,
+                    next_attempt_at: ctx.now_iso.to_owned(),
+                    error: err.to_string(),
+                    mark_failed: true,
+                });
+                stats.outbox_failed += 1;
+            }
+            Err(err) => {
+                let backoff_secs = if err.is_rate_limited() {
+                    err.retry_after_sec
+                        .map(|s| i64::try_from(s).unwrap_or(i64::MAX))
+                        .unwrap_or_else(|| exponential_backoff_secs(msg.attempts))
+                } else {
+                    exponential_backoff_secs(msg.attempts)
+                };
+                let next_attempt_at = ctx.iso_plus_secs(backoff_secs);
+                let mark_failed = msg.attempts.saturating_add(1) >= options.max_attempts;
+                outcomes.push(OutboxOutcome::Reschedule {
+                    id: msg.id,
+                    next_attempt_at,
+                    error: err.to_string(),
+                    mark_failed,
+                });
+                if mark_failed {
+                    stats.outbox_failed += 1;
+                } else {
+                    stats.outbox_retried += 1;
+                }
+            }
+        }
+    }
+
+    ctx.repo.apply_outbox_outcomes(&outcomes).await?;
+    Ok(())
+}
+
+async fn build_member_display_rows<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    members: &[ledger_core::PlanMember],
+    balances: &BTreeMap<String, i64>,
+    pending_users: &BTreeSet<&str>,
+    user_cache: &mut BTreeMap<String, Option<UserRecord>>,
+) -> Result<Vec<OwnedMemberBalance>, BotError> {
+    let mut seen = BTreeSet::new();
+    let mut user_ids = Vec::new();
+    for member in members {
+        if member.status != MemberStatus::Removed && seen.insert(member.user_id.clone()) {
+            user_ids.push(member.user_id.clone());
+        }
+    }
+    for (uid, &bal) in balances {
+        if bal != 0 && seen.insert(uid.clone()) {
+            user_ids.push(uid.clone());
+        }
+    }
+
+    let mut rows = Vec::with_capacity(user_ids.len());
+    for uid in user_ids {
+        let display_name = fetch_cached_user(ctx, user_cache, &uid)
+            .await?
+            .map(|u| u.display_name)
+            .unwrap_or_else(|| format!("User {uid}"));
+        let balance_cents = balances.get(&uid).copied().unwrap_or(0);
+        let has_pending_claim = pending_users.contains(uid.as_str());
+        rows.push(OwnedMemberBalance {
+            user_id: uid,
+            display_name,
+            balance_cents,
+            has_pending_claim,
+        });
+    }
+
+    Ok(rows)
+}
+
+async fn fetch_cached_user<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    cache: &mut BTreeMap<String, Option<UserRecord>>,
+    user_id: &str,
+) -> Result<Option<UserRecord>, BotError> {
+    if let Some(cached) = cache.get(user_id) {
+        return Ok(cached.clone());
+    }
+    let fetched = ctx.repo.get_user(user_id).await?;
+    cache.insert(user_id.to_owned(), fetched.clone());
+    Ok(fetched)
+}
+
+fn billing_card_keyboard(plan_id: &str, chat_id: &str, bot_username: &str) -> InlineKeyboardMarkup {
+    let mut rows = Vec::new();
+    let mut action_row = Vec::new();
+    if let Some(btn) = callback_button(
+        "💳 My PayNow QR",
+        &CallbackAction::Qr {
+            plan_id: plan_id.to_owned(),
+        },
+    ) {
+        action_row.push(btn);
+    }
+    if let Some(btn) = callback_button(
+        "✅ I Paid",
+        &CallbackAction::Paid {
+            plan_id: plan_id.to_owned(),
+        },
+    ) {
+        action_row.push(btn);
+    }
+    if !action_row.is_empty() {
+        rows.push(action_row);
+    }
+
+    rows.push(vec![InlineKeyboardButton::url(
+        "🔔 Enable DM Reminders",
+        format!("https://t.me/{bot_username}?start=dm_{chat_id}"),
+    )]);
+
+    InlineKeyboardMarkup {
+        inline_keyboard: rows,
+    }
+}
+
+fn reminder_keyboard(plan_id: &str) -> InlineKeyboardMarkup {
+    let mut rows = Vec::new();
+    let mut action_row = Vec::new();
+    if let Some(btn) = callback_button(
+        "💳 My PayNow QR",
+        &CallbackAction::Qr {
+            plan_id: plan_id.to_owned(),
+        },
+    ) {
+        action_row.push(btn);
+    }
+    if let Some(btn) = callback_button(
+        "✅ I Paid",
+        &CallbackAction::Paid {
+            plan_id: plan_id.to_owned(),
+        },
+    ) {
+        action_row.push(btn);
+    }
+    if !action_row.is_empty() {
+        rows.push(action_row);
+    }
+
+    if let Some(btn) = callback_button(
+        "😴 Snooze 48h",
+        &CallbackAction::Snooze {
+            plan_id: plan_id.to_owned(),
+        },
+    ) {
+        rows.push(vec![btn]);
+    }
+
+    InlineKeyboardMarkup {
+        inline_keyboard: rows,
+    }
+}
+
+fn serialize_send_message(
+    chat_id: &str,
+    text: String,
+    keyboard: InlineKeyboardMarkup,
+) -> Result<String, BotError> {
+    let req = SendMessageRequest {
+        chat_id: Some(chat_id.to_owned()),
+        text,
+        parse_mode: Some("HTML"),
+        reply_to_message_id: None,
+        reply_markup: Some(ReplyMarkup::InlineKeyboard(keyboard)),
+        ephemeral: None,
+    };
+    Ok(serde_json::to_string(&req)?)
+}
+
+fn exponential_backoff_secs(attempts: u32) -> i64 {
+    let shift = attempts.min(6);
+    BASE_BACKOFF_SECS
+        .saturating_mul(1_i64 << shift)
+        .min(MAX_BACKOFF_SECS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exponential_backoff_doubles_and_caps_at_one_hour() {
+        assert_eq!(exponential_backoff_secs(0), 60);
+        assert_eq!(exponential_backoff_secs(1), 120);
+        assert_eq!(exponential_backoff_secs(2), 240);
+        assert_eq!(exponential_backoff_secs(3), 480);
+        assert_eq!(exponential_backoff_secs(4), 960);
+        assert_eq!(exponential_backoff_secs(5), 1_920);
+        assert_eq!(exponential_backoff_secs(6), 3_600);
+        assert_eq!(exponential_backoff_secs(10), 3_600);
+        assert_eq!(exponential_backoff_secs(u32::MAX), 3_600);
+    }
+}

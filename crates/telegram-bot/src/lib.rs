@@ -6,6 +6,7 @@ pub mod commands;
 pub mod context;
 pub mod formatting;
 pub mod router;
+pub mod scheduler;
 pub mod setup_flow;
 pub mod telegram_api;
 pub mod vision;
@@ -19,6 +20,7 @@ pub use formatting::{
     format_reminder_text, format_sgd, format_status_text, parse_sgd_to_cents,
 };
 pub use router::handle_telegram_update;
+pub use scheduler::{ScheduledTickOptions, TickStats, run_scheduled_tick};
 pub use setup_flow::{
     SETUP_SESSION_TTL_SECS, handle_edit_callback, handle_setup_callback, handle_setup_text_reply,
     setup_session_key, start_new_plan_flow,
