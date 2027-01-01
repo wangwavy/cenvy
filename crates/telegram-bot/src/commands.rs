@@ -1810,6 +1810,7 @@ async fn handle_credit<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         created_at: ctx.now_iso.to_owned(),
     };
     ctx.repo.append_ledger_entry(&entry).await?;
+    let _ = refresh_cycle_summary_card(ctx, selected).await;
 
     let entries = ctx.repo.list_ledger_entries(&selected.plan.id).await?;
     let balances = compute_member_balances(&entries)?;

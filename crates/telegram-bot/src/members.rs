@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use ledger_core::{
-    ClaimAction, LedgerEntry, LedgerEntryKind, MemberStatus, Plan, PlanMember, PlanStatus,
-    compute_member_balances, preview_member_share_cents, transition_claim,
+    LedgerEntry, LedgerEntryKind, MemberStatus, Plan, PlanMember, PlanStatus,
+    compute_member_balances, preview_member_share_cents,
 };
 use serde::{Deserialize, Serialize};
 use storage::{PlanRecord, SetupSessionRecord, SqlExecutor};
@@ -330,7 +330,7 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
             let balances = compute_member_balances(&entries)?;
             let bal = balances.get(target_uid).copied().unwrap_or(0);
             if bal <= 0 {
-                answer_callback(ctx, &cq.id, "Member is already settled.", true, answered).await?;
+                answer_callback(ctx, &cq.id, "Already settled.", false, answered).await?;
                 return Ok(());
             }
 
@@ -345,27 +345,13 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
                 actor_user_id: caller_id.clone(),
                 created_at: ctx.now_iso.to_owned(),
             };
-            ctx.repo.append_ledger_entry(&entry).await?;
-
-            // Cancel any stale pending claim for this member on this plan.
-            let pending_claims = ctx.repo.list_pending_claims(plan_id).await?;
-            for claim in pending_claims
-                .into_iter()
-                .filter(|c| c.member_user_id == target_uid)
-            {
-                if let Ok(cancel) = transition_claim(
-                    &claim,
-                    ClaimAction::Cancel,
-                    &caller_id,
-                    &plan_record.plan.host_user_id,
-                    ctx.now_iso,
-                    String::new(),
-                ) {
-                    let _ = ctx
-                        .repo
-                        .apply_claim_transition(&cancel.updated_claim, None)
-                        .await;
-                }
+            let settled = ctx
+                .repo
+                .mark_member_paid_atomic(&entry, &caller_id, ctx.now_iso)
+                .await?;
+            if !settled {
+                answer_callback(ctx, &cq.id, "Already settled.", false, answered).await?;
+                return Ok(());
             }
 
             let _ = refresh_cycle_summary_card(ctx, &plan_record).await;
@@ -409,6 +395,10 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
         "cr" => {
             if target_uid == plan_record.plan.host_user_id {
                 answer_callback(ctx, &cq.id, "You can't credit yourself.", true, answered).await?;
+                return Ok(());
+            }
+            if !is_member_associated_with_plan(ctx, plan_id, target_uid).await? {
+                answer_callback(ctx, &cq.id, "Member not found.", true, answered).await?;
                 return Ok(());
             }
             let member_name = ctx
@@ -1030,6 +1020,25 @@ async fn handle_member_credit_text_step<E: SqlExecutor, A: TelegramApi, I: IdGen
         return Ok(true);
     }
 
+    if session.target_user_id == plan_record.plan.host_user_id
+        || !is_member_associated_with_plan(ctx, &plan_record.plan.id, &session.target_user_id)
+            .await?
+    {
+        ctx.repo.delete_setup_session(session_key).await?;
+        send_private_reply(
+            ctx,
+            chat_id,
+            is_private,
+            Some(from.id),
+            "Member not found.",
+            Some(msg.message_id),
+            None,
+            true,
+        )
+        .await?;
+        return Ok(true);
+    }
+
     let Some(amount_cents) = parse_sgd_to_cents(text) else {
         let sent = send_force_reply_prompt(
             ctx,
@@ -1101,6 +1110,23 @@ async fn handle_member_credit_text_step<E: SqlExecutor, A: TelegramApi, I: IdGen
     .await?;
 
     Ok(true)
+}
+
+async fn is_member_associated_with_plan<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    plan_id: &str,
+    target_uid: &str,
+) -> Result<bool, BotError> {
+    let members = ctx.repo.list_plan_members(plan_id).await?;
+    if members
+        .iter()
+        .any(|m| m.user_id == target_uid && m.status != MemberStatus::Removed)
+    {
+        return Ok(true);
+    }
+    let entries = ctx.repo.list_ledger_entries(plan_id).await?;
+    let balances = compute_member_balances(&entries)?;
+    Ok(balances.get(target_uid).copied().unwrap_or(0) != 0)
 }
 
 fn add_member_picker_keyboard(request_id: i32) -> ReplyMarkup {

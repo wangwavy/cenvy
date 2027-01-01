@@ -6787,3 +6787,403 @@ async fn member_picker_retry_cancel_multiword_mention_host_self_guards_and_phant
         "phantom user_id '0' must not be inserted into plan_members"
     );
 }
+
+#[tokio::test]
+async fn member_credit_blocks_stranger_idor_pii_disclosure_and_rechecks_on_text_step() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let group_id = -102100_i64;
+    let host = user(10, "Host", Some("host"));
+    repo.upsert_user(
+        "10",
+        "Host",
+        Some("host"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("host");
+    repo.upsert_user(
+        "20",
+        "Alice",
+        Some("alice"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("alice");
+    repo.upsert_user("21", "RemovedZero", None, Some(false), None, NOW_ISO)
+        .await
+        .expect("removed zero");
+    repo.upsert_user("22", "RemovedArrears", None, Some(false), None, NOW_ISO)
+        .await
+        .expect("removed arrears");
+    // Unrelated stranger in another chat whose display_name MUST NEVER be leaked!
+    repo.upsert_user(
+        "9999",
+        "Eve TopSecret PII",
+        Some("eve"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("stranger");
+
+    let proxy = PayNowProxy::parse("91234567").expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-cr-idor".to_string(),
+        chat_id: group_id.to_string(),
+        chat_title: Some("Host Group".to_string()),
+        name: "Spotify".to_string(),
+        host_user_id: "10".to_string(),
+        proxy,
+        total_cents: 1800,
+        cadence: Cadence::Monthly,
+        anchor_day: 15,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        split_seats: None,
+        reminder_days: vec![3, 7, 14],
+        next_bill_date: CivilDate::new(2026, 4, 15).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create plan");
+
+    repo.upsert_plan_member("pln-cr-idor", "20", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("alice active");
+    repo.upsert_plan_member("pln-cr-idor", "21", MemberStatus::Removed, NOW_ISO)
+        .await
+        .expect("bob removed");
+    repo.upsert_plan_member("pln-cr-idor", "22", MemberStatus::Removed, NOW_ISO)
+        .await
+        .expect("charlie removed");
+    repo.append_ledger_entry(&LedgerEntry {
+        id: "led-arr-22".to_string(),
+        plan_id: "pln-cr-idor".to_string(),
+        cycle_id: None,
+        member_user_id: "22".to_string(),
+        kind: LedgerEntryKind::Debit,
+        amount_cents: 400,
+        note: Some("2026-03".to_string()),
+        actor_user_id: "10".to_string(),
+        created_at: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("charlie arrears");
+
+    // 1. Host tapping mem:<own_plan>:cr:<stranger_id> MUST be rejected with "Member not found."
+    //    WITHOUT leaking Eve's display_name or creating a session.
+    handle_callback_query(
+        &callback_query(
+            "cb-cr-stranger",
+            host.clone(),
+            group_id,
+            80,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-cr-idor".to_string(),
+                action: "cr".to_string(),
+                user_id: "9999".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("stranger cr");
+    {
+        let ans = api
+            .answered_callbacks
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("ans")
+            .clone();
+        assert_eq!(ans.show_alert, Some(true));
+        assert_eq!(ans.text.as_deref(), Some("Member not found."));
+    }
+    assert!(api.sent_messages.lock().expect("lock").is_empty());
+    assert!(
+        !api.all_outbound_text().contains("Eve TopSecret PII"),
+        "stranger display_name must never be disclosed"
+    );
+    assert!(
+        repo.get_setup_session(&setup_session_key(group_id, host.id), NOW_ISO)
+            .await
+            .expect("sess")
+            .is_none()
+    );
+
+    // 2. Removed member with 0 balance is also rejected on cr.
+    handle_callback_query(
+        &callback_query(
+            "cb-cr-rem0",
+            host.clone(),
+            group_id,
+            81,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-cr-idor".to_string(),
+                action: "cr".to_string(),
+                user_id: "21".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("removed zero cr");
+    assert_eq!(
+        api.answered_callbacks
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("ans")
+            .text
+            .as_deref(),
+        Some("Member not found.")
+    );
+    assert!(api.sent_messages.lock().expect("lock").is_empty());
+
+    // 3. Member removed AFTER opening the credit prompt: handle_member_credit_text_step re-verifies,
+    //    deletes the session, replies "Member not found.", and inserts ZERO credit entries!
+    handle_callback_query(
+        &callback_query(
+            "cb-cr-alice",
+            host.clone(),
+            group_id,
+            82,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-cr-idor".to_string(),
+                action: "cr".to_string(),
+                user_id: "20".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("alice cr prompt");
+    let prompt_msg = api.last_prompt_msg(group_id);
+
+    // Remove Alice before host sends credit text reply.
+    repo.upsert_plan_member("pln-cr-idor", "20", MemberStatus::Removed, NOW_ISO)
+        .await
+        .expect("remove alice");
+
+    let consumed = handle_setup_text_reply(
+        &ctx,
+        &group_msg(group_id, 83, host.clone(), "15.00", Some(prompt_msg)),
+    )
+    .await
+    .expect("credit text reply after removal");
+    assert!(consumed);
+    assert!(
+        repo.get_setup_session(&setup_session_key(group_id, host.id), NOW_ISO)
+            .await
+            .expect("sess deleted")
+            .is_none()
+    );
+    assert_eq!(
+        api.sent_messages
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("reply")
+            .text,
+        "Member not found."
+    );
+    assert!(
+        !repo
+            .list_ledger_entries("pln-cr-idor")
+            .await
+            .expect("entries")
+            .iter()
+            .any(|e| e.kind == LedgerEntryKind::CreditPrepay),
+        "no credit entry may be inserted for disassociated member"
+    );
+
+    // 4. Removed member with non-zero balance (arrears) CAN still be credited.
+    handle_callback_query(
+        &callback_query(
+            "cb-cr-charlie",
+            host.clone(),
+            group_id,
+            84,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-cr-idor".to_string(),
+                action: "cr".to_string(),
+                user_id: "22".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("charlie cr prompt");
+    let charlie_prompt = api.last_prompt_msg(group_id);
+    assert!(
+        handle_setup_text_reply(
+            &ctx,
+            &group_msg(group_id, 85, host, "4.00", Some(charlie_prompt)),
+        )
+        .await
+        .expect("charlie credit reply")
+    );
+    let entries = repo
+        .list_ledger_entries("pln-cr-idor")
+        .await
+        .expect("entries");
+    assert!(entries.iter().any(|e| {
+        e.member_user_id == "22" && e.kind == LedgerEntryKind::CreditPrepay && e.amount_cents == 400
+    }));
+}
+
+#[tokio::test]
+async fn edit_cadence_recomputes_next_bill_date_and_credit_refreshes_summary_card() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX, // 2026-04-01 SGT
+        now_iso: NOW_ISO,
+    };
+
+    let group_id = -102101_i64;
+    let host = user(10, "Host", Some("host"));
+    let alice = user(20, "Alice", Some("alice"));
+    repo.upsert_user(
+        "10",
+        "Host",
+        Some("host"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("host");
+    repo.upsert_user(
+        "20",
+        "Alice",
+        Some("alice"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("alice");
+
+    // 1. Yearly plan with next_bill_date 11+ months out (2027-03-15), anchor_day = 15.
+    let proxy = PayNowProxy::parse("91234567").expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-cad-recomp".to_string(),
+        chat_id: group_id.to_string(),
+        chat_title: Some("Cadence Group".to_string()),
+        name: "Annual Cloud".to_string(),
+        host_user_id: "10".to_string(),
+        proxy,
+        total_cents: 12000,
+        cadence: Cadence::Yearly,
+        anchor_day: 15,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        split_seats: None,
+        reminder_days: vec![3, 7, 14],
+        next_bill_date: CivilDate::new(2027, 3, 15).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create yearly plan");
+    repo.upsert_plan_member("pln-cad-recomp", "20", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("enroll alice");
+
+    // Switch cadence Yearly -> Monthly: next_bill_date must recompute to 2026-04-15!
+    handle_edit_callback(
+        &ctx,
+        &callback_query(
+            "cb-cad-monthly",
+            host.clone(),
+            group_id,
+            90,
+            &CallbackAction::Edit {
+                plan_id: "pln-cad-recomp".to_string(),
+                field: "cad_monthly".to_string(),
+            },
+        ),
+        "pln-cad-recomp",
+        "cad_monthly",
+    )
+    .await
+    .expect("switch to monthly");
+
+    let updated = repo
+        .get_plan("pln-cad-recomp")
+        .await
+        .expect("get")
+        .expect("plan");
+    assert_eq!(updated.plan.cadence, Cadence::Monthly);
+    assert_eq!(
+        updated.plan.next_bill_date,
+        CivilDate::new(2026, 4, 15).expect("expected recomputed next_bill_date")
+    );
+
+    // 2. Seed a billing cycle with summary_message_id = 555, then run `/credit 10.00`
+    //    replying to Alice and verify the live group billing card (message 555) is edited!
+    repo.record_cycle_with_debits(&storage::RecordCycleInput {
+        cycle_id: "cyc-cr-card".to_string(),
+        plan_id: "pln-cad-recomp".to_string(),
+        cycle_key: "2026-04".to_string(),
+        due_date: CivilDate::new(2026, 4, 15).expect("date"),
+        total_cents: 12000,
+        cycle_index: 0,
+        next_bill_date: CivilDate::new(2026, 5, 15).expect("date"),
+        debits: vec![LedgerEntry {
+            id: "led-cr-card-1".to_string(),
+            plan_id: "pln-cad-recomp".to_string(),
+            cycle_id: Some("cyc-cr-card".to_string()),
+            member_user_id: "20".to_string(),
+            kind: LedgerEntryKind::Debit,
+            amount_cents: 6000,
+            note: Some("2026-04".to_string()),
+            actor_user_id: "10".to_string(),
+            created_at: NOW_ISO.to_string(),
+        }],
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("record cycle");
+    repo.set_cycle_summary_message_id("cyc-cr-card", 555)
+        .await
+        .expect("set summary_message_id");
+
+    api.edited_messages.lock().expect("lock").clear();
+    let alice_msg = group_msg(group_id, 91, alice, "I transferred $10", None);
+    handle_command(
+        &ctx,
+        &group_msg(group_id, 92, host, "/credit 10.00", Some(alice_msg)),
+    )
+    .await
+    .expect("/credit command");
+
+    let edits = api.edited_messages.lock().expect("lock");
+    assert!(
+        edits
+            .iter()
+            .any(|e| e.chat_id == group_id.to_string() && e.message_id == 555),
+        "expected /credit to refresh live billing summary card (message 555), got edits: {edits:?}"
+    );
+}

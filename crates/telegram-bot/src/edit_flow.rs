@@ -485,11 +485,14 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                 answer_callback(ctx, &query.id, "Invalid cadence.", true, answered).await?;
                 return Ok(());
             };
+            let next_bill_date =
+                initial_next_bill_date(ctx.today_sgt(), plan_record.plan.anchor_day)?;
             ctx.repo
                 .update_plan(
                     plan_id,
                     &PlanPatch {
                         cadence: Some(cadence),
+                        next_bill_date: Some(next_bill_date),
                         ..PlanPatch::default()
                     },
                     ctx.now_iso,

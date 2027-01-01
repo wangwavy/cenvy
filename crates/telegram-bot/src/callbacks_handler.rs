@@ -539,6 +539,14 @@ async fn handle_qr<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         return Ok(());
     };
 
+    let cross_group = cq.message.as_ref().is_some_and(|m| {
+        m.chat.chat_type != "private" && m.chat.id.to_string() != plan_record.plan.chat_id
+    });
+    if cross_group {
+        answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await?;
+        return Ok(());
+    }
+
     let members = ctx.repo.list_plan_members(plan_id).await?;
     let entries = ctx.repo.list_ledger_entries(plan_id).await?;
     let balances = match compute_member_balances(&entries) {
@@ -740,6 +748,14 @@ async fn handle_paid<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await?;
         return Ok(());
     };
+
+    let cross_group = cq.message.as_ref().is_some_and(|m| {
+        m.chat.chat_type != "private" && m.chat.id.to_string() != plan_record.plan.chat_id
+    });
+    if cross_group {
+        answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await?;
+        return Ok(());
+    }
 
     let entries = ctx.repo.list_ledger_entries(plan_id).await?;
     let balances = match compute_member_balances(&entries) {
@@ -2195,6 +2211,14 @@ async fn handle_snooze<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         return Ok(());
     };
 
+    let cross_group = cq.message.as_ref().is_some_and(|m| {
+        m.chat.chat_type != "private" && m.chat.id.to_string() != plan_record.plan.chat_id
+    });
+    if cross_group {
+        answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await?;
+        return Ok(());
+    }
+
     if plan_record.plan.status == PlanStatus::Archived {
         answer_callback(ctx, &cq.id, "Plan is archived.", true, answered).await?;
         return Ok(());
@@ -2411,6 +2435,14 @@ async fn handle_history_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
         return Ok(());
     };
 
+    let cross_group = cq.message.as_ref().is_some_and(|m| {
+        m.chat.chat_type != "private" && m.chat.id.to_string() != plan_record.plan.chat_id
+    });
+    if cross_group {
+        answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await?;
+        return Ok(());
+    }
+
     let members = ctx.repo.list_plan_members(plan_id).await?;
     let entries = ctx.repo.list_ledger_entries(plan_id).await?;
     let balances = compute_member_balances(&entries)?;
@@ -2439,7 +2471,7 @@ async fn handle_history_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
     let is_dm_plan_non_host =
         !plan_record.plan.chat_id.starts_with('-') && user_id != plan_record.plan.host_user_id;
 
-    let recent = if is_dm_plan_non_host {
+    let recent: Vec<_> = if is_dm_plan_non_host {
         entries
             .into_iter()
             .rev()
@@ -2447,7 +2479,7 @@ async fn handle_history_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
             .take(10)
             .collect()
     } else {
-        ctx.repo.list_recent_ledger_entries(plan_id, 10).await?
+        entries.into_iter().rev().take(10).collect()
     };
 
     let uid_refs: Vec<&str> = recent.iter().map(|e| e.member_user_id.as_str()).collect();

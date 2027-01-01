@@ -1866,3 +1866,182 @@ async fn list_recent_ledger_entries_and_billed_member_ids_for_cycle_return_expec
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn mark_member_paid_atomic_prevents_double_settlement_and_cancels_pending_claim() {
+    let repo = setup_repo().await;
+    let due = CivilDate::new(2026, 4, 15).expect("due");
+    repo.create_plan(&sample_plan_input("pln_mp", "-1005", due))
+        .await
+        .expect("create plan");
+
+    let mk_entry = |id: &str, member: &str, kind: LedgerEntryKind, amount: i64| LedgerEntry {
+        id: id.to_owned(),
+        plan_id: "pln_mp".to_owned(),
+        cycle_id: None,
+        member_user_id: member.to_owned(),
+        kind,
+        amount_cents: amount,
+        note: Some("Marked paid by host".to_owned()),
+        actor_user_id: "host_1".to_owned(),
+        created_at: "2026-04-15T10:00:00Z".to_owned(),
+    };
+
+    // Seed debit (500) + one_off_debit (300) = 800 owed for u_alice.
+    repo.append_ledger_entry(&mk_entry("led_d1", "u_alice", LedgerEntryKind::Debit, 500))
+        .await
+        .expect("debit");
+    repo.append_ledger_entry(&mk_entry(
+        "led_d2",
+        "u_alice",
+        LedgerEntryKind::OneOffDebit,
+        300,
+    ))
+    .await
+    .expect("one-off debit");
+
+    // Seed pending claims for both u_alice and u_bob.
+    let alice_claim = PaymentClaim {
+        id: "clm_mp_alice".to_owned(),
+        plan_id: "pln_mp".to_owned(),
+        member_user_id: "u_alice".to_owned(),
+        amount_cents: 800,
+        proof_file_id: None,
+        status: ClaimStatus::Pending,
+        reviewed_by: None,
+        created_at: "2026-04-15T09:00:00Z".to_owned(),
+        reviewed_at: None,
+    };
+    let bob_claim = PaymentClaim {
+        id: "clm_mp_bob".to_owned(),
+        plan_id: "pln_mp".to_owned(),
+        member_user_id: "u_bob".to_owned(),
+        amount_cents: 500,
+        proof_file_id: None,
+        status: ClaimStatus::Pending,
+        reviewed_by: None,
+        created_at: "2026-04-15T09:05:00Z".to_owned(),
+        reviewed_at: None,
+    };
+    assert!(
+        repo.create_pending_claim(&alice_claim)
+            .await
+            .expect("alice claim")
+    );
+    assert!(
+        repo.create_pending_claim(&bob_claim)
+            .await
+            .expect("bob claim")
+    );
+
+    // Reject invalid kind and non-positive amount.
+    assert!(matches!(
+        repo.mark_member_paid_atomic(
+            &mk_entry(
+                "led_bad_kind",
+                "u_alice",
+                LedgerEntryKind::CreditPrepay,
+                800
+            ),
+            "host_1",
+            "2026-04-15T10:00:00Z",
+        )
+        .await,
+        Err(StorageError::InvalidData(_))
+    ));
+    assert!(matches!(
+        repo.mark_member_paid_atomic(
+            &mk_entry("led_zero", "u_alice", LedgerEntryKind::PaymentConfirmed, 0),
+            "host_1",
+            "2026-04-15T10:00:00Z",
+        )
+        .await,
+        Err(StorageError::InvalidData(_))
+    ));
+
+    // Amount exceeding owed balance (900 > 800) returns Ok(false) and leaves claim pending.
+    assert!(
+        !repo
+            .mark_member_paid_atomic(
+                &mk_entry(
+                    "led_over",
+                    "u_alice",
+                    LedgerEntryKind::PaymentConfirmed,
+                    900
+                ),
+                "host_1",
+                "2026-04-15T10:00:00Z",
+            )
+            .await
+            .expect("over-amount returns false")
+    );
+    assert_eq!(
+        repo.get_claim("clm_mp_alice")
+            .await
+            .expect("get")
+            .expect("exists")
+            .status,
+        ClaimStatus::Pending
+    );
+
+    // First valid call settles 800 atomically and cancels u_alice's pending claim (leaving u_bob's pending).
+    assert!(
+        repo.mark_member_paid_atomic(
+            &mk_entry(
+                "led_pay_1",
+                "u_alice",
+                LedgerEntryKind::PaymentConfirmed,
+                800
+            ),
+            "host_1",
+            "2026-04-15T10:01:00Z",
+        )
+        .await
+        .expect("first mark paid succeeds")
+    );
+    let alice_after = repo
+        .get_claim("clm_mp_alice")
+        .await
+        .expect("get alice claim")
+        .expect("exists");
+    assert_eq!(alice_after.status, ClaimStatus::Cancelled);
+    assert_eq!(alice_after.reviewed_by.as_deref(), Some("host_1"));
+    assert_eq!(
+        alice_after.reviewed_at.as_deref(),
+        Some("2026-04-15T10:01:00Z")
+    );
+    assert_eq!(
+        repo.get_claim("clm_mp_bob")
+            .await
+            .expect("get bob claim")
+            .expect("exists")
+            .status,
+        ClaimStatus::Pending
+    );
+
+    // Second concurrent/repeat call returns Ok(false) with zero extra ledger rows.
+    assert!(
+        !repo
+            .mark_member_paid_atomic(
+                &mk_entry(
+                    "led_pay_2",
+                    "u_alice",
+                    LedgerEntryKind::PaymentConfirmed,
+                    800
+                ),
+                "host_1",
+                "2026-04-15T10:01:01Z",
+            )
+            .await
+            .expect("second mark paid returns false")
+    );
+    let entries = repo.list_ledger_entries("pln_mp").await.expect("entries");
+    assert_eq!(entries.len(), 3);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.kind == LedgerEntryKind::PaymentConfirmed)
+            .count(),
+        1
+    );
+}

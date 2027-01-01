@@ -4382,3 +4382,395 @@ async fn cross_group_attach_proof_cancel_claim_pending_back_and_dm_proof_403_cop
         "expected DM 403 fallback copy: {msgs:?}"
     );
 }
+
+#[tokio::test]
+async fn cross_group_callbacks_reject_foreign_group_and_allow_own_group_and_dm() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    seed_plan(&repo, "pln-xg4", 10).await;
+    repo.upsert_user(
+        "20",
+        "Alice",
+        Some("alice"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("alice");
+    repo.upsert_plan_member("pln-xg4", "20", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("enroll alice");
+    add_debit(&repo, "led-xg4-1", "pln-xg4", 20, 500).await;
+
+    let alice = user(20, "Alice", Some("alice"));
+    let foreign_group_id = -9999_i64;
+
+    // 1. All 4 callbacks from foreign group (-9999) are rejected with "Plan not found." and zero mutations.
+    for (idx, (cq_id, action)) in [
+        (
+            "cq-xg4-qr",
+            CallbackAction::Qr {
+                plan_id: "pln-xg4".to_string(),
+            },
+        ),
+        (
+            "cq-xg4-paid",
+            CallbackAction::Paid {
+                plan_id: "pln-xg4".to_string(),
+            },
+        ),
+        (
+            "cq-xg4-hist",
+            CallbackAction::History {
+                plan_id: "pln-xg4".to_string(),
+            },
+        ),
+        (
+            "cq-xg4-snz",
+            CallbackAction::Snooze {
+                plan_id: "pln-xg4".to_string(),
+            },
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        api.clear_records();
+        handle_telegram_update(
+            &callback_update(
+                1300 + idx as i64,
+                cq_id,
+                alice.clone(),
+                foreign_group_id,
+                50 + idx as i64,
+                &action,
+            ),
+            &ctx,
+        )
+        .await
+        .expect("foreign group callback");
+
+        assert!(api.sent_photos.lock().expect("lock").is_empty());
+        assert!(api.sent_messages.lock().expect("lock").is_empty());
+        let answers = api.answered_callbacks.lock().expect("lock");
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].show_alert, Some(true));
+        assert_eq!(answers[0].text.as_deref(), Some("Plan not found."));
+    }
+    assert!(
+        repo.list_pending_claims("pln-xg4")
+            .await
+            .expect("claims")
+            .is_empty()
+    );
+    assert_eq!(
+        repo.list_plan_members("pln-xg4").await.expect("members")[0].snoozed_until_sgt,
+        None
+    );
+
+    // 2. All 4 callbacks from the plan's own group succeed.
+    api.clear_records();
+    handle_telegram_update(
+        &callback_update(
+            1310,
+            "cq-own-qr",
+            alice.clone(),
+            GROUP_CHAT_ID,
+            60,
+            &CallbackAction::Qr {
+                plan_id: "pln-xg4".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("own group qr");
+    assert_eq!(api.sent_photos.lock().expect("lock").len(), 1);
+
+    api.clear_records();
+    handle_telegram_update(
+        &callback_update(
+            1311,
+            "cq-own-hist",
+            alice.clone(),
+            GROUP_CHAT_ID,
+            61,
+            &CallbackAction::History {
+                plan_id: "pln-xg4".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("own group history");
+    assert!(
+        api.sent_messages.lock().expect("lock")[0]
+            .text
+            .contains("Recent Activity")
+    );
+
+    api.clear_records();
+    handle_telegram_update(
+        &callback_update(
+            1312,
+            "cq-own-snz",
+            alice.clone(),
+            GROUP_CHAT_ID,
+            62,
+            &CallbackAction::Snooze {
+                plan_id: "pln-xg4".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("own group snooze");
+    assert_eq!(
+        api.answered_callbacks.lock().expect("lock")[0]
+            .text
+            .as_deref(),
+        Some("Snoozed for 48 hours.")
+    );
+
+    api.clear_records();
+    handle_telegram_update(
+        &callback_update(
+            1313,
+            "cq-own-paid",
+            alice.clone(),
+            GROUP_CHAT_ID,
+            63,
+            &CallbackAction::Paid {
+                plan_id: "pln-xg4".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("own group paid");
+    let group_claim = repo.list_pending_claims("pln-xg4").await.expect("claims");
+    assert_eq!(group_claim.len(), 1);
+
+    // Cancel Alice's claim so private DM Paid can also be exercised cleanly.
+    repo.apply_claim_transition(
+        &PaymentClaim {
+            status: ClaimStatus::Cancelled,
+            reviewed_by: Some("20".to_string()),
+            reviewed_at: Some(NOW_ISO.to_string()),
+            ..group_claim[0].clone()
+        },
+        None,
+    )
+    .await
+    .expect("cancel claim");
+
+    // 3. All 4 callbacks from private DM succeed.
+    let dm_cb = |update_id: i64, cq_id: &str, action: &CallbackAction| TelegramUpdate {
+        update_id,
+        message: None,
+        callback_query: Some(TelegramCallbackQuery {
+            id: cq_id.to_string(),
+            from: alice.clone(),
+            message: Some(TelegramMessage {
+                message_id: update_id,
+                ephemeral_message_id: None,
+                from: None,
+                chat: TelegramChat {
+                    id: alice.id,
+                    chat_type: "private".to_string(),
+                    title: None,
+                    username: alice.username.clone(),
+                },
+                text: Some("dm card".to_string()),
+                caption: None,
+                photo: Vec::new(),
+                reply_to_message: None,
+                entities: Vec::new(),
+                users_shared: None,
+            }),
+            data: Some(encode_callback(action).expect("encode")),
+        }),
+    };
+
+    api.clear_records();
+    handle_telegram_update(
+        &dm_cb(
+            1320,
+            "cq-dm-qr",
+            &CallbackAction::Qr {
+                plan_id: "pln-xg4".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("dm qr");
+    assert_eq!(api.sent_photos.lock().expect("lock").len(), 1);
+
+    api.clear_records();
+    handle_telegram_update(
+        &dm_cb(
+            1321,
+            "cq-dm-hist",
+            &CallbackAction::History {
+                plan_id: "pln-xg4".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("dm history");
+    assert!(
+        api.sent_messages.lock().expect("lock")[0]
+            .text
+            .contains("Recent Activity")
+    );
+
+    api.clear_records();
+    handle_telegram_update(
+        &dm_cb(
+            1322,
+            "cq-dm-snz",
+            &CallbackAction::Snooze {
+                plan_id: "pln-xg4".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("dm snooze");
+    assert_eq!(
+        api.answered_callbacks.lock().expect("lock")[0]
+            .text
+            .as_deref(),
+        Some("Snoozed for 48 hours.")
+    );
+
+    api.clear_records();
+    handle_telegram_update(
+        &dm_cb(
+            1323,
+            "cq-dm-paid",
+            &CallbackAction::Paid {
+                plan_id: "pln-xg4".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("dm paid");
+    assert_eq!(
+        repo.list_pending_claims("pln-xg4")
+            .await
+            .expect("dm claim")
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn mark_paid_double_tap_is_atomic_and_cancels_pending_claim() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    seed_plan(&repo, "pln-mp-dbl", 10).await;
+    repo.upsert_user(
+        "20",
+        "Alice",
+        Some("alice"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("alice");
+    repo.upsert_plan_member("pln-mp-dbl", "20", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("enroll alice");
+    add_debit(&repo, "led-mp-dbl", "pln-mp-dbl", 20, 600).await;
+    repo.create_pending_claim(&PaymentClaim {
+        id: "clm-mp-dbl".to_string(),
+        plan_id: "pln-mp-dbl".to_string(),
+        member_user_id: "20".to_string(),
+        amount_cents: 600,
+        proof_file_id: None,
+        status: ClaimStatus::Pending,
+        reviewed_by: None,
+        created_at: NOW_ISO.to_string(),
+        reviewed_at: None,
+    })
+    .await
+    .expect("seed pending claim");
+
+    let host = user(10, "Host", Some("host"));
+    let mp_action = CallbackAction::MemberAction {
+        plan_id: "pln-mp-dbl".to_string(),
+        action: "mp".to_string(),
+        user_id: "20".to_string(),
+    };
+
+    // First tap marks paid, cancels pending claim, and sends one DM notification.
+    handle_telegram_update(
+        &callback_update(1401, "cq-mp-1", host.clone(), GROUP_CHAT_ID, 80, &mp_action),
+        &ctx,
+    )
+    .await
+    .expect("first mark paid");
+    {
+        let answers = api.answered_callbacks.lock().expect("lock");
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].text.as_deref(), Some("Marked S$6.00 paid!"));
+        assert_eq!(answers[0].show_alert, Some(false));
+    }
+    assert_eq!(
+        repo.get_claim("clm-mp-dbl")
+            .await
+            .expect("claim")
+            .expect("exists")
+            .status,
+        ClaimStatus::Cancelled
+    );
+    let dm_notifs_first = api
+        .sent_messages
+        .lock()
+        .expect("lock")
+        .iter()
+        .filter(|m| m.chat_id.as_deref() == Some("20") && m.text.contains("Marked paid"))
+        .count();
+    assert_eq!(dm_notifs_first, 1);
+
+    // Second tap returns "Already settled." (show_alert: false), inserts 0 extra PaymentConfirmed rows,
+    // and sends 0 extra DM notifications.
+    api.clear_records();
+    handle_telegram_update(
+        &callback_update(1402, "cq-mp-2", host, GROUP_CHAT_ID, 80, &mp_action),
+        &ctx,
+    )
+    .await
+    .expect("second mark paid");
+    {
+        let answers = api.answered_callbacks.lock().expect("lock");
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].text.as_deref(), Some("Already settled."));
+        assert_eq!(answers[0].show_alert, Some(false));
+    }
+    assert!(api.sent_messages.lock().expect("lock").is_empty());
+
+    let entries = repo
+        .list_ledger_entries("pln-mp-dbl")
+        .await
+        .expect("entries");
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.kind == LedgerEntryKind::PaymentConfirmed)
+            .count(),
+        1
+    );
+}

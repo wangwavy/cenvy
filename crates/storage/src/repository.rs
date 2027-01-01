@@ -984,6 +984,77 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         Ok(())
     }
 
+    /// Atomically records a `payment_confirmed` ledger entry iff the member still owes at least
+    /// `entry.amount_cents`, and cancels any pending payment claims for that member on the plan
+    /// in the same transaction.
+    ///
+    /// Returns `Ok(true)` if the payment entry was inserted, or `Ok(false)` if the member's net
+    /// balance had already dropped below `entry.amount_cents` (e.g., double-tap or concurrent confirm).
+    pub async fn mark_member_paid_atomic(
+        &self,
+        entry: &LedgerEntry,
+        resolved_by_user_id: &str,
+        now_iso: &str,
+    ) -> Result<bool, StorageError> {
+        if entry.kind != LedgerEntryKind::PaymentConfirmed {
+            return Err(StorageError::InvalidData(
+                "mark_member_paid_atomic requires PaymentConfirmed entry kind".into(),
+            ));
+        }
+        if entry.amount_cents <= 0 {
+            return Err(StorageError::InvalidData(
+                "mark_member_paid_atomic requires positive amount_cents".into(),
+            ));
+        }
+
+        let insert_stmt = SqlStatement::new(
+            "INSERT INTO ledger_entries (
+                id, plan_id, cycle_id, member_user_id, kind, amount_cents, note, actor_user_id, created_at
+            )
+            SELECT ?, ?, ?, ?, 'payment_confirmed', ?, ?, ?, ?
+            WHERE (
+                SELECT COALESCE(SUM(
+                    CASE
+                        WHEN kind IN ('payment_confirmed', 'credit_prepay') THEN -amount_cents
+                        ELSE amount_cents
+                    END
+                ), 0)
+                FROM ledger_entries
+                WHERE plan_id = ? AND member_user_id = ?
+            ) >= ?",
+            vec![
+                SqlValue::Text(entry.id.clone()),
+                SqlValue::Text(entry.plan_id.clone()),
+                opt_str_value(entry.cycle_id.as_deref()),
+                SqlValue::Text(entry.member_user_id.clone()),
+                SqlValue::Int(entry.amount_cents),
+                opt_str_value(entry.note.as_deref()),
+                SqlValue::Text(entry.actor_user_id.clone()),
+                SqlValue::Text(entry.created_at.clone()),
+                SqlValue::Text(entry.plan_id.clone()),
+                SqlValue::Text(entry.member_user_id.clone()),
+                SqlValue::Int(entry.amount_cents),
+            ],
+        );
+
+        let cancel_stmt = SqlStatement::new(
+            "UPDATE payment_claims
+             SET status = 'cancelled', reviewed_at = ?, reviewed_by = ?
+             WHERE plan_id = ? AND member_user_id = ? AND status = 'pending'
+               AND EXISTS (SELECT 1 FROM ledger_entries WHERE id = ?)",
+            vec![
+                SqlValue::Text(now_iso.to_owned()),
+                SqlValue::Text(resolved_by_user_id.to_owned()),
+                SqlValue::Text(entry.plan_id.clone()),
+                SqlValue::Text(entry.member_user_id.clone()),
+                SqlValue::Text(entry.id.clone()),
+            ],
+        );
+
+        let counts = self.exec.batch(&[insert_stmt, cancel_stmt]).await?;
+        Ok(counts.first().copied().unwrap_or(0) == 1)
+    }
+
     /// Lists all ledger entries for a plan in chronological insertion order.
     pub async fn list_ledger_entries(
         &self,
