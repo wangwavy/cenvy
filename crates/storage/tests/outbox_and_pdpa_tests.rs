@@ -1,0 +1,597 @@
+#![cfg(feature = "sqlite")]
+
+use std::collections::BTreeSet;
+
+use ledger_core::{
+    Cadence, CivilDate, LedgerEntry, LedgerEntryKind, MemberStatus, PlanStatus, RoundingMode,
+};
+use paynow_qr::PayNowProxy;
+use storage::{
+    CenvyRepository, CreatePlanInput, ExportedLedgerRow, ForgetResult, OutboxMessageRecord,
+    PlanPatch, ProxyCipher, SetupSessionRecord, SqlExecutor, SqlValue, SqliteExecutor,
+    run_migrations,
+};
+
+fn test_cipher() -> ProxyCipher {
+    let key = [
+        0x10, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67,
+        0x78, 0x89, 0x9a, 0xab, 0xbc, 0xcd, 0xde, 0xef, 0xf0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+        0x77, 0x88,
+    ];
+    ProxyCipher::from_raw_key(&key)
+}
+
+async fn setup_repo() -> CenvyRepository<SqliteExecutor> {
+    let exec = SqliteExecutor::open_in_memory().expect("open in-memory sqlite");
+    run_migrations(&exec).await.expect("run migrations");
+    CenvyRepository::new(exec, test_cipher())
+}
+
+fn sample_plan(
+    id: &str,
+    chat_id: &str,
+    name: &str,
+    host_user_id: &str,
+    proxy: &str,
+) -> CreatePlanInput {
+    CreatePlanInput {
+        id: id.to_owned(),
+        chat_id: chat_id.to_owned(),
+        name: name.to_owned(),
+        host_user_id: host_user_id.to_owned(),
+        proxy: PayNowProxy::parse(proxy).expect("valid paynow proxy"),
+        total_cents: 2400,
+        cadence: Cadence::Monthly,
+        anchor_day: 15,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        reminder_days: vec![0, 3, 7],
+        next_bill_date: CivilDate::new(2026, 2, 15).expect("valid date"),
+        now_iso: "2026-01-01T00:00:00Z".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn outbox_dedupe_claim_reschedule_fail_and_sent() {
+    let repo = setup_repo().await;
+
+    // Enqueue first message succeeds (true); duplicate dedupe_key returns false.
+    let enqueued_1 = repo
+        .enqueue_outbox(
+            "ob_1",
+            "cycle:p1:2026-02:summary",
+            "-1001",
+            "sendMessage",
+            r#"{"text":"Bill due"}"#,
+            "2026-02-15T01:00:00Z",
+        )
+        .await
+        .expect("enqueue ob_1");
+    assert!(enqueued_1);
+
+    let enqueued_dup = repo
+        .enqueue_outbox(
+            "ob_1_dup",
+            "cycle:p1:2026-02:summary",
+            "-1001",
+            "sendMessage",
+            r#"{"text":"Bill due"}"#,
+            "2026-02-15T01:00:05Z",
+        )
+        .await
+        .expect("duplicate dedupe_key returns false");
+    assert!(!enqueued_dup);
+
+    // Enqueue two more messages at later timestamps.
+    assert!(
+        repo.enqueue_outbox(
+            "ob_2",
+            "rem:p1:u1:0",
+            "u1",
+            "sendMessage",
+            r#"{"text":"Reminder 1"}"#,
+            "2026-02-15T01:01:00Z",
+        )
+        .await
+        .expect("enqueue ob_2")
+    );
+    assert!(
+        repo.enqueue_outbox(
+            "ob_3",
+            "rem:p1:u2:0",
+            "u2",
+            "sendMessage",
+            r#"{"text":"Reminder 2"}"#,
+            "2026-02-15T01:05:00Z",
+        )
+        .await
+        .expect("enqueue ob_3")
+    );
+
+    // Limit 0 yields nothing.
+    assert!(
+        repo.claim_due_outbox("2026-02-15T01:05:00Z", 0)
+            .await
+            .expect("claim limit 0")
+            .is_empty()
+    );
+
+    // Claim at 01:02:00Z with limit 1 returns only ob_1 (earliest due <= now).
+    let claimed_one = repo
+        .claim_due_outbox("2026-02-15T01:02:00Z", 1)
+        .await
+        .expect("claim limit 1");
+    assert_eq!(
+        claimed_one,
+        vec![OutboxMessageRecord {
+            id: "ob_1".to_owned(),
+            dedupe_key: "cycle:p1:2026-02:summary".to_owned(),
+            chat_id: "-1001".to_owned(),
+            method: "sendMessage".to_owned(),
+            payload_json: r#"{"text":"Bill due"}"#.to_owned(),
+            status: "pending".to_owned(),
+            attempts: 0,
+            next_attempt_at: "2026-02-15T01:00:00Z".to_owned(),
+            last_error: None,
+        }]
+    );
+
+    // Claim at 01:02:00Z with limit 10 returns ob_1 and ob_2 (excludes ob_3 due at 01:05:00Z).
+    let claimed_two = repo
+        .claim_due_outbox("2026-02-15T01:02:00Z", 10)
+        .await
+        .expect("claim at 01:02:00Z");
+    let ids: Vec<&str> = claimed_two.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["ob_1", "ob_2"]);
+
+    // Reschedule ob_1 with backoff (mark_failed = false): attempts -> 1, hidden until 01:10:00Z.
+    repo.reschedule_outbox(
+        "ob_1",
+        "2026-02-15T01:10:00Z",
+        "429 Too Many Requests",
+        false,
+    )
+    .await
+    .expect("reschedule ob_1");
+
+    let claimed_at_06 = repo
+        .claim_due_outbox("2026-02-15T01:06:00Z", 10)
+        .await
+        .expect("claim at 01:06:00Z");
+    let ids_06: Vec<&str> = claimed_at_06.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids_06, vec!["ob_2", "ob_3"]);
+
+    // Mark ob_2 sent: excluded from future claims.
+    repo.mark_outbox_sent("ob_2", "2026-02-15T01:06:30Z")
+        .await
+        .expect("mark ob_2 sent");
+
+    // Once 01:10:00Z arrives, ob_1 is claimed again with attempts == 1 and last_error preserved.
+    let claimed_at_10 = repo
+        .claim_due_outbox("2026-02-15T01:10:00Z", 10)
+        .await
+        .expect("claim at 01:10:00Z");
+    assert_eq!(claimed_at_10.len(), 2);
+    assert_eq!(claimed_at_10[0].id, "ob_3");
+    assert_eq!(claimed_at_10[1].id, "ob_1");
+    assert_eq!(claimed_at_10[1].attempts, 1);
+    assert_eq!(
+        claimed_at_10[1].last_error.as_deref(),
+        Some("429 Too Many Requests")
+    );
+
+    // Reschedule ob_1 as permanently failed (mark_failed = true): never claimed again.
+    repo.reschedule_outbox("ob_1", "2026-02-15T01:10:00Z", "403 Forbidden", true)
+        .await
+        .expect("mark ob_1 failed");
+
+    let claimed_final = repo
+        .claim_due_outbox("2026-02-15T02:00:00Z", 10)
+        .await
+        .expect("claim final");
+    let ids_final: Vec<&str> = claimed_final.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids_final, vec!["ob_3"]);
+
+    // Verify status and attempts in raw table for ob_1 and ob_2.
+    let row_ob1 = repo
+        .executor()
+        .query_one(
+            "SELECT status, attempts, last_error FROM outbox_messages WHERE id = ?",
+            &[SqlValue::Text("ob_1".into())],
+        )
+        .await
+        .expect("query ob_1")
+        .expect("ob_1 exists");
+    assert_eq!(row_ob1.get_str(0).expect("status"), "failed");
+    assert_eq!(row_ob1.get_i64(1).expect("attempts"), 2);
+    assert_eq!(
+        row_ob1.get_opt_str(2).expect("last_error"),
+        Some("403 Forbidden")
+    );
+}
+
+#[tokio::test]
+async fn reminder_logs_are_idempotent_and_listed_by_cycle() {
+    let repo = setup_repo().await;
+
+    repo.record_reminder_sent("plan_1", "cyc_1", "u1", 7, "2026-02-08T09:00:00Z")
+        .await
+        .expect("record reminder 1");
+    // Duplicate call is idempotent.
+    repo.record_reminder_sent("plan_1", "cyc_1", "u1", 7, "2026-02-08T09:05:00Z")
+        .await
+        .expect("idempotent duplicate reminder");
+    repo.record_reminder_sent("plan_1", "cyc_1", "u1", 3, "2026-02-12T09:00:00Z")
+        .await
+        .expect("record reminder 2");
+    repo.record_reminder_sent("plan_1", "cyc_1", "u2", 7, "2026-02-08T09:00:00Z")
+        .await
+        .expect("record reminder 3");
+    // Different cycle must not appear in cyc_1 results.
+    repo.record_reminder_sent("plan_1", "cyc_2", "u1", 0, "2026-03-15T09:00:00Z")
+        .await
+        .expect("record reminder cyc_2");
+
+    let sent = repo
+        .list_sent_reminder_offsets("cyc_1")
+        .await
+        .expect("list_sent_reminder_offsets");
+    let expected = BTreeSet::from([
+        ("u1".to_owned(), 3),
+        ("u1".to_owned(), 7),
+        ("u2".to_owned(), 7),
+    ]);
+    assert_eq!(sent, expected);
+}
+
+#[tokio::test]
+async fn setup_session_save_ttl_boundary_and_delete() {
+    let repo = setup_repo().await;
+
+    assert_eq!(
+        repo.get_setup_session("dm:u1", "2026-02-15T00:00:00Z")
+            .await
+            .expect("missing session"),
+        None
+    );
+
+    repo.save_setup_session(
+        "dm:u1",
+        "create_plan",
+        r#"{"step":"proxy"}"#,
+        "2026-02-15T00:30:00Z",
+    )
+    .await
+    .expect("save setup session");
+
+    // Update existing session via upsert.
+    repo.save_setup_session(
+        "dm:u1",
+        "create_plan",
+        r#"{"step":"members"}"#,
+        "2026-02-15T01:00:00Z",
+    )
+    .await
+    .expect("overwrite setup session");
+
+    // expires_at > now_iso returns Some.
+    let active = repo
+        .get_setup_session("dm:u1", "2026-02-15T00:59:59Z")
+        .await
+        .expect("active session");
+    assert_eq!(
+        active,
+        Some(SetupSessionRecord {
+            key: "dm:u1".to_owned(),
+            flow: "create_plan".to_owned(),
+            state_json: r#"{"step":"members"}"#.to_owned(),
+            expires_at: "2026-02-15T01:00:00Z".to_owned(),
+        })
+    );
+
+    // TTL boundary: expires_at == now_iso returns None.
+    assert_eq!(
+        repo.get_setup_session("dm:u1", "2026-02-15T01:00:00Z")
+            .await
+            .expect("boundary session"),
+        None
+    );
+
+    // Delete removes session even before expiry.
+    repo.delete_setup_session("dm:u1")
+        .await
+        .expect("delete setup session");
+    assert_eq!(
+        repo.get_setup_session("dm:u1", "2026-02-15T00:00:00Z")
+            .await
+            .expect("deleted session"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn export_chat_ledger_sorts_masks_proxies_and_formats_rfc4180_csv() {
+    let repo = setup_repo().await;
+
+    repo.create_plan(&sample_plan(
+        "p1",
+        "chat_export",
+        "Netflix, \"4K\" Family",
+        "host_1",
+        "+65 9123 4567",
+    ))
+    .await
+    .expect("create p1");
+    repo.create_plan(&sample_plan(
+        "p_other",
+        "chat_other",
+        "Spotify",
+        "host_2",
+        "+65 9876 5432",
+    ))
+    .await
+    .expect("create p_other");
+
+    let e2 = LedgerEntry {
+        id: "led_2".to_owned(),
+        plan_id: "p1".to_owned(),
+        cycle_id: None,
+        member_user_id: "u1".to_owned(),
+        kind: LedgerEntryKind::PaymentConfirmed,
+        amount_cents: 1200,
+        note: Some("Paid \"fast\", thanks\nref #1".to_owned()),
+        actor_user_id: "host_1".to_owned(),
+        created_at: "2026-02-15T02:00:00Z".to_owned(),
+    };
+    let e1 = LedgerEntry {
+        id: "led_1".to_owned(),
+        plan_id: "p1".to_owned(),
+        cycle_id: Some("cyc_1".to_owned()),
+        member_user_id: "u1".to_owned(),
+        kind: LedgerEntryKind::Debit,
+        amount_cents: 1200,
+        note: None,
+        actor_user_id: "system".to_owned(),
+        created_at: "2026-02-15T01:00:00Z".to_owned(),
+    };
+    let e_other = LedgerEntry {
+        id: "led_other".to_owned(),
+        plan_id: "p_other".to_owned(),
+        cycle_id: None,
+        member_user_id: "u9".to_owned(),
+        kind: LedgerEntryKind::Debit,
+        amount_cents: 999,
+        note: Some("Other chat".to_owned()),
+        actor_user_id: "system".to_owned(),
+        created_at: "2026-02-15T01:30:00Z".to_owned(),
+    };
+
+    // Insert out of chronological order to verify sorting.
+    repo.append_ledger_entry(&e2).await.expect("append e2");
+    repo.append_ledger_entry(&e_other)
+        .await
+        .expect("append e_other");
+    repo.append_ledger_entry(&e1).await.expect("append e1");
+
+    let export = repo
+        .export_chat_ledger("chat_export")
+        .await
+        .expect("export_chat_ledger");
+
+    assert_eq!(export.chat_id, "chat_export");
+    assert_eq!(
+        export.rows,
+        vec![
+            ExportedLedgerRow {
+                plan_id: "p1".to_owned(),
+                plan_name: "Netflix, \"4K\" Family".to_owned(),
+                proxy_mask: "+65 **** 4567".to_owned(),
+                entry_id: "led_1".to_owned(),
+                cycle_id: Some("cyc_1".to_owned()),
+                member_user_id: "u1".to_owned(),
+                kind: "debit".to_owned(),
+                amount_cents: 1200,
+                note: None,
+                created_at: "2026-02-15T01:00:00Z".to_owned(),
+            },
+            ExportedLedgerRow {
+                plan_id: "p1".to_owned(),
+                plan_name: "Netflix, \"4K\" Family".to_owned(),
+                proxy_mask: "+65 **** 4567".to_owned(),
+                entry_id: "led_2".to_owned(),
+                cycle_id: None,
+                member_user_id: "u1".to_owned(),
+                kind: "payment_confirmed".to_owned(),
+                amount_cents: 1200,
+                note: Some("Paid \"fast\", thanks\nref #1".to_owned()),
+                created_at: "2026-02-15T02:00:00Z".to_owned(),
+            },
+        ]
+    );
+
+    let json = serde_json::to_string(&export).expect("serialize export json");
+    let csv = export.to_csv();
+
+    // Raw phone digits must never appear in JSON or CSV.
+    for sensitive in ["91234567", "9123", "+6591234567", "98765432"] {
+        assert!(
+            !json.contains(sensitive),
+            "JSON export leaked sensitive value {sensitive}"
+        );
+        assert!(
+            !csv.contains(sensitive),
+            "CSV export leaked sensitive value {sensitive}"
+        );
+    }
+
+    let expected_csv = concat!(
+        "plan_id,plan_name,proxy_mask,entry_id,cycle_id,member_user_id,kind,amount_cents,note,created_at\r\n",
+        "p1,\"Netflix, \"\"4K\"\" Family\",+65 **** 4567,led_1,cyc_1,u1,debit,1200,,2026-02-15T01:00:00Z\r\n",
+        "p1,\"Netflix, \"\"4K\"\" Family\",+65 **** 4567,led_2,,u1,payment_confirmed,1200,\"Paid \"\"fast\"\", thanks\nref #1\",2026-02-15T02:00:00Z\r\n"
+    );
+    assert_eq!(csv, expected_csv);
+}
+
+#[tokio::test]
+async fn forget_user_blocks_on_active_plans_then_anonymizes_and_wipes_after_archive() {
+    let repo = setup_repo().await;
+
+    repo.upsert_user(
+        "host_u",
+        "Alice Tan",
+        Some("alicetan"),
+        Some(true),
+        Some("2026-01-01T00:00:00Z"),
+        "2026-01-01T00:00:00Z",
+    )
+    .await
+    .expect("upsert host_u");
+    repo.upsert_user(
+        "other_u",
+        "Bob Lim",
+        Some("boblim"),
+        Some(true),
+        Some("2026-01-01T00:00:00Z"),
+        "2026-01-01T00:00:00Z",
+    )
+    .await
+    .expect("upsert other_u");
+
+    repo.create_plan(&sample_plan(
+        "p_host_1",
+        "chat_1",
+        "Netflix",
+        "host_u",
+        "+65 9123 4567",
+    ))
+    .await
+    .expect("create p_host_1");
+    repo.create_plan(&sample_plan(
+        "p_other_host",
+        "chat_1",
+        "iCloud+",
+        "other_u",
+        "+65 8111 2222",
+    ))
+    .await
+    .expect("create p_other_host");
+
+    repo.upsert_plan_member(
+        "p_host_1",
+        "host_u",
+        MemberStatus::Active,
+        "2026-01-01T00:00:00Z",
+    )
+    .await
+    .expect("add host_u to p_host_1");
+    repo.upsert_plan_member(
+        "p_other_host",
+        "host_u",
+        MemberStatus::Active,
+        "2026-01-01T00:00:00Z",
+    )
+    .await
+    .expect("add host_u to p_other_host");
+    repo.upsert_plan_member(
+        "p_other_host",
+        "other_u",
+        MemberStatus::Active,
+        "2026-01-01T00:00:00Z",
+    )
+    .await
+    .expect("add other_u to p_other_host");
+
+    // Blocked while hosting an active plan.
+    let blocked = repo
+        .forget_user("host_u", "2026-02-20T00:00:00Z")
+        .await
+        .expect("forget blocked");
+    assert_eq!(
+        blocked,
+        ForgetResult::BlockedByActivePlans {
+            plan_names: vec!["Netflix".to_owned()],
+        }
+    );
+
+    // User profile and memberships remain untouched while blocked.
+    let still_alice = repo
+        .get_user("host_u")
+        .await
+        .expect("get host_u")
+        .expect("host_u exists");
+    assert_eq!(still_alice.display_name, "Alice Tan");
+    assert!(still_alice.dm_enabled);
+
+    // Archive the hosted plan, then forget_user succeeds.
+    repo.update_plan(
+        "p_host_1",
+        &PlanPatch {
+            status: Some(PlanStatus::Archived),
+            ..PlanPatch::default()
+        },
+        "2026-02-20T00:01:00Z",
+    )
+    .await
+    .expect("archive p_host_1");
+
+    let forgotten = repo
+        .forget_user("host_u", "2026-02-20T00:02:00Z")
+        .await
+        .expect("forget_user after archive");
+    assert_eq!(forgotten, ForgetResult::Forgotten);
+
+    // User anonymized.
+    let anon = repo
+        .get_user("host_u")
+        .await
+        .expect("get forgotten user")
+        .expect("user row preserved");
+    assert_eq!(anon.display_name, "Former Member");
+    assert_eq!(anon.username, None);
+    assert!(!anon.dm_enabled);
+
+    // Archived hosted plan proxy wiped and mask redacted.
+    let wiped_row = repo
+        .executor()
+        .query_one(
+            "SELECT paynow_proxy_enc, paynow_proxy_mask FROM plans WHERE id = ?",
+            &[SqlValue::Text("p_host_1".into())],
+        )
+        .await
+        .expect("query wiped plan")
+        .expect("p_host_1 exists");
+    assert_eq!(wiped_row.get_str(0).expect("enc"), "");
+    assert_eq!(wiped_row.get_str(1).expect("mask"), "REDACTED");
+
+    // Other host's plan proxy is untouched.
+    assert_eq!(
+        repo.get_decrypted_plan_proxy("p_other_host")
+            .await
+            .expect("decrypt other plan")
+            .expect("proxy exists")
+            .value(),
+        "+6581112222"
+    );
+
+    // User marked removed in all plan_members rows; other_u remains active.
+    let host_plan_members = repo
+        .list_plan_members("p_host_1")
+        .await
+        .expect("members p_host_1");
+    assert_eq!(host_plan_members[0].status, MemberStatus::Removed);
+
+    let other_plan_members = repo
+        .list_plan_members("p_other_host")
+        .await
+        .expect("members p_other_host");
+    let host_u_in_other = other_plan_members
+        .iter()
+        .find(|m| m.user_id == "host_u")
+        .expect("host_u membership");
+    let other_u_in_other = other_plan_members
+        .iter()
+        .find(|m| m.user_id == "other_u")
+        .expect("other_u membership");
+    assert_eq!(host_u_in_other.status, MemberStatus::Removed);
+    assert_eq!(other_u_in_other.status, MemberStatus::Active);
+}

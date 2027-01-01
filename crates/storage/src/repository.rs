@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+
 use ledger_core::{
     Cadence, CivilDate, ClaimStatus, LedgerEntry, LedgerEntryKind, MemberStatus, PaymentClaim,
     Plan, PlanMember, PlanStatus, RoundingMode,
@@ -97,6 +100,92 @@ pub struct RecordCycleInput {
     pub next_bill_date: CivilDate,
     pub debits: Vec<LedgerEntry>,
     pub now_iso: String,
+}
+
+/// Stored Telegram outbound delivery message queued for idempotent processing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxMessageRecord {
+    pub id: String,
+    pub dedupe_key: String,
+    pub chat_id: String,
+    pub method: String,
+    pub payload_json: String,
+    pub status: String,
+    pub attempts: u32,
+    pub next_attempt_at: String,
+    pub last_error: Option<String>,
+}
+
+/// Stored ephemeral multi-step DM or group setup session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupSessionRecord {
+    pub key: String,
+    pub flow: String,
+    pub state_json: String,
+    pub expires_at: String,
+}
+
+/// Single anonymized/masked ledger row included in a PDPA chat export.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ExportedLedgerRow {
+    pub plan_id: String,
+    pub plan_name: String,
+    pub proxy_mask: String,
+    pub entry_id: String,
+    pub cycle_id: Option<String>,
+    pub member_user_id: String,
+    pub kind: String,
+    pub amount_cents: i64,
+    pub note: Option<String>,
+    pub created_at: String,
+}
+
+/// PDPA-safe ledger export for a single Telegram chat.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ChatLedgerExport {
+    pub chat_id: String,
+    pub rows: Vec<ExportedLedgerRow>,
+}
+
+impl ChatLedgerExport {
+    /// Formats the exported ledger rows as RFC-4180 CSV with CRLF line endings.
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "plan_id,plan_name,proxy_mask,entry_id,cycle_id,member_user_id,kind,amount_cents,note,created_at\r\n",
+        );
+
+        for row in &self.rows {
+            push_csv_field(&mut out, &row.plan_id);
+            out.push(',');
+            push_csv_field(&mut out, &row.plan_name);
+            out.push(',');
+            push_csv_field(&mut out, &row.proxy_mask);
+            out.push(',');
+            push_csv_field(&mut out, &row.entry_id);
+            out.push(',');
+            push_csv_field(&mut out, row.cycle_id.as_deref().unwrap_or(""));
+            out.push(',');
+            push_csv_field(&mut out, &row.member_user_id);
+            out.push(',');
+            push_csv_field(&mut out, &row.kind);
+            out.push(',');
+            let _ = write!(out, "{}", row.amount_cents);
+            out.push(',');
+            push_csv_field(&mut out, row.note.as_deref().unwrap_or(""));
+            out.push(',');
+            push_csv_field(&mut out, &row.created_at);
+            out.push_str("\r\n");
+        }
+
+        out
+    }
+}
+
+/// Outcome of a PDPA `/forget` anonymization request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForgetResult {
+    Forgotten,
+    BlockedByActivePlans { plan_names: Vec<String> },
 }
 
 /// Domain repository over a backend-agnostic [`SqlExecutor`] with AES-256-GCM PayNow proxy encryption.
@@ -733,6 +822,315 @@ impl<E: SqlExecutor> CenvyRepository<E> {
 
         self.exec.batch(&statements).await
     }
+
+    /// Enqueues an outbound Telegram API request with idempotent `dedupe_key` deduplication.
+    ///
+    /// Returns `Ok(true)` if newly queued, or `Ok(false)` if an entry with the same `dedupe_key`
+    /// (or `id`) already exists.
+    pub async fn enqueue_outbox(
+        &self,
+        id: &str,
+        dedupe_key: &str,
+        chat_id: &str,
+        method: &str,
+        payload_json: &str,
+        now_iso: &str,
+    ) -> Result<bool, StorageError> {
+        let result = self
+            .exec
+            .execute(
+                "INSERT INTO outbox_messages (
+                    id, dedupe_key, chat_id, method, payload_json,
+                    status, attempts, next_attempt_at, last_error, created_at, sent_at
+                ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, NULL, ?, NULL)",
+                &[
+                    SqlValue::Text(id.to_owned()),
+                    SqlValue::Text(dedupe_key.to_owned()),
+                    SqlValue::Text(chat_id.to_owned()),
+                    SqlValue::Text(method.to_owned()),
+                    SqlValue::Text(payload_json.to_owned()),
+                    SqlValue::Text(now_iso.to_owned()),
+                    SqlValue::Text(now_iso.to_owned()),
+                ],
+            )
+            .await;
+
+        match result {
+            Ok(_) => Ok(true),
+            Err(StorageError::UniqueViolation) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Lists due pending outbox messages whose `next_attempt_at` is at or before `now_iso`.
+    pub async fn claim_due_outbox(
+        &self,
+        now_iso: &str,
+        limit: usize,
+    ) -> Result<Vec<OutboxMessageRecord>, StorageError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).map_err(|_| {
+            StorageError::InvalidData("claim_due_outbox limit overflows i64".into())
+        })?;
+
+        let rows = self
+            .exec
+            .query_all(
+                "SELECT id, dedupe_key, chat_id, method, payload_json, status, attempts, next_attempt_at, last_error
+                 FROM outbox_messages
+                 WHERE status = 'pending' AND next_attempt_at <= ?
+                 ORDER BY next_attempt_at ASC, created_at ASC, id ASC
+                 LIMIT ?",
+                &[SqlValue::Text(now_iso.to_owned()), SqlValue::Int(limit_i64)],
+            )
+            .await?;
+
+        rows.iter().map(parse_outbox_row).collect()
+    }
+
+    /// Marks an outbox message as delivered.
+    pub async fn mark_outbox_sent(&self, id: &str, now_iso: &str) -> Result<(), StorageError> {
+        self.exec
+            .execute(
+                "UPDATE outbox_messages SET status = 'sent', sent_at = ? WHERE id = ?",
+                &[
+                    SqlValue::Text(now_iso.to_owned()),
+                    SqlValue::Text(id.to_owned()),
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Increments an outbox message's attempt counter and either reschedules it or marks it failed.
+    pub async fn reschedule_outbox(
+        &self,
+        id: &str,
+        next_attempt_at: &str,
+        error: &str,
+        mark_failed: bool,
+    ) -> Result<(), StorageError> {
+        let next_status = if mark_failed { "failed" } else { "pending" };
+        self.exec
+            .execute(
+                "UPDATE outbox_messages
+                 SET attempts = attempts + 1,
+                     next_attempt_at = ?,
+                     last_error = ?,
+                     status = ?
+                 WHERE id = ?",
+                &[
+                    SqlValue::Text(next_attempt_at.to_owned()),
+                    SqlValue::Text(error.to_owned()),
+                    SqlValue::Text(next_status.to_owned()),
+                    SqlValue::Text(id.to_owned()),
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Idempotently records that a billing reminder was sent for `(cycle_id, member_user_id, offset_days)`.
+    pub async fn record_reminder_sent(
+        &self,
+        plan_id: &str,
+        cycle_id: &str,
+        member_user_id: &str,
+        offset_days: u16,
+        now_iso: &str,
+    ) -> Result<(), StorageError> {
+        let result = self
+            .exec
+            .execute(
+                "INSERT INTO reminder_logs (plan_id, cycle_id, member_user_id, offset_days, sent_at)
+                 VALUES (?, ?, ?, ?, ?)",
+                &[
+                    SqlValue::Text(plan_id.to_owned()),
+                    SqlValue::Text(cycle_id.to_owned()),
+                    SqlValue::Text(member_user_id.to_owned()),
+                    SqlValue::Int(i64::from(offset_days)),
+                    SqlValue::Text(now_iso.to_owned()),
+                ],
+            )
+            .await;
+
+        match result {
+            Ok(_) | Err(StorageError::UniqueViolation) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Lists all `(member_user_id, offset_days)` reminder pairs already recorded for `cycle_id`.
+    pub async fn list_sent_reminder_offsets(
+        &self,
+        cycle_id: &str,
+    ) -> Result<BTreeSet<(String, u16)>, StorageError> {
+        let rows = self
+            .exec
+            .query_all(
+                "SELECT member_user_id, offset_days
+                 FROM reminder_logs
+                 WHERE cycle_id = ?",
+                &[SqlValue::Text(cycle_id.to_owned())],
+            )
+            .await?;
+
+        let mut sent = BTreeSet::new();
+        for row in &rows {
+            let member_user_id = row.get_str(0)?.to_owned();
+            let offset_days = i64_to_u16(row.get_i64(1)?, "offset_days")?;
+            sent.insert((member_user_id, offset_days));
+        }
+        Ok(sent)
+    }
+
+    /// Saves or replaces a short-lived interactive setup session.
+    pub async fn save_setup_session(
+        &self,
+        key: &str,
+        flow: &str,
+        state_json: &str,
+        expires_at: &str,
+    ) -> Result<(), StorageError> {
+        self.exec
+            .execute(
+                "INSERT INTO setup_sessions (key, flow, state_json, expires_at)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT(key) DO UPDATE SET
+                     flow = excluded.flow,
+                     state_json = excluded.state_json,
+                     expires_at = excluded.expires_at",
+                &[
+                    SqlValue::Text(key.to_owned()),
+                    SqlValue::Text(flow.to_owned()),
+                    SqlValue::Text(state_json.to_owned()),
+                    SqlValue::Text(expires_at.to_owned()),
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Fetches a setup session if it exists and has not expired (`expires_at > now_iso`).
+    pub async fn get_setup_session(
+        &self,
+        key: &str,
+        now_iso: &str,
+    ) -> Result<Option<SetupSessionRecord>, StorageError> {
+        let row = self
+            .exec
+            .query_one(
+                "SELECT key, flow, state_json, expires_at
+                 FROM setup_sessions
+                 WHERE key = ? AND expires_at > ?",
+                &[
+                    SqlValue::Text(key.to_owned()),
+                    SqlValue::Text(now_iso.to_owned()),
+                ],
+            )
+            .await?;
+
+        row.as_ref().map(parse_setup_session_row).transpose()
+    }
+
+    /// Deletes a setup session by key.
+    pub async fn delete_setup_session(&self, key: &str) -> Result<(), StorageError> {
+        self.exec
+            .execute(
+                "DELETE FROM setup_sessions WHERE key = ?",
+                &[SqlValue::Text(key.to_owned())],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Exports all ledger entries for a chat using only masked PayNow proxies (never encrypted or plaintext).
+    pub async fn export_chat_ledger(
+        &self,
+        chat_id: &str,
+    ) -> Result<ChatLedgerExport, StorageError> {
+        let rows = self
+            .exec
+            .query_all(
+                "SELECT p.id, p.name, p.paynow_proxy_mask,
+                        l.id, l.cycle_id, l.member_user_id, l.kind, l.amount_cents, l.note, l.created_at
+                 FROM ledger_entries l
+                 INNER JOIN plans p ON p.id = l.plan_id
+                 WHERE p.chat_id = ?
+                 ORDER BY l.created_at ASC, p.id ASC, l.rowid ASC",
+                &[SqlValue::Text(chat_id.to_owned())],
+            )
+            .await?;
+
+        let exported_rows = rows
+            .iter()
+            .map(parse_exported_ledger_row)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(ChatLedgerExport {
+            chat_id: chat_id.to_owned(),
+            rows: exported_rows,
+        })
+    }
+
+    /// Anonymizes a user's personal profile, marks all their plan memberships removed, and redacts
+    /// PayNow proxies on their archived plans. Blocks if the user still hosts any `'active'` plan.
+    pub async fn forget_user(
+        &self,
+        telegram_user_id: &str,
+        now_iso: &str,
+    ) -> Result<ForgetResult, StorageError> {
+        let active_rows = self
+            .exec
+            .query_all(
+                "SELECT name FROM plans WHERE host_user_id = ? AND status = 'active' ORDER BY created_at ASC, id ASC",
+                &[SqlValue::Text(telegram_user_id.to_owned())],
+            )
+            .await?;
+
+        if !active_rows.is_empty() {
+            let plan_names = active_rows
+                .iter()
+                .map(|row| row.get_str(0).map(str::to_owned))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(ForgetResult::BlockedByActivePlans { plan_names });
+        }
+
+        let statements = [
+            SqlStatement::new(
+                "UPDATE plans
+                 SET paynow_proxy_enc = '', paynow_proxy_mask = 'REDACTED', updated_at = ?
+                 WHERE host_user_id = ? AND status = 'archived'",
+                vec![
+                    SqlValue::Text(now_iso.to_owned()),
+                    SqlValue::Text(telegram_user_id.to_owned()),
+                ],
+            ),
+            SqlStatement::new(
+                "UPDATE plan_members
+                 SET status = 'removed', updated_at = ?
+                 WHERE user_id = ?",
+                vec![
+                    SqlValue::Text(now_iso.to_owned()),
+                    SqlValue::Text(telegram_user_id.to_owned()),
+                ],
+            ),
+            SqlStatement::new(
+                "UPDATE users
+                 SET display_name = 'Former Member', username = NULL, dm_enabled = 0, updated_at = ?
+                 WHERE telegram_user_id = ?",
+                vec![
+                    SqlValue::Text(now_iso.to_owned()),
+                    SqlValue::Text(telegram_user_id.to_owned()),
+                ],
+            ),
+        ];
+
+        self.exec.batch(&statements).await?;
+        Ok(ForgetResult::Forgotten)
+    }
 }
 
 fn ledger_entry_insert_params(entry: &LedgerEntry) -> Vec<SqlValue> {
@@ -839,6 +1237,60 @@ fn parse_claim_row(row: &SqlRow) -> Result<PaymentClaim, StorageError> {
     })
 }
 
+fn parse_outbox_row(row: &SqlRow) -> Result<OutboxMessageRecord, StorageError> {
+    Ok(OutboxMessageRecord {
+        id: row.get_str(0)?.to_owned(),
+        dedupe_key: row.get_str(1)?.to_owned(),
+        chat_id: row.get_str(2)?.to_owned(),
+        method: row.get_str(3)?.to_owned(),
+        payload_json: row.get_str(4)?.to_owned(),
+        status: row.get_str(5)?.to_owned(),
+        attempts: i64_to_u32(row.get_i64(6)?, "attempts")?,
+        next_attempt_at: row.get_str(7)?.to_owned(),
+        last_error: row.get_opt_str(8)?.map(str::to_owned),
+    })
+}
+
+fn parse_setup_session_row(row: &SqlRow) -> Result<SetupSessionRecord, StorageError> {
+    Ok(SetupSessionRecord {
+        key: row.get_str(0)?.to_owned(),
+        flow: row.get_str(1)?.to_owned(),
+        state_json: row.get_str(2)?.to_owned(),
+        expires_at: row.get_str(3)?.to_owned(),
+    })
+}
+
+fn parse_exported_ledger_row(row: &SqlRow) -> Result<ExportedLedgerRow, StorageError> {
+    Ok(ExportedLedgerRow {
+        plan_id: row.get_str(0)?.to_owned(),
+        plan_name: row.get_str(1)?.to_owned(),
+        proxy_mask: row.get_str(2)?.to_owned(),
+        entry_id: row.get_str(3)?.to_owned(),
+        cycle_id: row.get_opt_str(4)?.map(str::to_owned),
+        member_user_id: row.get_str(5)?.to_owned(),
+        kind: row.get_str(6)?.to_owned(),
+        amount_cents: row.get_i64(7)?,
+        note: row.get_opt_str(8)?.map(str::to_owned),
+        created_at: row.get_str(9)?.to_owned(),
+    })
+}
+
+fn push_csv_field(out: &mut String, field: &str) {
+    if field.contains([',', '"', '\r', '\n']) {
+        out.push('"');
+        for ch in field.chars() {
+            if ch == '"' {
+                out.push_str("\"\"");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
+    } else {
+        out.push_str(field);
+    }
+}
+
 fn bool_to_i64(v: bool) -> i64 {
     i64::from(v)
 }
@@ -866,6 +1318,16 @@ fn i64_to_u64(v: i64, field: &str) -> Result<u64, StorageError> {
 fn i64_to_u8(v: i64, field: &str) -> Result<u8, StorageError> {
     u8::try_from(v)
         .map_err(|_| StorageError::InvalidData(format!("{field} out of u8 range (got {v})")))
+}
+
+fn i64_to_u16(v: i64, field: &str) -> Result<u16, StorageError> {
+    u16::try_from(v)
+        .map_err(|_| StorageError::InvalidData(format!("{field} out of u16 range (got {v})")))
+}
+
+fn i64_to_u32(v: i64, field: &str) -> Result<u32, StorageError> {
+    u32::try_from(v)
+        .map_err(|_| StorageError::InvalidData(format!("{field} out of u32 range (got {v})")))
 }
 
 fn opt_str_value(val: Option<&str>) -> SqlValue {
