@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use storage::{CreatePlanInput, PlanRecord, SqlExecutor};
 
 use crate::callbacks::{CallbackAction, encode_callback};
+use crate::callbacks_handler::{FLOW_CONFIRM_CUSTOM_AMT, handle_confirm_custom_amt_text_reply};
 use crate::commands::{invite_button_row, send_private_reply, send_private_reply_for_callback};
 use crate::context::{BotContext, BotError, IdGenerator};
 use crate::edit_flow::{
@@ -14,6 +15,7 @@ use crate::edit_flow::{
 use crate::formatting::{
     cadence_label, escape_html, format_sgd_u64, format_user_mention, parse_sgd_to_cents,
 };
+use crate::members::{FLOW_ADD_MEMBER, FLOW_MEMBER_CREDIT, handle_member_text_reply_with_record};
 use crate::router::upsert_sender;
 use crate::telegram_api::{
     AnswerCallbackQueryRequest, EditMessageTextRequest, ForceReply, InlineKeyboardButton,
@@ -168,6 +170,12 @@ pub async fn handle_setup_text_reply<E: SqlExecutor, A: TelegramApi, I: IdGenera
             }
             upsert_sender(ctx, from).await?;
             handle_editplan_text_step(ctx, msg, from.id, &key, edit_session, text).await
+        }
+        FLOW_ADD_MEMBER | FLOW_MEMBER_CREDIT => {
+            handle_member_text_reply_with_record(ctx, msg, from, &key, &record, text).await
+        }
+        FLOW_CONFIRM_CUSTOM_AMT => {
+            handle_confirm_custom_amt_text_reply(ctx, msg, from, &key, &record, text).await
         }
         _ => Ok(false),
     }
@@ -825,7 +833,7 @@ pub(crate) fn message_id_opt(msg: &TelegramMessage) -> Option<i64> {
     (msg.message_id > 0).then_some(msg.message_id)
 }
 
-fn matches_group_prompt(msg: &TelegramMessage, prompt_message_id: Option<i64>) -> bool {
+pub(crate) fn matches_group_prompt(msg: &TelegramMessage, prompt_message_id: Option<i64>) -> bool {
     if msg.chat.chat_type == "private" {
         return true;
     }

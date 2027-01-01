@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use ledger_core::{
     CivilDate, ClaimAction, ClaimStatus, LedgerEntryKind, LedgerError, MemberStatus, PaymentClaim,
@@ -6,29 +7,47 @@ use ledger_core::{
     transition_claim, validate_new_claim,
 };
 use paynow_qr::{PayNowPayloadOptions, PayNowProxy, PngOptions, generate_paynow_qr_png};
-use storage::{PlanRecord, SqlExecutor};
+use serde::{Deserialize, Serialize};
+use storage::{PlanRecord, SetupSessionRecord, SqlExecutor};
 
 use crate::callbacks::{CallbackAction, decode_callback};
 use crate::commands::{
     BillNowOutcome, cancel_setup_for_user, check_unfilled_seats_warning, execute_billnow_for_plan,
     invite_keyboard, refresh_cycle_summary_card, send_editplan_view, send_help_view,
-    send_private_reply_for_callback, send_status_view,
+    send_private_reply, send_private_reply_for_callback, send_status_view,
 };
 use crate::context::{BotContext, BotError, IdGenerator};
 use crate::edit_flow::handle_edit_callback_with_answered;
 use crate::formatting::{
     ReminderMember, escape_html, format_reminder_text, format_sgd, format_sgd_abs, format_sgd_u64,
-    format_user_mention,
+    format_user_mention, parse_sgd_to_cents, truncate_label,
 };
+use crate::members::{handle_leave_plan_callback, handle_member_action_callback};
+use crate::proof_flow::{clear_proof_session_for_claim, handle_attach_proof_callback};
+use crate::router::upsert_sender;
 use crate::scheduler::reminder_keyboard;
 use crate::setup_flow::{
-    callback_button, edit_or_send, handle_setup_callback_with_answered, start_new_plan_for_user,
+    SETUP_SESSION_TTL_SECS, callback_button, edit_or_send, edit_or_send_private,
+    handle_setup_callback_with_answered, matches_group_prompt, message_id_opt,
+    send_force_reply_prompt, setup_session_key, start_new_plan_for_user,
 };
 use crate::telegram_api::{
     AnswerCallbackQueryRequest, EphemeralMessageParameters, InlineKeyboardButton,
     InlineKeyboardMarkup, ReplyMarkup, SendMessageRequest, SendPhotoRequest, TelegramApi,
-    TelegramCallbackQuery,
+    TelegramCallbackQuery, TelegramMessage, TelegramUser,
 };
+
+pub(crate) const FLOW_CONFIRM_CUSTOM_AMT: &str = "confirm_custom_amt";
+
+const MAX_PENDING_CLAIM_BUTTONS: usize = 20;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ConfirmCustomAmtSession {
+    claim_id: String,
+    plan_id: String,
+    #[serde(default)]
+    prompt_message_id: Option<i64>,
+}
 
 const MAX_PAYNOW_REF_LEN: usize = 25;
 const MAX_PAYNOW_PAYER_LEN: usize = 8;
@@ -368,13 +387,41 @@ pub async fn handle_callback_query<E: SqlExecutor, A: TelegramApi, I: IdGenerato
         }
         CallbackAction::Paid { plan_id } => handle_paid(cq, ctx, &plan_id, &mut answered).await,
         CallbackAction::ConfirmClaim { claim_id } => {
+            handle_confirm_claim_step1(cq, ctx, &claim_id, &mut answered).await
+        }
+        CallbackAction::ConfirmClaimStep2 { claim_id } => {
             handle_review_claim(cq, ctx, &claim_id, ClaimAction::Confirm, &mut answered).await
+        }
+        CallbackAction::ConfirmClaimCustom { claim_id } => {
+            handle_confirm_claim_custom(cq, ctx, &claim_id, &mut answered).await
         }
         CallbackAction::RejectClaim { claim_id } => {
             handle_review_claim(cq, ctx, &claim_id, ClaimAction::Reject, &mut answered).await
         }
+        CallbackAction::CancelClaim { claim_id } => {
+            handle_cancel_claim(cq, ctx, &claim_id, &mut answered).await
+        }
+        CallbackAction::AttachProof { claim_id } => {
+            handle_attach_proof_callback(cq, ctx, &claim_id, &mut answered).await
+        }
         CallbackAction::BulkConfirm { plan_id } => {
-            handle_bulk_confirm(cq, ctx, &plan_id, &mut answered).await
+            handle_bulk_confirm_step1(cq, ctx, &plan_id, &mut answered).await
+        }
+        CallbackAction::BulkConfirmStep2 { plan_id } => {
+            handle_bulk_confirm_step2(cq, ctx, &plan_id, &mut answered).await
+        }
+        CallbackAction::PendingClaims { plan_id } => {
+            handle_pending_claims(cq, ctx, &plan_id, &mut answered).await
+        }
+        CallbackAction::MemberAction {
+            plan_id,
+            action,
+            user_id,
+        } => {
+            handle_member_action_callback(cq, ctx, &plan_id, &action, &user_id, &mut answered).await
+        }
+        CallbackAction::LeavePlan { plan_id } => {
+            handle_leave_plan_callback(cq, ctx, &plan_id, &mut answered).await
         }
         CallbackAction::Snooze { plan_id } => handle_snooze(cq, ctx, &plan_id, &mut answered).await,
         CallbackAction::Setup { key, value } => {
@@ -395,23 +442,6 @@ pub async fn handle_callback_query<E: SqlExecutor, A: TelegramApi, I: IdGenerato
         }
         CallbackAction::RemindNow { plan_id } => {
             handle_remind_now_callback(cq, ctx, &plan_id, &mut answered).await
-        }
-        CallbackAction::ConfirmClaimStep2 { .. }
-        | CallbackAction::ConfirmClaimCustom { .. }
-        | CallbackAction::CancelClaim { .. }
-        | CallbackAction::AttachProof { .. }
-        | CallbackAction::BulkConfirmStep2 { .. }
-        | CallbackAction::PendingClaims { .. }
-        | CallbackAction::MemberAction { .. }
-        | CallbackAction::LeavePlan { .. } => {
-            answer_callback(
-                ctx,
-                &cq.id,
-                "Action not available yet.",
-                true,
-                &mut answered,
-            )
-            .await
         }
     };
 
@@ -939,6 +969,49 @@ async fn handle_paid<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         return Err(err.into());
     }
 
+    let (tap_chat_id, tap_is_private) = match &cq.message {
+        Some(m) => (m.chat.id, m.chat.chat_type == "private"),
+        None => (cq.from.id, true),
+    };
+    let mut followup_row = Vec::new();
+    if let Some(btn) = callback_button(
+        "📸 Attach Screenshot (optional)",
+        &CallbackAction::AttachProof {
+            claim_id: claim_id.clone(),
+        },
+    ) {
+        followup_row.push(btn);
+    }
+    if let Some(btn) = callback_button(
+        "↩️ Cancel Claim",
+        &CallbackAction::CancelClaim {
+            claim_id: claim_id.clone(),
+        },
+    ) {
+        followup_row.push(btn);
+    }
+    let followup_kb = (!followup_row.is_empty()).then(|| {
+        ReplyMarkup::InlineKeyboard(InlineKeyboardMarkup {
+            inline_keyboard: vec![followup_row],
+        })
+    });
+    let followup_text = format!(
+        "⏳ Payment claim sent (<b>{amount_str}</b>) for <b>{}</b>.\nScreenshot is optional.",
+        escape_html(&plan_record.plan.name),
+    );
+    let _ = send_private_reply_for_callback(
+        ctx,
+        tap_chat_id,
+        tap_is_private,
+        Some(cq.from.id),
+        Some(&cq.id),
+        &followup_text,
+        None,
+        followup_kb,
+        true,
+    )
+    .await;
+
     answer_callback(
         ctx,
         &cq.id,
@@ -947,6 +1020,721 @@ async fn handle_paid<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         answered,
     )
     .await
+}
+
+async fn handle_confirm_claim_step1<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    cq: &TelegramCallbackQuery,
+    ctx: &BotContext<'_, E, A, I>,
+    claim_id: &str,
+    answered: &mut bool,
+) -> Result<(), BotError> {
+    let Some(claim) = ctx.repo.get_claim(claim_id).await? else {
+        answer_callback(ctx, &cq.id, "Payment claim not found.", true, answered).await?;
+        return Ok(());
+    };
+
+    let Some(plan_record) = ctx.repo.get_plan(&claim.plan_id).await? else {
+        answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await?;
+        return Ok(());
+    };
+
+    let caller_id = cq.from.id.to_string();
+    let cross_group = cq.message.as_ref().is_some_and(|m| {
+        m.chat.chat_type != "private" && m.chat.id.to_string() != plan_record.plan.chat_id
+    });
+    if caller_id != plan_record.plan.host_user_id || cross_group {
+        answer_callback(
+            ctx,
+            &cq.id,
+            "Only the plan host can confirm or reject payments.",
+            true,
+            answered,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    if claim.status != ClaimStatus::Pending {
+        answer_callback(ctx, &cq.id, "Already processed.", false, answered).await?;
+        return Ok(());
+    }
+
+    let member_name = ctx
+        .repo
+        .get_user(&claim.member_user_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|u| u.display_name)
+        .unwrap_or_else(|| format!("User {}", claim.member_user_id));
+    let member_mention = format_user_mention(&claim.member_user_id, &member_name);
+    let amount_str = format_sgd_u64(claim.amount_cents);
+    let escaped_plan = escape_html(&plan_record.plan.name);
+
+    let prompt_html = format!(
+        "⚠️ <b>Verify in your bank app</b>\nDid you receive <b>{amount_str}</b> from {member_mention} for <b>{escaped_plan}</b>?"
+    );
+
+    let mut row1 = Vec::new();
+    if let Some(btn) = callback_button(
+        "✅ Yes, Received in Bank",
+        &CallbackAction::ConfirmClaimStep2 {
+            claim_id: claim.id.clone(),
+        },
+    ) {
+        row1.push(btn);
+    }
+    if let Some(btn) = callback_button(
+        "✏️ Different Amt",
+        &CallbackAction::ConfirmClaimCustom {
+            claim_id: claim.id.clone(),
+        },
+    ) {
+        row1.push(btn);
+    }
+
+    let mut row2 = Vec::new();
+    if let Some(btn) = callback_button(
+        "✗ Not Received",
+        &CallbackAction::RejectClaim {
+            claim_id: claim.id.clone(),
+        },
+    ) {
+        row2.push(btn);
+    }
+    if let Some(btn) = callback_button(
+        "↩️ Back",
+        &CallbackAction::PendingClaims {
+            plan_id: plan_record.plan.id.clone(),
+        },
+    ) {
+        row2.push(btn);
+    }
+
+    let mut rows = Vec::new();
+    if !row1.is_empty() {
+        rows.push(row1);
+    }
+    if !row2.is_empty() {
+        rows.push(row2);
+    }
+    let kb = InlineKeyboardMarkup {
+        inline_keyboard: rows,
+    };
+
+    answer_callback(
+        ctx,
+        &cq.id,
+        "Verify in your bank app first.",
+        false,
+        answered,
+    )
+    .await?;
+
+    if let Some(msg) = &cq.message {
+        edit_or_send(
+            ctx,
+            &msg.chat.id.to_string(),
+            msg.message_id,
+            prompt_html,
+            Some(kb),
+        )
+        .await?;
+    } else {
+        ctx.api
+            .send_message(SendMessageRequest {
+                chat_id: Some(plan_record.plan.chat_id.clone()),
+                text: prompt_html,
+                parse_mode: Some("HTML"),
+                reply_to_message_id: None,
+                reply_markup: Some(ReplyMarkup::InlineKeyboard(kb)),
+                ephemeral: None,
+            })
+            .await?;
+    }
+
+    Ok(())
+}
+
+async fn handle_confirm_claim_custom<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    cq: &TelegramCallbackQuery,
+    ctx: &BotContext<'_, E, A, I>,
+    claim_id: &str,
+    answered: &mut bool,
+) -> Result<(), BotError> {
+    let Some(claim) = ctx.repo.get_claim(claim_id).await? else {
+        answer_callback(ctx, &cq.id, "Payment claim not found.", true, answered).await?;
+        return Ok(());
+    };
+
+    let Some(plan_record) = ctx.repo.get_plan(&claim.plan_id).await? else {
+        answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await?;
+        return Ok(());
+    };
+
+    let caller_id = cq.from.id.to_string();
+    let cross_group = cq.message.as_ref().is_some_and(|m| {
+        m.chat.chat_type != "private" && m.chat.id.to_string() != plan_record.plan.chat_id
+    });
+    if caller_id != plan_record.plan.host_user_id || cross_group {
+        answer_callback(
+            ctx,
+            &cq.id,
+            "Only the plan host can confirm or reject payments.",
+            true,
+            answered,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    if claim.status != ClaimStatus::Pending {
+        answer_callback(ctx, &cq.id, "Already processed.", false, answered).await?;
+        return Ok(());
+    }
+
+    let member_name = ctx
+        .repo
+        .get_user(&claim.member_user_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|u| u.display_name)
+        .unwrap_or_else(|| format!("User {}", claim.member_user_id));
+
+    let (chat_id, is_private) = match &cq.message {
+        Some(m) => (m.chat.id, m.chat.chat_type == "private"),
+        None => (cq.from.id, true),
+    };
+
+    answer_callback(
+        ctx,
+        &cq.id,
+        "Reply with the actual SGD amount.",
+        false,
+        answered,
+    )
+    .await?;
+
+    let base_prompt = format!(
+        "Reply with the actual SGD amount received from <b>{}</b> (claimed <b>{}</b>).",
+        escape_html(&member_name),
+        format_sgd_u64(claim.amount_cents),
+    );
+    let prompt = if is_private {
+        base_prompt
+    } else {
+        let mention = format_user_mention(&caller_id, &cq.from.display_name());
+        format!("{mention}\n{base_prompt}")
+    };
+
+    let sent = send_force_reply_prompt(ctx, chat_id, &prompt, None).await?;
+    let sess_key = setup_session_key(chat_id, cq.from.id);
+    save_confirm_custom_amt_session(
+        ctx,
+        &sess_key,
+        &ConfirmCustomAmtSession {
+            claim_id: claim.id,
+            plan_id: plan_record.plan.id,
+            prompt_message_id: message_id_opt(&sent),
+        },
+    )
+    .await?;
+
+    Ok(())
+}
+
+/// Handles a host's text reply specifying the actual SGD amount received for a pending claim.
+pub(crate) async fn handle_confirm_custom_amt_text_reply<
+    E: SqlExecutor,
+    A: TelegramApi,
+    I: IdGenerator,
+>(
+    ctx: &BotContext<'_, E, A, I>,
+    msg: &TelegramMessage,
+    from: &TelegramUser,
+    session_key: &str,
+    record: &SetupSessionRecord,
+    text: &str,
+) -> Result<bool, BotError> {
+    let mut session: ConfirmCustomAmtSession = serde_json::from_str(&record.state_json)?;
+    if !matches_group_prompt(msg, session.prompt_message_id) {
+        return Ok(false);
+    }
+
+    upsert_sender(ctx, from).await?;
+
+    let chat_id = msg.chat.id;
+    let chat_id_str = chat_id.to_string();
+    let is_private = msg.chat.chat_type == "private";
+    let caller_id = from.id.to_string();
+
+    let Some(claim) = ctx.repo.get_claim(&session.claim_id).await? else {
+        ctx.repo.delete_setup_session(session_key).await?;
+        send_private_reply(
+            ctx,
+            chat_id,
+            is_private,
+            Some(from.id),
+            "Payment claim not found.",
+            Some(msg.message_id),
+            None,
+            true,
+        )
+        .await?;
+        return Ok(true);
+    };
+
+    let Some(plan_record) = ctx.repo.get_plan(&claim.plan_id).await? else {
+        ctx.repo.delete_setup_session(session_key).await?;
+        send_private_reply(
+            ctx,
+            chat_id,
+            is_private,
+            Some(from.id),
+            "Plan not found.",
+            Some(msg.message_id),
+            None,
+            true,
+        )
+        .await?;
+        return Ok(true);
+    };
+
+    if plan_record.plan.host_user_id != caller_id
+        || (!is_private && plan_record.plan.chat_id != chat_id_str)
+    {
+        ctx.repo.delete_setup_session(session_key).await?;
+        send_private_reply(
+            ctx,
+            chat_id,
+            is_private,
+            Some(from.id),
+            "Only the plan host can confirm or reject payments.",
+            Some(msg.message_id),
+            None,
+            true,
+        )
+        .await?;
+        return Ok(true);
+    }
+
+    if claim.status != ClaimStatus::Pending {
+        ctx.repo.delete_setup_session(session_key).await?;
+        send_private_reply(
+            ctx,
+            chat_id,
+            is_private,
+            Some(from.id),
+            "Already processed.",
+            Some(msg.message_id),
+            None,
+            true,
+        )
+        .await?;
+        return Ok(true);
+    }
+
+    let Some(actual_cents) = parse_sgd_to_cents(text) else {
+        let sent = send_force_reply_prompt(
+            ctx,
+            chat_id,
+            "Invalid SGD amount. Reply with a number like <code>5.50</code> (or /cancel).",
+            Some(msg.message_id),
+        )
+        .await?;
+        session.prompt_message_id = message_id_opt(&sent);
+        save_confirm_custom_amt_session(ctx, session_key, &session).await?;
+        return Ok(true);
+    };
+
+    let Ok(actual_i64) = i64::try_from(actual_cents) else {
+        let sent = send_force_reply_prompt(
+            ctx,
+            chat_id,
+            "Amount is too large. Reply with a valid SGD amount (or /cancel).",
+            Some(msg.message_id),
+        )
+        .await?;
+        session.prompt_message_id = message_id_opt(&sent);
+        save_confirm_custom_amt_session(ctx, session_key, &session).await?;
+        return Ok(true);
+    };
+
+    let mut transition = match transition_claim(
+        &claim,
+        ClaimAction::Confirm,
+        &caller_id,
+        &plan_record.plan.host_user_id,
+        ctx.now_iso,
+        ctx.ids.next_id("led"),
+    ) {
+        Ok(t) => t,
+        Err(LedgerError::ClaimNotPending) => {
+            ctx.repo.delete_setup_session(session_key).await?;
+            send_private_reply(
+                ctx,
+                chat_id,
+                is_private,
+                Some(from.id),
+                "Already processed.",
+                Some(msg.message_id),
+                None,
+                true,
+            )
+            .await?;
+            return Ok(true);
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    if let Some(entry) = transition.ledger_entry.as_mut() {
+        entry.amount_cents = actual_i64;
+        entry.note = Some("Confirmed (adjusted amount)".to_string());
+    }
+
+    let applied = ctx
+        .repo
+        .apply_claim_transition(&transition.updated_claim, transition.ledger_entry.as_ref())
+        .await?;
+    ctx.repo.delete_setup_session(session_key).await?;
+
+    if !applied {
+        send_private_reply(
+            ctx,
+            chat_id,
+            is_private,
+            Some(from.id),
+            "Already processed.",
+            Some(msg.message_id),
+            None,
+            true,
+        )
+        .await?;
+        return Ok(true);
+    }
+
+    let _ = refresh_cycle_summary_card(ctx, &plan_record).await;
+
+    let member_user = ctx
+        .repo
+        .get_user(&claim.member_user_id)
+        .await
+        .ok()
+        .flatten();
+    let member_name = member_user
+        .as_ref()
+        .map(|u| u.display_name.clone())
+        .unwrap_or_else(|| format!("User {}", claim.member_user_id));
+    let member_dm_enabled = member_user.as_ref().is_some_and(|u| u.dm_enabled);
+    let member_mention = format_user_mention(&claim.member_user_id, &member_name);
+    let actual_str = format_sgd(actual_i64);
+    let claimed_str = format_sgd_u64(claim.amount_cents);
+    let escaped_plan = escape_html(&plan_record.plan.name);
+
+    let confirmed_html = format!(
+        "✓ Confirmed <b>{actual_str}</b> from {member_mention} ({escaped_plan}, adjusted from {claimed_str})."
+    );
+
+    ctx.api
+        .send_message(SendMessageRequest {
+            chat_id: Some(chat_id_str),
+            text: confirmed_html.clone(),
+            parse_mode: Some("HTML"),
+            reply_to_message_id: Some(msg.message_id),
+            reply_markup: None,
+            ephemeral: None,
+        })
+        .await?;
+
+    let is_dm_plan = !plan_record.plan.chat_id.starts_with('-');
+    if !is_dm_plan && is_private {
+        let _ = ctx
+            .api
+            .send_message(SendMessageRequest {
+                chat_id: Some(plan_record.plan.chat_id.clone()),
+                text: confirmed_html,
+                parse_mode: Some("HTML"),
+                reply_to_message_id: None,
+                reply_markup: None,
+                ephemeral: None,
+            })
+            .await;
+    }
+
+    if member_dm_enabled && claim.member_user_id != plan_record.plan.host_user_id {
+        let member_dm_text = format!(
+            "✅ Confirmed: <b>{actual_str}</b> for <b>{escaped_plan}</b> (adjusted from {claimed_str})."
+        );
+        notify_member_dm_best_effort(ctx, &claim.member_user_id, member_dm_text).await;
+    }
+
+    Ok(true)
+}
+
+async fn save_confirm_custom_amt_session<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    session_key: &str,
+    state: &ConfirmCustomAmtSession,
+) -> Result<(), BotError> {
+    let state_json = serde_json::to_string(state)?;
+    let expires_at = ctx.iso_plus_secs(SETUP_SESSION_TTL_SECS);
+    ctx.repo
+        .save_setup_session(
+            session_key,
+            FLOW_CONFIRM_CUSTOM_AMT,
+            &state_json,
+            &expires_at,
+        )
+        .await?;
+    Ok(())
+}
+
+async fn handle_cancel_claim<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    cq: &TelegramCallbackQuery,
+    ctx: &BotContext<'_, E, A, I>,
+    claim_id: &str,
+    answered: &mut bool,
+) -> Result<(), BotError> {
+    let Some(claim) = ctx.repo.get_claim(claim_id).await? else {
+        answer_callback(ctx, &cq.id, "Payment claim not found.", true, answered).await?;
+        return Ok(());
+    };
+
+    let caller_id = cq.from.id.to_string();
+    if claim.member_user_id != caller_id {
+        answer_callback(ctx, &cq.id, "Payment claim not found.", true, answered).await?;
+        return Ok(());
+    }
+
+    if claim.status != ClaimStatus::Pending {
+        answer_callback(ctx, &cq.id, "Claim is no longer pending.", true, answered).await?;
+        return Ok(());
+    }
+
+    let Some(plan_record) = ctx.repo.get_plan(&claim.plan_id).await? else {
+        answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await?;
+        return Ok(());
+    };
+
+    let transition = match transition_claim(
+        &claim,
+        ClaimAction::Cancel,
+        &caller_id,
+        &plan_record.plan.host_user_id,
+        ctx.now_iso,
+        String::new(),
+    ) {
+        Ok(t) => t,
+        Err(LedgerError::ClaimNotPending) => {
+            answer_callback(ctx, &cq.id, "Claim is no longer pending.", true, answered).await?;
+            return Ok(());
+        }
+        Err(LedgerError::Unauthorized) => {
+            answer_callback(ctx, &cq.id, "Payment claim not found.", true, answered).await?;
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    let applied = ctx
+        .repo
+        .apply_claim_transition(&transition.updated_claim, None)
+        .await?;
+    if !applied {
+        answer_callback(ctx, &cq.id, "Claim is no longer pending.", true, answered).await?;
+        return Ok(());
+    }
+
+    let (tap_chat_id, tap_is_private, tap_msg_id) = match &cq.message {
+        Some(m) => (m.chat.id, m.chat.chat_type == "private", m.message_id),
+        None => (cq.from.id, true, 0),
+    };
+    let _ = clear_proof_session_for_claim(ctx, tap_chat_id, cq.from.id, claim_id).await;
+
+    let updated_html = format!(
+        "↩️ Payment claim cancelled (<b>{}</b> for <b>{}</b>).",
+        format_sgd_u64(claim.amount_cents),
+        escape_html(&plan_record.plan.name),
+    );
+    let _ = edit_or_send_private(
+        ctx,
+        tap_chat_id,
+        tap_is_private,
+        cq.from.id,
+        Some(&cq.id),
+        tap_msg_id,
+        updated_html,
+        None,
+    )
+    .await;
+
+    answer_callback(ctx, &cq.id, "Payment claim cancelled.", false, answered).await
+}
+
+async fn handle_pending_claims<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    cq: &TelegramCallbackQuery,
+    ctx: &BotContext<'_, E, A, I>,
+    plan_id: &str,
+    answered: &mut bool,
+) -> Result<(), BotError> {
+    let Some(plan_record) = ctx.repo.get_plan(plan_id).await? else {
+        answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await?;
+        return Ok(());
+    };
+
+    let caller_id = cq.from.id.to_string();
+    let cross_group = cq.message.as_ref().is_some_and(|m| {
+        m.chat.chat_type != "private" && m.chat.id.to_string() != plan_record.plan.chat_id
+    });
+    if caller_id != plan_record.plan.host_user_id || cross_group {
+        answer_callback(
+            ctx,
+            &cq.id,
+            "Only the plan host can view pending claims.",
+            true,
+            answered,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let pending = ctx.repo.list_pending_claims(plan_id).await?;
+    let escaped_plan = escape_html(&plan_record.plan.name);
+
+    let (text, kb) = if pending.is_empty() {
+        let mut rows = Vec::new();
+        if let Some(btn) = callback_button(
+            "📊 My Plans",
+            &CallbackAction::Nav {
+                target: "status".to_string(),
+            },
+        ) {
+            rows.push(vec![btn]);
+        }
+        (
+            format!("No pending claims for <b>{escaped_plan}</b>."),
+            InlineKeyboardMarkup {
+                inline_keyboard: rows,
+            },
+        )
+    } else {
+        let uid_refs: Vec<&str> = pending.iter().map(|c| c.member_user_id.as_str()).collect();
+        let users_by_id = ctx.repo.get_users_by_ids(&uid_refs).await?;
+
+        let mut text = format!(
+            "<b>⏳ Pending Claims — {escaped_plan}</b> ({})\n\n",
+            pending.len()
+        );
+        let mut rows = Vec::new();
+
+        for (idx, claim) in pending.iter().enumerate() {
+            let name = users_by_id
+                .get(&claim.member_user_id)
+                .map(|u| u.display_name.clone())
+                .unwrap_or_else(|| format!("User {}", claim.member_user_id));
+            let mention = format_user_mention(&claim.member_user_id, &name);
+            let amt = format_sgd_u64(claim.amount_cents);
+            let proof_badge = if claim.proof_file_id.is_some() {
+                " · 📸 proof"
+            } else {
+                ""
+            };
+            let _ = writeln!(text, "• {mention}: <b>{amt}</b>{proof_badge}");
+
+            if idx < MAX_PENDING_CLAIM_BUTTONS {
+                let short_name = truncate_label(&name, 14);
+                let mut row = Vec::new();
+                if let Some(btn) = callback_button(
+                    format!("✓ {short_name} ({amt})"),
+                    &CallbackAction::ConfirmClaim {
+                        claim_id: claim.id.clone(),
+                    },
+                ) {
+                    row.push(btn);
+                }
+                if let Some(btn) = callback_button(
+                    "✗",
+                    &CallbackAction::RejectClaim {
+                        claim_id: claim.id.clone(),
+                    },
+                ) {
+                    row.push(btn);
+                }
+                if !row.is_empty() {
+                    rows.push(row);
+                }
+            }
+        }
+
+        if pending.len() > 1
+            && let Some(btn) = callback_button(
+                "✓✓ Confirm All",
+                &CallbackAction::BulkConfirm {
+                    plan_id: plan_record.plan.id.clone(),
+                },
+            )
+        {
+            rows.push(vec![btn]);
+        }
+
+        if let Some(btn) = callback_button(
+            "📊 My Plans",
+            &CallbackAction::Nav {
+                target: "status".to_string(),
+            },
+        ) {
+            rows.push(vec![btn]);
+        }
+
+        (
+            text.trim_end().to_string(),
+            InlineKeyboardMarkup {
+                inline_keyboard: rows,
+            },
+        )
+    };
+
+    let (tap_chat_id, tap_is_private, tap_msg_id, replace_in_place) = match &cq.message {
+        Some(m) => (
+            m.chat.id,
+            m.chat.chat_type == "private",
+            m.message_id,
+            m.text.as_deref().is_some_and(|t| {
+                t.contains("Verify in your bank app") || t.contains("Pending Claims")
+            }),
+        ),
+        None => (cq.from.id, true, 0, false),
+    };
+
+    if replace_in_place {
+        edit_or_send_private(
+            ctx,
+            tap_chat_id,
+            tap_is_private,
+            cq.from.id,
+            Some(&cq.id),
+            tap_msg_id,
+            text,
+            Some(kb),
+        )
+        .await?;
+    } else {
+        send_private_reply_for_callback(
+            ctx,
+            tap_chat_id,
+            tap_is_private,
+            Some(cq.from.id),
+            Some(&cq.id),
+            &text,
+            None,
+            Some(ReplyMarkup::InlineKeyboard(kb)),
+            true,
+        )
+        .await?;
+    }
+
+    answer_callback(ctx, &cq.id, "Pending claims", false, answered).await
 }
 
 async fn handle_review_claim<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
@@ -967,7 +1755,10 @@ async fn handle_review_claim<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     };
 
     let caller_id = cq.from.id.to_string();
-    if caller_id != plan_record.plan.host_user_id {
+    let cross_group = cq.message.as_ref().is_some_and(|m| {
+        m.chat.chat_type != "private" && m.chat.id.to_string() != plan_record.plan.chat_id
+    });
+    if caller_id != plan_record.plan.host_user_id || cross_group {
         answer_callback(
             ctx,
             &cq.id,
@@ -1120,7 +1911,7 @@ async fn handle_review_claim<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     Ok(())
 }
 
-async fn handle_bulk_confirm<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+async fn handle_bulk_confirm_step1<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     cq: &TelegramCallbackQuery,
     ctx: &BotContext<'_, E, A, I>,
     plan_id: &str,
@@ -1132,7 +1923,113 @@ async fn handle_bulk_confirm<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     };
 
     let caller_id = cq.from.id.to_string();
-    if caller_id != plan_record.plan.host_user_id {
+    let cross_group = cq.message.as_ref().is_some_and(|m| {
+        m.chat.chat_type != "private" && m.chat.id.to_string() != plan_record.plan.chat_id
+    });
+    if caller_id != plan_record.plan.host_user_id || cross_group {
+        answer_callback(
+            ctx,
+            &cq.id,
+            "Only the plan host can confirm or reject payments.",
+            true,
+            answered,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let pending = ctx.repo.list_pending_claims(plan_id).await?;
+    if pending.is_empty() {
+        answer_callback(ctx, &cq.id, "No pending payments.", false, answered).await?;
+        return Ok(());
+    }
+
+    let count = pending.len();
+    let total_cents = pending
+        .iter()
+        .fold(0u64, |acc, c| acc.saturating_add(c.amount_cents));
+    let noun = if count == 1 { "payment" } else { "payments" };
+    let prompt_html = format!(
+        "⚠️ <b>Verify in your bank app</b>\nConfirm ALL <b>{count}</b> pending {noun} (<b>{}</b>) for <b>{}</b>?",
+        format_sgd_u64(total_cents),
+        escape_html(&plan_record.plan.name),
+    );
+
+    let mut row = Vec::new();
+    if let Some(btn) = callback_button(
+        "✅ Yes, Confirm All",
+        &CallbackAction::BulkConfirmStep2 {
+            plan_id: plan_record.plan.id.clone(),
+        },
+    ) {
+        row.push(btn);
+    }
+    if let Some(btn) = callback_button(
+        "↩️ Back",
+        &CallbackAction::PendingClaims {
+            plan_id: plan_record.plan.id.clone(),
+        },
+    ) {
+        row.push(btn);
+    }
+    let kb = InlineKeyboardMarkup {
+        inline_keyboard: if row.is_empty() {
+            Vec::new()
+        } else {
+            vec![row]
+        },
+    };
+
+    answer_callback(
+        ctx,
+        &cq.id,
+        "Verify in your bank app first.",
+        false,
+        answered,
+    )
+    .await?;
+
+    if let Some(msg) = &cq.message {
+        edit_or_send(
+            ctx,
+            &msg.chat.id.to_string(),
+            msg.message_id,
+            prompt_html,
+            Some(kb),
+        )
+        .await?;
+    } else {
+        ctx.api
+            .send_message(SendMessageRequest {
+                chat_id: Some(plan_record.plan.chat_id.clone()),
+                text: prompt_html,
+                parse_mode: Some("HTML"),
+                reply_to_message_id: None,
+                reply_markup: Some(ReplyMarkup::InlineKeyboard(kb)),
+                ephemeral: None,
+            })
+            .await?;
+    }
+
+    Ok(())
+}
+
+async fn handle_bulk_confirm_step2<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    cq: &TelegramCallbackQuery,
+    ctx: &BotContext<'_, E, A, I>,
+    plan_id: &str,
+    answered: &mut bool,
+) -> Result<(), BotError> {
+    let Some(plan_record) = ctx.repo.get_plan(plan_id).await? else {
+        answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await?;
+        return Ok(());
+    };
+
+    let caller_id = cq.from.id.to_string();
+    let cross_group = cq.message.as_ref().is_some_and(|m| {
+        m.chat.chat_type != "private" && m.chat.id.to_string() != plan_record.plan.chat_id
+    });
+    if caller_id != plan_record.plan.host_user_id || cross_group {
         answer_callback(
             ctx,
             &cq.id,
@@ -1818,7 +2715,7 @@ async fn handle_remind_now_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerat
     Ok(())
 }
 
-fn host_confirm_keyboard(claim_id: &str, plan_id: &str) -> InlineKeyboardMarkup {
+pub(crate) fn host_confirm_keyboard(claim_id: &str, plan_id: &str) -> InlineKeyboardMarkup {
     let mut row1 = Vec::new();
     if let Some(btn) = callback_button(
         "✓ Confirm",
@@ -1899,7 +2796,7 @@ pub fn build_paynow_reference(
     }
 }
 
-async fn notify_member_dm_best_effort<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+pub(crate) async fn notify_member_dm_best_effort<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     member_user_id: &str,
     text: String,

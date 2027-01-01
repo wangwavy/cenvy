@@ -17,13 +17,14 @@ use crate::formatting::{
     format_sgd, format_sgd_abs, format_sgd_u64, format_status_text, format_user_mention,
     parse_sgd_to_cents, truncate_label,
 };
+use crate::members::{FLOW_ADD_MEMBER, handle_addmember_command};
 use crate::router::upsert_sender;
 use crate::scheduler::{billing_card_keyboard, enqueue_dm_billing_card};
 use crate::setup_flow::{callback_button, setup_session_key, start_new_plan_flow};
 use crate::telegram_api::{
     EditMessageTextRequest, EphemeralMessageParameters, InlineKeyboardButton, InlineKeyboardMarkup,
-    ReplyMarkup, SendDocumentRequest, SendMessageRequest, SendPhotoRequest, TelegramApi,
-    TelegramMessage, TelegramUser, telegram_share_url,
+    ReplyKeyboardRemove, ReplyMarkup, SendDocumentRequest, SendMessageRequest, SendPhotoRequest,
+    TelegramApi, TelegramMessage, TelegramUser, telegram_share_url,
 };
 
 const MAX_SYNC_BILLNOW_DM_PHOTOS: usize = 10;
@@ -111,6 +112,7 @@ pub async fn handle_command<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
             | "/newplan"
             | "/billnow"
             | "/status"
+            | "/addmember"
             | "/credit"
             | "/editplan"
             | "/snooze"
@@ -136,6 +138,7 @@ pub async fn handle_command<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         "/newplan" => handle_newplan(ctx, msg).await?,
         "/billnow" => handle_billnow(ctx, msg, args).await?,
         "/status" => handle_status(ctx, msg).await?,
+        "/addmember" => handle_addmember_command(ctx, msg, args).await?,
         "/credit" => handle_credit(ctx, msg, args).await?,
         "/editplan" => handle_editplan(ctx, msg).await?,
         "/snooze" => handle_snooze(ctx, msg).await?,
@@ -2206,11 +2209,11 @@ pub(crate) async fn cancel_setup_for_user<E: SqlExecutor, A: TelegramApi, I: IdG
     from_nav_button: bool,
 ) -> Result<(), BotError> {
     let sess_key = setup_session_key(chat_id, caller_user_id);
-    let existed = ctx
-        .repo
-        .get_setup_session(&sess_key, ctx.now_iso)
-        .await?
-        .is_some();
+    let existing = ctx.repo.get_setup_session(&sess_key, ctx.now_iso).await?;
+    let was_add_member = existing
+        .as_ref()
+        .is_some_and(|rec| rec.flow == FLOW_ADD_MEMBER);
+    let existed = existing.is_some();
 
     if existed {
         ctx.repo.delete_setup_session(&sess_key).await?;
@@ -2221,6 +2224,23 @@ pub(crate) async fn cancel_setup_for_user<E: SqlExecutor, A: TelegramApi, I: IdG
     } else {
         "Nothing to cancel."
     };
+    if was_add_member {
+        let reply_markup = Some(ReplyMarkup::ReplyKeyboardRemove(ReplyKeyboardRemove {
+            remove_keyboard: true,
+            selective: Some(true),
+        }));
+        ctx.api
+            .send_message(SendMessageRequest {
+                chat_id: Some(chat_id.to_string()),
+                text: text.to_owned(),
+                parse_mode: Some("HTML"),
+                reply_to_message_id,
+                reply_markup,
+                ephemeral: None,
+            })
+            .await?;
+        return Ok(());
+    }
     send_private_reply_for_callback(
         ctx,
         chat_id,
@@ -2297,6 +2317,7 @@ pub(crate) async fn send_help_view<E: SqlExecutor, A: TelegramApi, I: IdGenerato
          /newplan — create a plan (DM or group)\n\
          /billnow — bill this cycle now (host)\n\
          /status — balances &amp; PayNow QR\n\
+         /addmember — add a friend to a plan (host)\n\
          /snooze — pause reminders 48h\n\
          /editplan — edit price, pause, archive (host)\n\
          /credit &lt;amt&gt; — log prepayment (reply, host)\n\
@@ -2511,7 +2532,7 @@ async fn send_html<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     Ok(sent)
 }
 
-fn format_balance_summary(balance_cents: i64) -> String {
+pub(crate) fn format_balance_summary(balance_cents: i64) -> String {
     if balance_cents > 0 {
         format!("owes <b>{}</b>", format_sgd(balance_cents))
     } else if balance_cents < 0 {

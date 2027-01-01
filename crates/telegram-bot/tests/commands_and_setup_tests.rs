@@ -11,11 +11,13 @@ use storage::{
 };
 use telegram_bot::{
     AnswerCallbackQueryRequest, BotContext, CallbackAction, CopyTextButton, EditMessageTextRequest,
-    EphemeralMessageParameters, ForceReply, IdGenerator, ReplyMarkup, SendDocumentRequest,
-    SendMessageRequest, SendPhotoFileIdRequest, SendPhotoRequest, TelegramApi, TelegramApiError,
-    TelegramCallbackQuery, TelegramChat, TelegramMessage, TelegramUser, decode_callback,
+    EphemeralMessageParameters, ForceReply, IdGenerator, ReplyKeyboardRemove, ReplyMarkup,
+    SendDocumentRequest, SendMessageRequest, SendPhotoFileIdRequest, SendPhotoRequest, SharedUser,
+    TelegramApi, TelegramApiError, TelegramCallbackQuery, TelegramChat, TelegramMessage,
+    TelegramMessageEntity, TelegramUpdate, TelegramUser, UsersShared, decode_callback,
     encode_callback, handle_callback_query, handle_command, handle_edit_callback,
-    handle_setup_callback, handle_setup_text_reply, parse_command, setup_session_key,
+    handle_setup_callback, handle_setup_text_reply, handle_telegram_update, parse_command,
+    setup_session_key,
 };
 
 struct SeqIdGen {
@@ -2704,25 +2706,40 @@ async fn dm_first_newplan_join_link_billnow_qr_and_dm_settlement_end_to_end() {
     {
         let msgs = api.sent_messages.lock().expect("lock");
         let new_msgs = &msgs[msgs_before_paid..];
-        assert_eq!(new_msgs.len(), 1);
+        assert_eq!(new_msgs.len(), 2);
         assert_eq!(new_msgs[0].chat_id.as_deref(), Some("1000"));
         assert!(new_msgs[0].text.contains("S$8.00"));
+        assert_eq!(new_msgs[1].chat_id.as_deref(), Some("2000"));
+        assert!(new_msgs[1].text.contains("Screenshot is optional"));
     }
     let pending = repo.list_pending_claims(&plan_id).await.expect("pending");
     assert_eq!(pending.len(), 1);
     let claim_id = pending[0].id.clone();
 
-    let msgs_before_confirm = api.sent_messages.lock().expect("lock").len();
-    let confirm_cq = callback_query(
-        "cb-host-confirm",
+    let confirm_step1_cq = callback_query(
+        "cb-host-confirm-1",
         host.clone(),
         host.id,
         501,
-        &CallbackAction::ConfirmClaim { claim_id },
+        &CallbackAction::ConfirmClaim {
+            claim_id: claim_id.clone(),
+        },
+    );
+    handle_callback_query(&confirm_step1_cq, &ctx)
+        .await
+        .expect("host confirm step 1 in DM");
+
+    let msgs_before_confirm = api.sent_messages.lock().expect("lock").len();
+    let confirm_cq = callback_query(
+        "cb-host-confirm-2",
+        host.clone(),
+        host.id,
+        501,
+        &CallbackAction::ConfirmClaimStep2 { claim_id },
     );
     handle_callback_query(&confirm_cq, &ctx)
         .await
-        .expect("host confirms in DM");
+        .expect("host confirms step 2 in DM");
 
     let entries = repo.list_ledger_entries(&plan_id).await.expect("entries");
     let balances = compute_member_balances(&entries).expect("balances");
@@ -5776,8 +5793,8 @@ async fn billnow_unfilled_seats_warning_billnow_confirm_and_live_billing_card_re
 
     handle_callback_query(
         &callback_query(
-            "cb-confirm-u",
-            host,
+            "cb-confirm-u1",
+            host.clone(),
             group_id,
             saved_msg_id + 1,
             &CallbackAction::ConfirmClaim {
@@ -5787,7 +5804,22 @@ async fn billnow_unfilled_seats_warning_billnow_confirm_and_live_billing_card_re
         &ctx,
     )
     .await
-    .expect("host confirm");
+    .expect("host confirm step 1");
+
+    handle_callback_query(
+        &callback_query(
+            "cb-confirm-u2",
+            host,
+            group_id,
+            saved_msg_id + 1,
+            &CallbackAction::ConfirmClaimStep2 {
+                claim_id: pending[0].id.clone(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("host confirm step 2");
 
     let edited = api.edited_messages.lock().expect("lock");
     let live_edit = edited
@@ -5799,4 +5831,665 @@ async fn billnow_unfilled_seats_warning_billnow_confirm_and_live_billing_card_re
         "live billing card should reflect settled balance: {}",
         live_edit.text
     );
+}
+
+#[tokio::test]
+async fn host_assigns_members_via_users_shared_picker_and_addmember_reply_and_mention_skips_bots_and_host()
+ {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let group_id = -109901;
+    let host = user(10, "Host", Some("host10"));
+    let alice = user(20, "Alice", Some("alice20"));
+    let bob = user(21, "Bob", Some("bob21"));
+    let carol = user(22, "Carol", Some("carol22"));
+    let dave = user(23, "Dave", None);
+    let bot_user = TelegramUser {
+        id: 900,
+        is_bot: true,
+        first_name: "HelperBot".to_string(),
+        last_name: None,
+        username: Some("helper_bot".to_string()),
+    };
+
+    repo.upsert_user(
+        "10",
+        "Host",
+        Some("host10"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("host");
+    repo.upsert_user("22", "Carol", Some("carol22"), Some(false), None, NOW_ISO)
+        .await
+        .expect("carol");
+
+    let proxy = PayNowProxy::parse("91234567").expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-addm".to_string(),
+        chat_id: group_id.to_string(),
+        chat_title: Some("Flatmates".to_string()),
+        name: "Family Plan".to_string(),
+        host_user_id: "10".to_string(),
+        proxy,
+        total_cents: 2400,
+        cadence: Cadence::Monthly,
+        anchor_day: 1,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        split_seats: Some(4),
+        reminder_days: vec![3, 7, 14],
+        next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create plan");
+
+    // 1. Host taps MemberAction::add -> receives ReplyKeyboard with request_users picker.
+    handle_callback_query(
+        &callback_query(
+            "cb-addm",
+            host.clone(),
+            group_id,
+            50,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-addm".to_string(),
+                action: "add".to_string(),
+                user_id: "0".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("member add callback");
+
+    let request_id = {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let picker = msgs.last().expect("picker message");
+        assert_eq!(picker.ephemeral, None);
+        let Some(ReplyMarkup::ReplyKeyboard(rk)) = &picker.reply_markup else {
+            panic!("expected ReplyKeyboardMarkup on add member picker");
+        };
+        let req_users = rk.keyboard[0][0]
+            .request_users
+            .as_ref()
+            .expect("request_users");
+        assert!(req_users.request_id > 0);
+        assert_eq!(req_users.user_is_bot, Some(false));
+        assert_eq!(req_users.max_quantity, Some(10));
+        req_users.request_id
+    };
+
+    // 2. Host sends UsersShared containing Alice, Host (skipped), and Alice duplicate -> adds Alice & removes keyboard!
+    let mut shared_msg = group_msg(group_id, 51, host.clone(), "", None);
+    shared_msg.text = None;
+    shared_msg.users_shared = Some(UsersShared {
+        request_id,
+        users: vec![
+            SharedUser {
+                user_id: 20,
+                first_name: Some("Alice".to_string()),
+                last_name: None,
+                username: Some("alice20".to_string()),
+            },
+            SharedUser {
+                user_id: 10,
+                first_name: Some("Host".to_string()),
+                last_name: None,
+                username: Some("host10".to_string()),
+            },
+            SharedUser {
+                user_id: 20,
+                first_name: Some("Alice".to_string()),
+                last_name: None,
+                username: Some("alice20".to_string()),
+            },
+        ],
+    });
+    handle_telegram_update(
+        &TelegramUpdate {
+            update_id: 2001,
+            message: Some(shared_msg),
+            callback_query: None,
+        },
+        &ctx,
+    )
+    .await
+    .expect("users_shared");
+
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let confirm = msgs.last().expect("confirm message");
+        assert_eq!(
+            confirm.reply_markup,
+            Some(ReplyMarkup::ReplyKeyboardRemove(ReplyKeyboardRemove {
+                remove_keyboard: true,
+                selective: Some(true),
+            }))
+        );
+        assert!(confirm.text.contains("Alice"), "{}", confirm.text);
+        assert!(confirm.text.contains("2/4"), "{}", confirm.text);
+    }
+    let members = repo.list_plan_members("pln-addm").await.expect("members");
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].user_id, "20");
+    assert_eq!(members[0].status, MemberStatus::Active);
+
+    // 3. `/addmember` replying to Bob adds Bob; replying to a bot skips the bot.
+    let bob_msg = group_msg(group_id, 52, bob.clone(), "add me!", None);
+    handle_command(
+        &ctx,
+        &group_msg(group_id, 53, host.clone(), "/addmember", Some(bob_msg)),
+    )
+    .await
+    .expect("addmember reply bob");
+    let bot_msg = group_msg(group_id, 54, bot_user, "beep boop", None);
+    handle_command(
+        &ctx,
+        &group_msg(group_id, 55, host.clone(), "/addmember", Some(bot_msg)),
+    )
+    .await
+    .expect("addmember reply bot");
+
+    // 4. `/addmember @carol22` resolves known username; `text_mention` adds Dave.
+    handle_command(
+        &ctx,
+        &group_msg(group_id, 56, host.clone(), "/addmember @carol22", None),
+    )
+    .await
+    .expect("addmember @username");
+
+    let mut mention_msg = group_msg(group_id, 57, host.clone(), "/addmember Dave", None);
+    mention_msg.entities = vec![TelegramMessageEntity {
+        entity_type: "text_mention".to_string(),
+        offset: 11,
+        length: 4,
+        user: Some(dave.clone()),
+    }];
+    handle_command(&ctx, &mention_msg)
+        .await
+        .expect("addmember text_mention");
+
+    let members_after = repo.list_plan_members("pln-addm").await.expect("members");
+    let ids_set: Vec<&str> = members_after.iter().map(|m| m.user_id.as_str()).collect();
+    assert!(ids_set.contains(&"20"));
+    assert!(ids_set.contains(&"21"));
+    assert!(ids_set.contains(&"22"));
+    assert!(ids_set.contains(&"23"));
+    assert!(!ids_set.contains(&"900"), "bot must be skipped");
+    assert!(
+        !ids_set.contains(&"10"),
+        "host must not be added via addmember"
+    );
+
+    // 5. `/addmember` with no reply/args in group gives concise guidance.
+    handle_command(&ctx, &group_msg(group_id, 58, host, "/addmember", None))
+        .await
+        .expect("addmember no args");
+    let last_text = api
+        .sent_messages
+        .lock()
+        .expect("lock")
+        .last()
+        .expect("msg")
+        .text
+        .clone();
+    assert!(
+        last_text.contains("Reply to a friend's message with /addmember"),
+        "{last_text}"
+    );
+    let _ = (alice, carol);
+}
+
+#[tokio::test]
+async fn host_manages_members_pause_resume_remove_mark_paid_and_dm_credit_and_member_leaves() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let host = user(10, "Host", Some("host10"));
+    let alice = user(20, "Alice", Some("alice20"));
+    let bob = user(21, "Bob", Some("bob21"));
+    let carol = user(22, "Carol", Some("carol22"));
+    let outsider = user(99, "Eve", None);
+
+    for (uid, name) in [
+        ("10", "Host"),
+        ("20", "Alice"),
+        ("21", "Bob"),
+        ("22", "Carol"),
+    ] {
+        repo.upsert_user(uid, name, None, Some(true), Some(NOW_ISO), NOW_ISO)
+            .await
+            .expect("seed user");
+    }
+
+    let proxy = PayNowProxy::parse("91234567").expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-mgmt".to_string(),
+        chat_id: "10".to_string(), // DM-first plan
+        chat_title: None,
+        name: "Music Family".to_string(),
+        host_user_id: "10".to_string(),
+        proxy,
+        total_cents: 2400,
+        cadence: Cadence::Monthly,
+        anchor_day: 1,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        split_seats: Some(3),
+        reminder_days: vec![3, 7, 14],
+        next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create dm plan");
+
+    for uid in ["10", "20", "21", "22"] {
+        repo.upsert_plan_member("pln-mgmt", uid, MemberStatus::Active, NOW_ISO)
+            .await
+            .expect("enroll");
+    }
+    for (led_id, uid, amt) in [
+        ("led-m-a", "20", 800),
+        ("led-m-b", "21", 800),
+        ("led-m-c", "22", 500),
+    ] {
+        repo.append_ledger_entry(&LedgerEntry {
+            id: led_id.to_string(),
+            plan_id: "pln-mgmt".to_string(),
+            cycle_id: None,
+            member_user_id: uid.to_string(),
+            kind: LedgerEntryKind::Debit,
+            amount_cents: amt,
+            note: Some("2026-04".to_string()),
+            actor_user_id: "10".to_string(),
+            created_at: NOW_ISO.to_string(),
+        })
+        .await
+        .expect("debit");
+    }
+    repo.create_pending_claim(&PaymentClaim {
+        id: "clm-m-a".to_string(),
+        plan_id: "pln-mgmt".to_string(),
+        member_user_id: "20".to_string(),
+        amount_cents: 800,
+        proof_file_id: None,
+        status: ClaimStatus::Pending,
+        reviewed_by: None,
+        created_at: NOW_ISO.to_string(),
+        reviewed_at: None,
+    })
+    .await
+    .expect("seed pending claim");
+
+    // 1. Host lists members and views Alice.
+    handle_callback_query(
+        &callback_query(
+            "cb-mlist",
+            host.clone(),
+            host.id,
+            10,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-mgmt".to_string(),
+                action: "list".to_string(),
+                user_id: "0".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("list members");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let last = msgs.last().expect("list msg");
+        assert!(last.text.contains("Alice"));
+        assert!(last.text.contains("Bob"));
+    }
+
+    handle_callback_query(
+        &callback_query(
+            "cb-mview",
+            host.clone(),
+            host.id,
+            10,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-mgmt".to_string(),
+                action: "v".to_string(),
+                user_id: "20".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("view alice");
+
+    // 2. Host marks Alice paid -> balance becomes 0, pending claim cancelled, Alice notified in DM!
+    let msgs_before_mp = api.sent_messages.lock().expect("lock").len();
+    handle_callback_query(
+        &callback_query(
+            "cb-mmp",
+            host.clone(),
+            host.id,
+            10,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-mgmt".to_string(),
+                action: "mp".to_string(),
+                user_id: "20".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("mark paid");
+    assert_eq!(
+        compute_member_balances(&repo.list_ledger_entries("pln-mgmt").await.expect("led"))
+            .expect("bal")
+            .get("20")
+            .copied(),
+        Some(0)
+    );
+    assert_eq!(
+        repo.get_claim("clm-m-a")
+            .await
+            .expect("claim")
+            .expect("exists")
+            .status,
+        ClaimStatus::Cancelled,
+        "mark paid must cancel stale pending claim"
+    );
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert!(
+            msgs[msgs_before_mp..]
+                .iter()
+                .any(|m| m.chat_id.as_deref() == Some("20") && m.text.contains("S$8.00")),
+            "expected Alice DM notification after Mark Paid"
+        );
+    }
+
+    // 3. Host adds credit to Bob in DM (works in DM!) -> ForceReply -> replies "12.00" -> net credit S$4.00 (-400).
+    handle_callback_query(
+        &callback_query(
+            "cb-mcr",
+            host.clone(),
+            host.id,
+            10,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-mgmt".to_string(),
+                action: "cr".to_string(),
+                user_id: "21".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("add credit prompt");
+    let credit_consumed = handle_setup_text_reply(&ctx, &dm_msg(80, host.clone(), "12.00"))
+        .await
+        .expect("credit reply");
+    assert!(credit_consumed);
+    assert_eq!(
+        compute_member_balances(&repo.list_ledger_entries("pln-mgmt").await.expect("led"))
+            .expect("bal")
+            .get("21")
+            .copied(),
+        Some(-400)
+    );
+
+    // 4. Pause, Resume, Guard host remove, Remove Bob.
+    handle_callback_query(
+        &callback_query(
+            "cb-mpause",
+            host.clone(),
+            host.id,
+            10,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-mgmt".to_string(),
+                action: "p".to_string(),
+                user_id: "21".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("pause bob");
+    assert_eq!(
+        repo.list_plan_members("pln-mgmt")
+            .await
+            .expect("members")
+            .iter()
+            .find(|m| m.user_id == "21")
+            .expect("bob")
+            .status,
+        MemberStatus::Paused
+    );
+
+    handle_callback_query(
+        &callback_query(
+            "cb-mresume",
+            host.clone(),
+            host.id,
+            10,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-mgmt".to_string(),
+                action: "r".to_string(),
+                user_id: "21".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("resume bob");
+    assert_eq!(
+        repo.list_plan_members("pln-mgmt")
+            .await
+            .expect("members")
+            .iter()
+            .find(|m| m.user_id == "21")
+            .expect("bob")
+            .status,
+        MemberStatus::Active
+    );
+
+    // Removing host is blocked with helpful guidance.
+    handle_callback_query(
+        &callback_query(
+            "cb-mrm-host",
+            host.clone(),
+            host.id,
+            10,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-mgmt".to_string(),
+                action: "rm".to_string(),
+                user_id: "10".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("remove host guard");
+    assert_eq!(
+        api.answered_callbacks
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("ans")
+            .text
+            .as_deref(),
+        Some("Use Edit → Host Split to toggle your own seat.")
+    );
+
+    // Removing Bob marks Bob as Removed.
+    handle_callback_query(
+        &callback_query(
+            "cb-mrm-bob",
+            host.clone(),
+            host.id,
+            10,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-mgmt".to_string(),
+                action: "rm".to_string(),
+                user_id: "21".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("remove bob");
+    assert_eq!(
+        repo.list_plan_members("pln-mgmt")
+            .await
+            .expect("members")
+            .iter()
+            .find(|m| m.user_id == "21")
+            .expect("bob")
+            .status,
+        MemberStatus::Removed
+    );
+
+    // 5. LeavePlan: host blocked, non-member blocked, settled Alice leaves cleanly, Carol with arrears gets arrears note.
+    handle_callback_query(
+        &callback_query(
+            "cb-lv-host",
+            host,
+            10,
+            10,
+            &CallbackAction::LeavePlan {
+                plan_id: "pln-mgmt".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("host leave guard");
+    assert_eq!(
+        api.answered_callbacks
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("ans")
+            .text
+            .as_deref(),
+        Some("You host this plan. Use Edit → Host Split or Archive.")
+    );
+
+    handle_callback_query(
+        &callback_query(
+            "cb-lv-out",
+            outsider,
+            99,
+            10,
+            &CallbackAction::LeavePlan {
+                plan_id: "pln-mgmt".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("outsider leave guard");
+    assert_eq!(
+        api.answered_callbacks
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("ans")
+            .text
+            .as_deref(),
+        Some("You are not a member of this plan.")
+    );
+
+    handle_callback_query(
+        &callback_query(
+            "cb-lv-alice",
+            alice,
+            20,
+            10,
+            &CallbackAction::LeavePlan {
+                plan_id: "pln-mgmt".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("alice leaves");
+    assert_eq!(
+        repo.list_plan_members("pln-mgmt")
+            .await
+            .expect("members")
+            .iter()
+            .find(|m| m.user_id == "20")
+            .expect("alice")
+            .status,
+        MemberStatus::Removed
+    );
+    assert_eq!(
+        api.answered_callbacks
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("ans")
+            .text
+            .as_deref(),
+        Some("Left Music Family.")
+    );
+
+    handle_callback_query(
+        &callback_query(
+            "cb-lv-carol",
+            carol,
+            22,
+            10,
+            &CallbackAction::LeavePlan {
+                plan_id: "pln-mgmt".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("carol leaves with arrears");
+    assert_eq!(
+        repo.list_plan_members("pln-mgmt")
+            .await
+            .expect("members")
+            .iter()
+            .find(|m| m.user_id == "22")
+            .expect("carol")
+            .status,
+        MemberStatus::Removed
+    );
+    let carol_ans = api
+        .answered_callbacks
+        .lock()
+        .expect("lock")
+        .last()
+        .expect("ans")
+        .text
+        .clone()
+        .unwrap_or_default();
+    assert!(
+        carol_ans.contains("Left Music Family") && carol_ans.contains("still owe S$5.00"),
+        "expected arrears note: {carol_ans}"
+    );
+    let _ = bob;
 }

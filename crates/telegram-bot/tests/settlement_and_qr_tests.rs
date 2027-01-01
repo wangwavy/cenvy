@@ -12,10 +12,10 @@ use storage::{
 };
 use telegram_bot::{
     AnswerCallbackQueryRequest, BotContext, BotError, CallbackAction, EditMessageTextRequest,
-    EphemeralMessageParameters, IdGenerator, ReplyMarkup, SendDocumentRequest, SendMessageRequest,
-    SendPhotoFileIdRequest, SendPhotoRequest, TelegramApi, TelegramApiError, TelegramCallbackQuery,
-    TelegramChat, TelegramMessage, TelegramUpdate, TelegramUser, decode_callback, encode_callback,
-    handle_callback_query, handle_telegram_update,
+    EphemeralMessageParameters, ForceReply, IdGenerator, ReplyMarkup, SendDocumentRequest,
+    SendMessageRequest, SendPhotoFileIdRequest, SendPhotoRequest, TelegramApi, TelegramApiError,
+    TelegramCallbackQuery, TelegramChat, TelegramMessage, TelegramPhotoSize, TelegramUpdate,
+    TelegramUser, decode_callback, encode_callback, handle_callback_query, handle_telegram_update,
 };
 
 const RAW_MOBILE: &str = "+6591234567";
@@ -50,12 +50,14 @@ impl IdGenerator for SeqIdGen {
 struct MockTelegramApi {
     sent_messages: Mutex<Vec<SendMessageRequest>>,
     sent_photos: Mutex<Vec<SendPhotoRequest>>,
+    sent_photo_file_ids: Mutex<Vec<SendPhotoFileIdRequest>>,
     sent_documents: Mutex<Vec<SendDocumentRequest>>,
     edited_messages: Mutex<Vec<EditMessageTextRequest>>,
     answered_callbacks: Mutex<Vec<AnswerCallbackQueryRequest>>,
     deleted_messages: Mutex<Vec<(String, i64)>>,
     fail_ephemeral_photo: AtomicBool,
     fail_dm_photo: AtomicBool,
+    fail_dm_photo_file_id_403: AtomicBool,
     fail_send_message: AtomicBool,
     fail_dm_send_message_403: AtomicBool,
     next_message_id: AtomicU64,
@@ -74,6 +76,7 @@ impl MockTelegramApi {
         self.sent_messages.lock().expect("lock").clear();
         self.sent_message_ids.lock().expect("lock").clear();
         self.sent_photos.lock().expect("lock").clear();
+        self.sent_photo_file_ids.lock().expect("lock").clear();
         self.sent_documents.lock().expect("lock").clear();
         self.edited_messages.lock().expect("lock").clear();
         self.answered_callbacks.lock().expect("lock").clear();
@@ -117,6 +120,12 @@ impl MockTelegramApi {
             out.push('\n');
         }
         for p in self.sent_photos.lock().expect("lock").iter() {
+            if let Some(cap) = &p.caption {
+                out.push_str(cap);
+                out.push('\n');
+            }
+        }
+        for p in self.sent_photo_file_ids.lock().expect("lock").iter() {
             if let Some(cap) = &p.caption {
                 out.push_str(cap);
                 out.push('\n');
@@ -228,7 +237,16 @@ impl TelegramApi for MockTelegramApi {
         req: SendPhotoFileIdRequest,
     ) -> Result<TelegramMessage, TelegramApiError> {
         let chat_id = req.chat_id.parse::<i64>().unwrap_or(0);
-        Ok(self.fake_msg(chat_id, req.caption))
+        let cap = req.caption.clone();
+        self.sent_photo_file_ids.lock().expect("lock").push(req);
+        if chat_id > 0 && self.fail_dm_photo_file_id_403.load(Ordering::Relaxed) {
+            return Err(TelegramApiError {
+                status_code: 403,
+                description: "Forbidden: bot was blocked by the user".to_string(),
+                retry_after_sec: None,
+            });
+        }
+        Ok(self.fake_msg(chat_id, cap))
     }
 
     async fn send_document(
@@ -855,10 +873,10 @@ async fn two_step_settlement_paid_guards_non_host_confirms_and_is_race_safe() {
     assert_eq!(pending[0].amount_cents, 350);
     assert_eq!(pending[0].member_user_id, "20");
 
-    // Verify confirmation card buttons.
+    // Verify confirmation card buttons + private optional-proof follow-up to member.
     {
         let msgs = api.sent_messages.lock().expect("lock");
-        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs.len(), 2);
         let Some(ReplyMarkup::InlineKeyboard(kb)) = &msgs[0].reply_markup else {
             panic!("expected confirmation card inline keyboard");
         };
@@ -877,6 +895,7 @@ async fn two_step_settlement_paid_guards_non_host_confirms_and_is_race_safe() {
         assert!(actions.contains(&CallbackAction::BulkConfirm {
             plan_id: "pln-1".to_string()
         }));
+        assert!(msgs[1].text.contains("Screenshot is optional"));
     }
 
     // Duplicate Paid tap by Alice is rejected with alert and does not create another claim.
@@ -967,9 +986,9 @@ async fn two_step_settlement_paid_guards_non_host_confirms_and_is_race_safe() {
         1
     );
 
-    // 3. Host taps ConfirmClaim -> credits ledger, brings balance to 0, edits confirmation card.
+    // 3. Host taps ConfirmClaim (Step 1) -> asks to verify in bank app without crediting ledger.
     api.clear_records();
-    let confirm_upd = callback_update(
+    let confirm_step1 = callback_update(
         30,
         "cq-confirm-1",
         host.clone(),
@@ -979,9 +998,46 @@ async fn two_step_settlement_paid_guards_non_host_confirms_and_is_race_safe() {
             claim_id: claim_id.clone(),
         },
     );
-    handle_telegram_update(&confirm_upd, &ctx)
+    handle_telegram_update(&confirm_step1, &ctx)
         .await
-        .expect("host confirm");
+        .expect("host confirm step 1");
+
+    assert_eq!(
+        repo.get_claim(&claim_id)
+            .await
+            .expect("claim")
+            .expect("exists")
+            .status,
+        ClaimStatus::Pending
+    );
+    assert_eq!(
+        repo.list_ledger_entries("pln-1")
+            .await
+            .expect("entries")
+            .len(),
+        1
+    );
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        assert_eq!(edits.len(), 1);
+        assert!(edits[0].text.contains("Verify in your bank app"));
+    }
+
+    // 3b. Host taps ConfirmClaimStep2 (Step 2) -> credits ledger, brings balance to 0, edits card.
+    api.clear_records();
+    let confirm_step2 = callback_update(
+        300,
+        "cq-confirm-2",
+        host.clone(),
+        GROUP_CHAT_ID,
+        61,
+        &CallbackAction::ConfirmClaimStep2 {
+            claim_id: claim_id.clone(),
+        },
+    );
+    handle_telegram_update(&confirm_step2, &ctx)
+        .await
+        .expect("host confirm step 2");
 
     let claim_after = repo
         .get_claim(&claim_id)
@@ -1004,7 +1060,7 @@ async fn two_step_settlement_paid_guards_non_host_confirms_and_is_race_safe() {
         assert_eq!(answers.len(), 1);
     }
 
-    // 4. Second racing ConfirmClaim tap -> returns cleanly without double-crediting or re-editing!
+    // 4. Second racing ConfirmClaimStep2 tap -> returns cleanly without double-crediting or re-editing!
     api.clear_records();
     let race_confirm = callback_update(
         31,
@@ -1012,7 +1068,7 @@ async fn two_step_settlement_paid_guards_non_host_confirms_and_is_race_safe() {
         host,
         GROUP_CHAT_ID,
         61,
-        &CallbackAction::ConfirmClaim {
+        &CallbackAction::ConfirmClaimStep2 {
             claim_id: claim_id.clone(),
         },
     );
@@ -1177,7 +1233,7 @@ async fn bulk_confirm_confirms_multiple_pending_claims() {
     let bulk_upd = callback_update(
         52,
         "cq-bulk",
-        host,
+        host.clone(),
         GROUP_CHAT_ID,
         82,
         &CallbackAction::BulkConfirm {
@@ -1186,7 +1242,35 @@ async fn bulk_confirm_confirms_multiple_pending_claims() {
     );
     handle_telegram_update(&bulk_upd, &ctx)
         .await
-        .expect("bulk confirm");
+        .expect("bulk confirm step 1");
+    assert_eq!(
+        repo.list_pending_claims("pln-1")
+            .await
+            .expect("pending")
+            .len(),
+        2,
+        "BulkConfirm step 1 must not credit ledger yet"
+    );
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        assert_eq!(edits.len(), 1);
+        assert!(edits[0].text.contains("Verify in your bank app"));
+    }
+
+    api.clear_records();
+    let bulk_step2 = callback_update(
+        53,
+        "cq-bulk2",
+        host,
+        GROUP_CHAT_ID,
+        82,
+        &CallbackAction::BulkConfirmStep2 {
+            plan_id: "pln-1".to_string(),
+        },
+    );
+    handle_telegram_update(&bulk_step2, &ctx)
+        .await
+        .expect("bulk confirm step 2");
 
     assert!(
         repo.list_pending_claims("pln-1")
@@ -1414,7 +1498,7 @@ async fn paid_sends_host_dm_copy_when_enabled_and_router_handles_setup_replies()
     let host = user(10, "Host", Some("host"));
     let alice = user(20, "Alice", Some("alice"));
 
-    // Paid posts card in group AND sends a DM copy to the DM-opted-in host.
+    // Paid posts card in group, sends DM copy to DM-opted-in host, and sends ephemeral follow-up to member.
     let paid_upd = callback_update(
         90,
         "cq-paid-dm",
@@ -1430,9 +1514,10 @@ async fn paid_sends_host_dm_copy_when_enabled_and_router_handles_setup_replies()
         .expect("paid with host dm");
     {
         let msgs = api.sent_messages.lock().expect("lock");
-        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs.len(), 3);
         assert_eq!(msgs[0].chat_id.as_deref(), Some("-1001234567890"));
         assert_eq!(msgs[1].chat_id.as_deref(), Some("10"));
+        assert!(msgs[2].text.contains("Screenshot is optional"));
     }
 
     // Router dispatches /newplan followed by a non-slash setup reply.
@@ -1636,7 +1721,7 @@ async fn paid_rolls_back_pending_claim_on_send_message_failure_and_allows_retry(
     let pending = repo.list_pending_claims("pln-1").await.expect("pending");
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].status, ClaimStatus::Pending);
-    assert_eq!(api.sent_messages.lock().expect("lock").len(), 1);
+    assert_eq!(api.sent_messages.lock().expect("lock").len(), 2);
     let answers = api.answered_callbacks.lock().expect("lock");
     assert_eq!(answers.len(), 1);
     assert_eq!(answers[0].callback_query_id, "cq-paid-retry");
@@ -2162,9 +2247,11 @@ async fn dm_qr_paid_toast_and_dm_settlement_confirm_reject_bulk_notify_members()
     .expect("alice paid in dm");
     {
         let msgs = api.sent_messages.lock().expect("lock");
-        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].chat_id.as_deref(), Some("10"));
         assert!(msgs[0].text.contains("S$4.00"));
+        assert_eq!(msgs[1].chat_id.as_deref(), Some("20"));
+        assert!(msgs[1].text.contains("Screenshot is optional"));
     }
     let alice_claim_id = repo
         .list_pending_claims("pln-dm-settle")
@@ -2230,7 +2317,7 @@ async fn dm_qr_paid_toast_and_dm_settlement_confirm_reject_bulk_notify_members()
         &dm_cb_update(
             306,
             "cq-host-bulk-dm",
-            host,
+            host.clone(),
             &CallbackAction::BulkConfirm {
                 plan_id: "pln-dm-settle".to_string(),
             },
@@ -2238,7 +2325,21 @@ async fn dm_qr_paid_toast_and_dm_settlement_confirm_reject_bulk_notify_members()
         &ctx,
     )
     .await
-    .expect("host bulk confirm in dm");
+    .expect("host bulk confirm step 1 in dm");
+    api.clear_records();
+    handle_telegram_update(
+        &dm_cb_update(
+            307,
+            "cq-host-bulk2-dm",
+            host,
+            &CallbackAction::BulkConfirmStep2 {
+                plan_id: "pln-dm-settle".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("host bulk confirm step 2 in dm");
     {
         let msgs = api.sent_messages.lock().expect("lock");
         assert_eq!(msgs.len(), 2);
@@ -2442,18 +2543,20 @@ async fn paid_from_dm_on_group_plan_falls_back_to_group_when_host_dm_disabled_or
         }),
     };
 
-    // Case 1: Host dm_enabled == false -> skips host DM and sends directly to GROUP_CHAT_ID!
+    // Case 1: Host dm_enabled == false -> skips host DM and sends directly to GROUP_CHAT_ID + private follow-up to Alice!
     handle_telegram_update(&dm_paid(501, "cq-fb-nodm", alice), &ctx)
         .await
         .expect("paid fallback no dm");
     {
         let msgs = api.sent_messages.lock().expect("lock");
-        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs.len(), 2);
         assert_eq!(
             msgs[0].chat_id.as_deref(),
             Some(GROUP_CHAT_ID.to_string().as_str())
         );
         assert!(msgs[0].text.contains("Alice"));
+        assert_eq!(msgs[1].chat_id.as_deref(), Some("20"));
+        assert!(msgs[1].text.contains("Screenshot is optional"));
     }
     let pending1 = repo
         .list_pending_claims("pln-grp-fb")
@@ -2477,8 +2580,8 @@ async fn paid_from_dm_on_group_plan_falls_back_to_group_when_host_dm_disabled_or
         let msgs = api.sent_messages.lock().expect("lock");
         assert_eq!(
             msgs.len(),
-            2,
-            "expected failed host DM attempt + group fallback"
+            3,
+            "expected failed host DM attempt + group fallback + best-effort Bob DM follow-up"
         );
         assert_eq!(msgs[0].chat_id.as_deref(), Some("10"));
         assert_eq!(
@@ -2486,6 +2589,7 @@ async fn paid_from_dm_on_group_plan_falls_back_to_group_when_host_dm_disabled_or
             Some(GROUP_CHAT_ID.to_string().as_str())
         );
         assert!(msgs[1].text.contains("Bob"));
+        assert_eq!(msgs[2].chat_id.as_deref(), Some("21"));
     }
     assert!(
         !repo
@@ -2568,11 +2672,11 @@ async fn host_reviewing_group_claim_from_dm_posts_confirmation_to_group_chat_too
         }),
     };
 
-    // 1. Single confirm in DM posts confirmation to GROUP_CHAT_ID as well (so Alice without DM sees it).
+    // 1. Single confirm (2-step) in DM posts confirmation to GROUP_CHAT_ID as well (so Alice without DM sees it).
     handle_telegram_update(
         &host_dm_cb(
             601,
-            "cq-rev-single",
+            "cq-rev-single-1",
             &CallbackAction::ConfirmClaim {
                 claim_id: "clm-rev-1".to_string(),
             },
@@ -2580,7 +2684,20 @@ async fn host_reviewing_group_claim_from_dm_posts_confirmation_to_group_chat_too
         &ctx,
     )
     .await
-    .expect("single confirm in dm");
+    .expect("single confirm step 1 in dm");
+    api.clear_records();
+    handle_telegram_update(
+        &host_dm_cb(
+            6011,
+            "cq-rev-single-2",
+            &CallbackAction::ConfirmClaimStep2 {
+                claim_id: "clm-rev-1".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("single confirm step 2 in dm");
     {
         let msgs = api.sent_messages.lock().expect("lock");
         assert!(
@@ -2593,12 +2710,12 @@ async fn host_reviewing_group_claim_from_dm_posts_confirmation_to_group_chat_too
         );
     }
 
-    // 2. Bulk confirm in DM posts summary to GROUP_CHAT_ID AND notifies Bob in DM.
+    // 2. Bulk confirm (2-step) in DM posts summary to GROUP_CHAT_ID AND notifies Bob in DM.
     api.clear_records();
     handle_telegram_update(
         &host_dm_cb(
             602,
-            "cq-rev-bulk",
+            "cq-rev-bulk-1",
             &CallbackAction::BulkConfirm {
                 plan_id: "pln-grp-rev".to_string(),
             },
@@ -2606,7 +2723,20 @@ async fn host_reviewing_group_claim_from_dm_posts_confirmation_to_group_chat_too
         &ctx,
     )
     .await
-    .expect("bulk confirm in dm");
+    .expect("bulk confirm step 1 in dm");
+    api.clear_records();
+    handle_telegram_update(
+        &host_dm_cb(
+            6022,
+            "cq-rev-bulk-2",
+            &CallbackAction::BulkConfirmStep2 {
+                plan_id: "pln-grp-rev".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("bulk confirm step 2 in dm");
     {
         let msgs = api.sent_messages.lock().expect("lock");
         assert!(
@@ -3349,4 +3479,641 @@ async fn remind_now_callback_host_only_respects_snooze_pending_and_dm_first_safe
         Some("Everyone is settled, pending, or snoozed.")
     );
     let _ = (bob, cara);
+}
+
+#[tokio::test]
+async fn optional_proof_screenshot_attaches_file_id_warns_host_and_blocks_outsider() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    seed_plan(&repo, "pln-proof", 10).await;
+    repo.set_user_dm_enabled("10", true, NOW_ISO)
+        .await
+        .expect("enable host dm");
+    repo.upsert_user(
+        "20",
+        "Alice",
+        Some("alice"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("seed alice");
+    add_debit(&repo, "led-prf-1", "pln-proof", 20, 500).await;
+
+    let alice = user(20, "Alice", Some("alice"));
+    let outsider = user(99, "Eve", Some("eve"));
+
+    // 1. Alice taps Paid -> creates pending claim + receives optional proof / cancel follow-up.
+    handle_telegram_update(
+        &callback_update(
+            1001,
+            "cq-prf-paid",
+            alice.clone(),
+            GROUP_CHAT_ID,
+            10,
+            &CallbackAction::Paid {
+                plan_id: "pln-proof".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("paid");
+    let claim_id = repo
+        .list_pending_claims("pln-proof")
+        .await
+        .expect("pending")[0]
+        .id
+        .clone();
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let followup = msgs
+            .iter()
+            .find(|m| m.text.contains("Screenshot is optional"))
+            .expect("private optional-proof follow-up");
+        let Some(ReplyMarkup::InlineKeyboard(kb)) = &followup.reply_markup else {
+            panic!("expected inline keyboard on follow-up");
+        };
+        let actions: Vec<CallbackAction> = kb
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .filter_map(|b| b.callback_data.as_deref().and_then(decode_callback))
+            .collect();
+        assert!(actions.contains(&CallbackAction::AttachProof {
+            claim_id: claim_id.clone(),
+        }));
+        assert!(actions.contains(&CallbackAction::CancelClaim {
+            claim_id: claim_id.clone(),
+        }));
+    }
+
+    // 2. Outsider tapping AttachProof is blocked with alert and zero outbound prompts.
+    api.clear_records();
+    handle_telegram_update(
+        &callback_update(
+            1002,
+            "cq-prf-outsider",
+            outsider,
+            GROUP_CHAT_ID,
+            11,
+            &CallbackAction::AttachProof {
+                claim_id: claim_id.clone(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("outsider attach proof");
+    assert!(api.sent_messages.lock().expect("lock").is_empty());
+    assert_eq!(
+        api.answered_callbacks.lock().expect("lock")[0].show_alert,
+        Some(true)
+    );
+    assert_eq!(
+        api.answered_callbacks.lock().expect("lock")[0]
+            .text
+            .as_deref(),
+        Some("Payment claim not found.")
+    );
+
+    // 3. Alice taps AttachProof -> receives non-ephemeral ForceReply prompt.
+    api.clear_records();
+    handle_telegram_update(
+        &callback_update(
+            1003,
+            "cq-prf-alice",
+            alice.clone(),
+            GROUP_CHAT_ID,
+            11,
+            &CallbackAction::AttachProof {
+                claim_id: claim_id.clone(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("alice attach proof");
+    let prompt_msg = api.last_prompt_msg(GROUP_CHAT_ID);
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(
+            msgs[0].ephemeral, None,
+            "ForceReply prompt must be non-ephemeral"
+        );
+        assert_eq!(
+            msgs[0].reply_markup,
+            Some(ReplyMarkup::ForceReply(ForceReply {
+                force_reply: true,
+                selective: true,
+            }))
+        );
+        assert!(msgs[0].text.contains("PayNow screenshot"));
+    }
+
+    // 4. Casual non-reply photo in group from Alice is ignored (Privacy Mode ON).
+    api.clear_records();
+    let mut casual_photo = group_msg(GROUP_CHAT_ID, 50, alice.clone(), "");
+    casual_photo.text = None;
+    casual_photo.photo = vec![TelegramPhotoSize {
+        file_id: "file-casual".to_string(),
+        file_unique_id: "u-casual".to_string(),
+        width: 100,
+        height: 100,
+        file_size: Some(1000),
+    }];
+    handle_telegram_update(
+        &TelegramUpdate {
+            update_id: 1004,
+            message: Some(casual_photo),
+            callback_query: None,
+        },
+        &ctx,
+    )
+    .await
+    .expect("casual photo ignored");
+    assert!(api.sent_photo_file_ids.lock().expect("lock").is_empty());
+    assert_eq!(
+        repo.get_claim(&claim_id)
+            .await
+            .expect("claim")
+            .expect("exists")
+            .proof_file_id,
+        None
+    );
+
+    // 5. Alice replies to prompt with 2 photo sizes -> attaches highest-res file_id, warns host, never credits ledger.
+    let mut reply_photo = group_msg(GROUP_CHAT_ID, 51, alice.clone(), "");
+    reply_photo.text = None;
+    reply_photo.reply_to_message = Some(Box::new(prompt_msg));
+    reply_photo.photo = vec![
+        TelegramPhotoSize {
+            file_id: "file-thumb".to_string(),
+            file_unique_id: "u-thumb".to_string(),
+            width: 90,
+            height: 90,
+            file_size: Some(500),
+        },
+        TelegramPhotoSize {
+            file_id: "file-fullres".to_string(),
+            file_unique_id: "u-fullres".to_string(),
+            width: 1080,
+            height: 1920,
+            file_size: Some(85000),
+        },
+    ];
+    handle_telegram_update(
+        &TelegramUpdate {
+            update_id: 1005,
+            message: Some(reply_photo),
+            callback_query: None,
+        },
+        &ctx,
+    )
+    .await
+    .expect("proof photo upload");
+
+    let updated_claim = repo
+        .get_claim(&claim_id)
+        .await
+        .expect("claim")
+        .expect("exists");
+    assert_eq!(updated_claim.proof_file_id.as_deref(), Some("file-fullres"));
+    assert_eq!(updated_claim.status, ClaimStatus::Pending);
+    // Ledger MUST NOT be credited by proof upload!
+    assert_eq!(
+        repo.list_ledger_entries("pln-proof")
+            .await
+            .expect("entries")
+            .len(),
+        1
+    );
+    {
+        let proofs = api.sent_photo_file_ids.lock().expect("lock");
+        assert_eq!(proofs.len(), 1);
+        assert_eq!(proofs[0].chat_id, "10");
+        assert_eq!(proofs[0].photo_file_id, "file-fullres");
+        let cap = proofs[0].caption.as_deref().expect("caption");
+        assert!(
+            cap.contains("⚠️ Verify in your bank app — screenshots can be edited."),
+            "missing anti-fake warning: {cap}"
+        );
+        assert!(proofs[0].reply_markup.is_some());
+    }
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert!(
+            msgs.iter()
+                .any(|m| m.text.contains("Screenshot sent to the host")),
+            "expected member confirmation: {msgs:?}"
+        );
+    }
+
+    // 6. Host DM 403 fallback on proof photo delivery auto-disables host DM and falls back to group chat!
+    api.clear_records();
+    api.fail_dm_photo_file_id_403.store(true, Ordering::Relaxed);
+    handle_telegram_update(
+        &callback_update(
+            1006,
+            "cq-prf-retry",
+            alice.clone(),
+            GROUP_CHAT_ID,
+            12,
+            &CallbackAction::AttachProof {
+                claim_id: claim_id.clone(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("re-attach proof prompt");
+    let prompt2 = api.last_prompt_msg(GROUP_CHAT_ID);
+    api.clear_records();
+    let mut reply_photo2 = group_msg(GROUP_CHAT_ID, 52, alice, "");
+    reply_photo2.text = None;
+    reply_photo2.reply_to_message = Some(Box::new(prompt2));
+    reply_photo2.photo = vec![TelegramPhotoSize {
+        file_id: "file-fb".to_string(),
+        file_unique_id: "u-fb".to_string(),
+        width: 800,
+        height: 1200,
+        file_size: Some(40000),
+    }];
+    handle_telegram_update(
+        &TelegramUpdate {
+            update_id: 1007,
+            message: Some(reply_photo2),
+            callback_query: None,
+        },
+        &ctx,
+    )
+    .await
+    .expect("proof photo 403 fallback");
+    assert!(
+        !repo
+            .get_user("10")
+            .await
+            .expect("host")
+            .expect("exists")
+            .dm_enabled,
+        "403 must auto-disable host dm_enabled"
+    );
+    {
+        let proofs = api.sent_photo_file_ids.lock().expect("lock");
+        assert_eq!(proofs.len(), 2);
+        assert_eq!(proofs[0].chat_id, "10");
+        assert_eq!(proofs[1].chat_id, GROUP_CHAT_ID.to_string());
+    }
+}
+
+#[tokio::test]
+async fn host_double_confirm_and_different_amount_and_member_cancel_and_pending_claims_menu() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    seed_plan(&repo, "pln-2step", 10).await;
+    for (uid, name) in [("20", "Alice"), ("21", "Bob"), ("22", "Cara")] {
+        repo.upsert_user(uid, name, None, Some(true), Some(NOW_ISO), NOW_ISO)
+            .await
+            .expect("seed user");
+        repo.upsert_plan_member("pln-2step", uid, MemberStatus::Active, NOW_ISO)
+            .await
+            .expect("add member");
+    }
+    add_debit(&repo, "led-2s-a", "pln-2step", 20, 700).await;
+    add_debit(&repo, "led-2s-b", "pln-2step", 21, 700).await;
+    add_debit(&repo, "led-2s-c", "pln-2step", 22, 700).await;
+
+    let host = user(10, "Host", Some("host"));
+    let alice = user(20, "Alice", Some("alice"));
+    let bob = user(21, "Bob", Some("bob"));
+    let cara = user(22, "Cara", Some("cara"));
+
+    for (upd_id, cq_id, u) in [
+        (1101, "cq-p-a", alice.clone()),
+        (1102, "cq-p-b", bob.clone()),
+        (1103, "cq-p-c", cara.clone()),
+    ] {
+        handle_telegram_update(
+            &callback_update(
+                upd_id,
+                cq_id,
+                u,
+                GROUP_CHAT_ID,
+                20,
+                &CallbackAction::Paid {
+                    plan_id: "pln-2step".to_string(),
+                },
+            ),
+            &ctx,
+        )
+        .await
+        .expect("paid");
+    }
+
+    let pending = repo
+        .list_pending_claims("pln-2step")
+        .await
+        .expect("pending");
+    assert_eq!(pending.len(), 3);
+    let alice_claim = pending
+        .iter()
+        .find(|c| c.member_user_id == "20")
+        .expect("alice claim")
+        .id
+        .clone();
+    let bob_claim = pending
+        .iter()
+        .find(|c| c.member_user_id == "21")
+        .expect("bob claim")
+        .id
+        .clone();
+    let cara_claim = pending
+        .iter()
+        .find(|c| c.member_user_id == "22")
+        .expect("cara claim")
+        .id
+        .clone();
+
+    // Attach proof to Alice's claim so PendingClaims displays the proof badge.
+    assert!(
+        repo.attach_claim_proof(&alice_claim, "20", "proof-file-1")
+            .await
+            .expect("attach proof")
+    );
+
+    // 1. Host opens PendingClaims menu -> lists all 3, shows proof badge on Alice, per-claim buttons + Confirm All.
+    api.clear_records();
+    handle_telegram_update(
+        &callback_update(
+            1104,
+            "cq-pnd-1",
+            host.clone(),
+            GROUP_CHAT_ID,
+            21,
+            &CallbackAction::PendingClaims {
+                plan_id: "pln-2step".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("pending menu");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].text.contains("Alice"));
+        assert!(msgs[0].text.contains("📸 proof"), "{}", msgs[0].text);
+        assert!(msgs[0].text.contains("Bob"));
+        assert!(msgs[0].text.contains("Cara"));
+        let Some(ReplyMarkup::InlineKeyboard(kb)) = &msgs[0].reply_markup else {
+            panic!("expected pending claims keyboard");
+        };
+        let actions: Vec<CallbackAction> = kb
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .filter_map(|b| b.callback_data.as_deref().and_then(decode_callback))
+            .collect();
+        assert!(actions.contains(&CallbackAction::ConfirmClaim {
+            claim_id: alice_claim.clone()
+        }));
+        assert!(actions.contains(&CallbackAction::BulkConfirm {
+            plan_id: "pln-2step".to_string()
+        }));
+    }
+
+    // 2. Outsider (Alice) cannot cancel Cara's claim; Cara cancels her own claim cleanly.
+    api.clear_records();
+    handle_telegram_update(
+        &callback_update(
+            1105,
+            "cq-can-wrong",
+            alice,
+            GROUP_CHAT_ID,
+            22,
+            &CallbackAction::CancelClaim {
+                claim_id: cara_claim.clone(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("wrong user cancel");
+    assert_eq!(
+        repo.get_claim(&cara_claim)
+            .await
+            .expect("claim")
+            .expect("exists")
+            .status,
+        ClaimStatus::Pending
+    );
+
+    api.clear_records();
+    handle_telegram_update(
+        &callback_update(
+            1106,
+            "cq-can-cara",
+            cara,
+            GROUP_CHAT_ID,
+            22,
+            &CallbackAction::CancelClaim {
+                claim_id: cara_claim.clone(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("cara cancel");
+    assert_eq!(
+        repo.get_claim(&cara_claim)
+            .await
+            .expect("claim")
+            .expect("exists")
+            .status,
+        ClaimStatus::Cancelled
+    );
+    assert_eq!(
+        api.answered_callbacks.lock().expect("lock")[0]
+            .text
+            .as_deref(),
+        Some("Payment claim cancelled.")
+    );
+
+    // 3. Host taps ConfirmClaim on Alice -> step-2 bank prompt with all 4 buttons, NO ledger credit yet!
+    api.clear_records();
+    handle_telegram_update(
+        &callback_update(
+            1107,
+            "cq-ok1-a",
+            host.clone(),
+            GROUP_CHAT_ID,
+            23,
+            &CallbackAction::ConfirmClaim {
+                claim_id: alice_claim.clone(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("confirm step 1");
+    assert_eq!(
+        repo.get_claim(&alice_claim)
+            .await
+            .expect("claim")
+            .expect("exists")
+            .status,
+        ClaimStatus::Pending
+    );
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        assert_eq!(edits.len(), 1);
+        assert!(edits[0].text.contains("Verify in your bank app"));
+        let kb = edits[0].reply_markup.as_ref().expect("step 2 keyboard");
+        let actions: Vec<CallbackAction> = kb
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .filter_map(|b| b.callback_data.as_deref().and_then(decode_callback))
+            .collect();
+        assert!(actions.contains(&CallbackAction::ConfirmClaimStep2 {
+            claim_id: alice_claim.clone()
+        }));
+        assert!(actions.contains(&CallbackAction::ConfirmClaimCustom {
+            claim_id: alice_claim.clone()
+        }));
+        assert!(actions.contains(&CallbackAction::RejectClaim {
+            claim_id: alice_claim.clone()
+        }));
+        assert!(actions.contains(&CallbackAction::PendingClaims {
+            plan_id: "pln-2step".to_string()
+        }));
+    }
+
+    // 4. Host confirms Alice step 2 -> Alice balance goes to 0.
+    api.clear_records();
+    handle_telegram_update(
+        &callback_update(
+            1108,
+            "cq-ok2-a",
+            host.clone(),
+            GROUP_CHAT_ID,
+            23,
+            &CallbackAction::ConfirmClaimStep2 {
+                claim_id: alice_claim.clone(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("confirm step 2");
+    let entries_a = repo
+        .list_ledger_entries("pln-2step")
+        .await
+        .expect("entries");
+    assert_eq!(
+        compute_member_balances(&entries_a)
+            .expect("bal")
+            .get("20")
+            .copied(),
+        Some(0)
+    );
+
+    // 5. Host taps ConfirmClaimCustom ("Different Amt") on Bob -> ForceReply -> replies "5.50" -> credits S$5.50!
+    api.clear_records();
+    handle_telegram_update(
+        &callback_update(
+            1109,
+            "cq-okd-b",
+            host.clone(),
+            GROUP_CHAT_ID,
+            24,
+            &CallbackAction::ConfirmClaimCustom {
+                claim_id: bob_claim.clone(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("confirm custom start");
+    let custom_prompt = api.last_prompt_msg(GROUP_CHAT_ID);
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].ephemeral, None);
+        assert!(msgs[0].text.contains("actual SGD amount"));
+    }
+
+    api.clear_records();
+    let mut custom_reply = group_msg(GROUP_CHAT_ID, 60, host.clone(), "5.50");
+    custom_reply.reply_to_message = Some(Box::new(custom_prompt));
+    handle_telegram_update(
+        &TelegramUpdate {
+            update_id: 1110,
+            message: Some(custom_reply),
+            callback_query: None,
+        },
+        &ctx,
+    )
+    .await
+    .expect("custom amt reply");
+
+    assert_eq!(
+        repo.get_claim(&bob_claim)
+            .await
+            .expect("claim")
+            .expect("exists")
+            .status,
+        ClaimStatus::Confirmed
+    );
+    let entries_b = repo
+        .list_ledger_entries("pln-2step")
+        .await
+        .expect("entries");
+    let bob_payment = entries_b
+        .iter()
+        .find(|e| e.member_user_id == "21" && e.kind == LedgerEntryKind::PaymentConfirmed)
+        .expect("bob payment entry");
+    assert_eq!(bob_payment.amount_cents, 550);
+    assert_eq!(
+        bob_payment.note.as_deref(),
+        Some("Confirmed (adjusted amount)")
+    );
+    assert_eq!(
+        compute_member_balances(&entries_b)
+            .expect("bal")
+            .get("21")
+            .copied(),
+        Some(150)
+    );
+
+    // 6. PendingClaims when empty shows clean empty message.
+    api.clear_records();
+    handle_telegram_update(
+        &callback_update(
+            1111,
+            "cq-pnd-empty",
+            host,
+            GROUP_CHAT_ID,
+            25,
+            &CallbackAction::PendingClaims {
+                plan_id: "pln-2step".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("empty pending");
+    assert!(
+        api.sent_messages.lock().expect("lock")[0]
+            .text
+            .contains("No pending claims")
+    );
 }

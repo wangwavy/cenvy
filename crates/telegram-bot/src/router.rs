@@ -3,6 +3,8 @@ use storage::SqlExecutor;
 use crate::callbacks_handler::handle_callback_query;
 use crate::commands::handle_command;
 use crate::context::{BotContext, BotError, IdGenerator};
+use crate::members::handle_users_shared;
+use crate::proof_flow::handle_proof_photo_upload;
 use crate::setup_flow::handle_setup_text_reply;
 use crate::telegram_api::{AnswerCallbackQueryRequest, TelegramApi, TelegramUpdate, TelegramUser};
 
@@ -32,6 +34,15 @@ pub async fn handle_telegram_update<E: SqlExecutor, A: TelegramApi, I: IdGenerat
     }
 
     if let Some(msg) = &update.message {
+        if let Some(shared) = &msg.users_shared {
+            handle_users_shared(ctx, msg, shared).await?;
+            return Ok(());
+        }
+
+        if !msg.photo.is_empty() && handle_proof_photo_upload(ctx, msg).await? {
+            return Ok(());
+        }
+
         let is_command = msg
             .text
             .as_deref()

@@ -6,6 +6,8 @@ pub mod commands;
 pub mod context;
 pub mod edit_flow;
 pub mod formatting;
+pub mod members;
+pub mod proof_flow;
 pub mod router;
 pub mod scheduler;
 pub mod setup_flow;

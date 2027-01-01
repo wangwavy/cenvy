@@ -21,9 +21,19 @@ use telegram_bot::{
 const TEST_WEBHOOK_SECRET: &str = "super_secret_webhook_token_12345";
 const TEST_BOT_TOKEN: &str = "123456:ABC-DEF-SECRET-BOT-TOKEN";
 const TEST_UNIX_2026_04_02_0900_SGT: i64 = 1_775_091_600;
-const EXPECTED_COMMANDS: [&str; 11] = [
-    "start", "newplan", "billnow", "status", "credit", "editplan", "snooze", "export", "forget",
-    "cancel", "help",
+const EXPECTED_COMMANDS: [&str; 12] = [
+    "start",
+    "newplan",
+    "billnow",
+    "status",
+    "addmember",
+    "credit",
+    "editplan",
+    "snooze",
+    "export",
+    "forget",
+    "cancel",
+    "help",
 ];
 
 fn valid_test_key_b64() -> String {
@@ -417,7 +427,7 @@ async fn start_native_server_with_in_memory_db_runs_migrations_and_shuts_down() 
 }
 
 #[tokio::test]
-async fn register_bot_commands_sends_all_eleven_commands() {
+async fn register_bot_commands_sends_all_twelve_commands() {
     let api = MockTelegramApi::default();
     register_bot_commands(&api)
         .await
@@ -425,7 +435,7 @@ async fn register_bot_commands_sends_all_eleven_commands() {
 
     let expected = default_bot_commands();
     let arr = expected.as_array().expect("commands array");
-    assert_eq!(arr.len(), 11);
+    assert_eq!(arr.len(), 12);
     let names: Vec<&str> = arr
         .iter()
         .map(|entry| entry["command"].as_str().expect("command string"))

@@ -21,7 +21,7 @@ A fast, clean-room **Rust** Telegram bot (`@CenvyBot`) for friends in Singapore 
    cargo run --release -p runtime --bin cenvy -- keygen
    ```
 2. Copy `.env.example` to `.env` (gitignored) and paste your `TELEGRAM_BOT_TOKEN` + generated `PROXY_ENCRYPTION_KEY_B64`.
-3. Register the 11 Telegram bot commands:
+3. Register the 12 Telegram bot commands:
    ```bash
    cargo run --release -p runtime --bin cenvy -- set-commands
    ```
