@@ -10,7 +10,7 @@ A fast, clean-room **Rust** Telegram bot for friends in Singapore who share recu
 | :-: | :--- | :--- | :--- |
 | 1 | `crates/paynow-qr` | Zero-runtime-dependency, `#![forbid(unsafe_code)]` EMVCo/SGQR PayNow TLV + ISO/IEC 18004 QR (v1–v10 ECC-M) + 1-bit PNG renderer (~220 µs in release) | Complete (33/33 tests) |
 | 2 | `crates/ledger-core` | Zero-I/O SGT calendar math, integer-cent splitting, pay-ahead/arrears ledger, claim transitions, escalating reminders, AI receipt verifier | Complete (39/39 tests) |
-| 3 | `crates/storage` | SQLite / Cloudflare D1 repository, AES-256-GCM proxy encryption, idempotent outbox, PDPA `/export` & `/forget` | Planned |
+| 3 | `crates/storage` | SQLite / Cloudflare D1 repository, AES-256-GCM proxy encryption, idempotent outbox, PDPA `/export` & `/forget` | Complete (28/28 tests) |
 | 4 | `crates/telegram-bot` | Telegram Bot API 10.5 client, Privacy-Mode-ON setup, ephemeral PayNow QR photos, 2-step settlement, AI receipt seam | Planned |
 | 5 | `crates/runtime` | Dual-target runtime: $0/mo Cloudflare Workers WASM + portable native Axum/SQLite single binary | Planned |
 
