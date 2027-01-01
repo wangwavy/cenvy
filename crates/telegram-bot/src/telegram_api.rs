@@ -73,6 +73,66 @@ pub struct TelegramMessage {
     pub photo: Vec<TelegramPhotoSize>,
     #[serde(default)]
     pub reply_to_message: Option<Box<TelegramMessage>>,
+    #[serde(default)]
+    pub entities: Vec<TelegramMessageEntity>,
+    #[serde(default)]
+    pub users_shared: Option<UsersShared>,
+}
+
+/// Telegram message entity (e.g., `bot_command`, `mention`, `text_mention`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramMessageEntity {
+    #[serde(rename = "type")]
+    pub entity_type: String,
+    pub offset: usize,
+    pub length: usize,
+    #[serde(default)]
+    pub user: Option<TelegramUser>,
+}
+
+/// Payload delivered when a user selects one or more contacts via a `request_users` keyboard button.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsersShared {
+    pub request_id: i32,
+    #[serde(default)]
+    pub users: Vec<SharedUser>,
+}
+
+/// Individual user entry inside [`UsersShared`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedUser {
+    pub user_id: i64,
+    #[serde(default)]
+    pub first_name: Option<String>,
+    #[serde(default)]
+    pub last_name: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+}
+
+impl SharedUser {
+    /// Returns the user's trimmed full display name (`first_name` + optional `last_name`),
+    /// falling back to `@username` or `User {user_id}`.
+    pub fn display_name(&self) -> String {
+        let first = self.first_name.as_deref().map(str::trim).unwrap_or("");
+        match self
+            .last_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|last| !last.is_empty())
+        {
+            Some(last) if !first.is_empty() => format!("{first} {last}"),
+            Some(last) => last.to_string(),
+            None if !first.is_empty() => first.to_string(),
+            None => self
+                .username
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(|u| format!("@{u}"))
+                .unwrap_or_else(|| format!("User {}", self.user_id)),
+        }
+    }
 }
 
 /// Telegram chat metadata.
@@ -239,6 +299,48 @@ pub struct InlineKeyboardMarkup {
     pub inline_keyboard: Vec<Vec<InlineKeyboardButton>>,
 }
 
+/// Criteria for a reply keyboard button that opens Telegram's native user picker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyboardButtonRequestUsers {
+    pub request_id: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_is_bot: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_quantity: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_name: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_username: Option<bool>,
+}
+
+/// Single button in a custom reply keyboard row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyboardButton {
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_users: Option<KeyboardButtonRequestUsers>,
+}
+
+/// Custom reply keyboard markup attached to a Telegram message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ReplyKeyboardMarkup {
+    pub keyboard: Vec<Vec<KeyboardButton>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resize_keyboard: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub one_time_keyboard: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selective: Option<bool>,
+}
+
+/// Instructs Telegram clients to remove an active custom reply keyboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyKeyboardRemove {
+    pub remove_keyboard: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selective: Option<bool>,
+}
+
 /// Force-reply prompt markup for Privacy-Mode-ON guided input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForceReply {
@@ -252,6 +354,8 @@ pub struct ForceReply {
 #[serde(untagged)]
 pub enum ReplyMarkup {
     InlineKeyboard(InlineKeyboardMarkup),
+    ReplyKeyboard(ReplyKeyboardMarkup),
+    ReplyKeyboardRemove(ReplyKeyboardRemove),
     ForceReply(ForceReply),
 }
 
@@ -284,6 +388,20 @@ pub struct SendPhotoRequest {
     pub parse_mode: Option<&'static str>,
     pub reply_markup: Option<ReplyMarkup>,
     pub ephemeral: Option<EphemeralMessageParameters>,
+}
+
+/// Request payload for Telegram `sendPhoto` referencing an existing Telegram `file_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct SendPhotoFileIdRequest {
+    pub chat_id: String,
+    #[serde(rename = "photo")]
+    pub photo_file_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parse_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_markup: Option<ReplyMarkup>,
 }
 
 /// Request payload for Telegram `sendDocument`.
@@ -335,6 +453,12 @@ pub trait TelegramApi: Send + Sync {
         req: SendPhotoRequest,
     ) -> impl Future<Output = Result<TelegramMessage, TelegramApiError>> + Send;
 
+    /// Sends a photo referencing an existing Telegram `file_id`.
+    fn send_photo_file_id(
+        &self,
+        req: SendPhotoFileIdRequest,
+    ) -> impl Future<Output = Result<TelegramMessage, TelegramApiError>> + Send;
+
     /// Sends an arbitrary document file (e.g., CSV ledger export).
     fn send_document(
         &self,
@@ -381,6 +505,12 @@ pub trait TelegramApi {
     fn send_photo(
         &self,
         req: SendPhotoRequest,
+    ) -> impl Future<Output = Result<TelegramMessage, TelegramApiError>>;
+
+    /// Sends a photo referencing an existing Telegram `file_id`.
+    fn send_photo_file_id(
+        &self,
+        req: SendPhotoFileIdRequest,
     ) -> impl Future<Output = Result<TelegramMessage, TelegramApiError>>;
 
     /// Sends an arbitrary document file (e.g., CSV ledger export).
@@ -619,6 +749,13 @@ impl TelegramApi for ReqwestTelegramClient {
             .await
             .map_err(|e| self.map_reqwest_err(e))?;
         self.parse_response(response).await
+    }
+
+    async fn send_photo_file_id(
+        &self,
+        req: SendPhotoFileIdRequest,
+    ) -> Result<TelegramMessage, TelegramApiError> {
+        self.post_json("sendPhoto", &req).await
     }
 
     async fn send_document(

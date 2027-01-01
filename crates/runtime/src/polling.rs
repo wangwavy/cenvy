@@ -287,7 +287,8 @@ mod tests {
     use storage::{CenvyRepository, ProxyCipher, SqlValue, SqliteExecutor, run_migrations};
     use telegram_bot::{
         AnswerCallbackQueryRequest, EditMessageTextRequest, SendDocumentRequest,
-        SendMessageRequest, SendPhotoRequest, TelegramApiError, TelegramChat, TelegramMessage,
+        SendMessageRequest, SendPhotoFileIdRequest, SendPhotoRequest, TelegramApiError,
+        TelegramChat, TelegramMessage,
     };
 
     use super::*;
@@ -315,6 +316,8 @@ mod tests {
                 caption: None,
                 photo: Vec::new(),
                 reply_to_message: None,
+                entities: Vec::new(),
+                users_shared: None,
             }
         }
     }
@@ -341,6 +344,14 @@ mod tests {
                 .as_deref()
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0);
+            Ok(Self::fake_message(chat_id))
+        }
+
+        async fn send_photo_file_id(
+            &self,
+            req: SendPhotoFileIdRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            let chat_id = req.chat_id.parse::<i64>().unwrap_or(0);
             Ok(Self::fake_message(chat_id))
         }
 

@@ -12,7 +12,7 @@ pub mod telegram_api;
 pub mod vision;
 
 pub use callbacks::{CallbackAction, decode_callback, encode_callback};
-pub use callbacks_handler::handle_callback_query;
+pub use callbacks_handler::{build_paynow_reference, handle_callback_query};
 pub use commands::{handle_command, parse_command};
 pub use context::{BotContext, BotError, IdGenerator};
 pub use formatting::{
@@ -29,9 +29,11 @@ pub use setup_flow::{
 pub use telegram_api::ReqwestTelegramClient;
 pub use telegram_api::{
     AnswerCallbackQueryRequest, CopyTextButton, EditMessageTextRequest, EphemeralMessageParameters,
-    ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, ReplyMarkup, SendDocumentRequest,
-    SendMessageRequest, SendPhotoRequest, TelegramApi, TelegramApiError, TelegramCallbackQuery,
-    TelegramChat, TelegramMessage, TelegramPhotoSize, TelegramUpdate, TelegramUser,
+    ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
+    KeyboardButtonRequestUsers, ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyMarkup,
+    SendDocumentRequest, SendMessageRequest, SendPhotoFileIdRequest, SendPhotoRequest, SharedUser,
+    TelegramApi, TelegramApiError, TelegramCallbackQuery, TelegramChat, TelegramMessage,
+    TelegramMessageEntity, TelegramPhotoSize, TelegramUpdate, TelegramUser, UsersShared,
     percent_encode_url_component, telegram_share_url,
 };
 pub use vision::{ReceiptVisionProvider, VisionError};

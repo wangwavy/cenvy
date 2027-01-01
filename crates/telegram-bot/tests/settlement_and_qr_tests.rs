@@ -5,7 +5,7 @@ use ledger_core::{
     Cadence, CivilDate, ClaimStatus, LedgerEntry, LedgerEntryKind, MemberStatus, PaymentClaim,
     PlanStatus, RoundingMode, compute_member_balances,
 };
-use paynow_qr::PayNowProxy;
+use paynow_qr::{PayNowPayloadOptions, PayNowProxy, PngOptions, generate_paynow_qr_png};
 use storage::{
     CenvyRepository, CreatePlanInput, PlanPatch, ProxyCipher, SqlExecutor, SqlRow, SqlStatement,
     SqlValue, SqliteExecutor, StorageError, run_migrations,
@@ -13,8 +13,8 @@ use storage::{
 use telegram_bot::{
     AnswerCallbackQueryRequest, BotContext, BotError, CallbackAction, EditMessageTextRequest,
     EphemeralMessageParameters, IdGenerator, ReplyMarkup, SendDocumentRequest, SendMessageRequest,
-    SendPhotoRequest, TelegramApi, TelegramApiError, TelegramCallbackQuery, TelegramChat,
-    TelegramMessage, TelegramUpdate, TelegramUser, decode_callback, encode_callback,
+    SendPhotoFileIdRequest, SendPhotoRequest, TelegramApi, TelegramApiError, TelegramCallbackQuery,
+    TelegramChat, TelegramMessage, TelegramUpdate, TelegramUser, decode_callback, encode_callback,
     handle_callback_query, handle_telegram_update,
 };
 
@@ -105,6 +105,8 @@ impl MockTelegramApi {
             caption: None,
             photo: Vec::new(),
             reply_to_message: None,
+            entities: Vec::new(),
+            users_shared: None,
         }
     }
 
@@ -153,6 +155,8 @@ impl MockTelegramApi {
             caption: None,
             photo: Vec::new(),
             reply_to_message: None,
+            entities: Vec::new(),
+            users_shared: None,
         }
     }
 }
@@ -217,6 +221,14 @@ impl TelegramApi for MockTelegramApi {
         }
 
         Ok(self.fake_msg(chat_id, cap))
+    }
+
+    async fn send_photo_file_id(
+        &self,
+        req: SendPhotoFileIdRequest,
+    ) -> Result<TelegramMessage, TelegramApiError> {
+        let chat_id = req.chat_id.parse::<i64>().unwrap_or(0);
+        Ok(self.fake_msg(chat_id, req.caption))
     }
 
     async fn send_document(
@@ -311,6 +323,8 @@ fn group_msg(chat_id: i64, message_id: i64, from: TelegramUser, text: &str) -> T
         caption: None,
         photo: Vec::new(),
         reply_to_message: None,
+        entities: Vec::new(),
+        users_shared: None,
     }
 }
 
@@ -434,7 +448,7 @@ async fn qr_callback_sends_ephemeral_paynow_png_with_masked_proxy_and_exact_amou
     assert!(caption.contains("Spotify Family"));
     assert!(caption.contains("S$3.50"));
     assert!(caption.contains(MASKED_MOBILE));
-    assert!(caption.contains("202604"));
+    assert!(caption.contains("SpotifyFamily-Apr26-Alice"));
 
     // Verify `[ ✅ I Paid S$3.50 ]` button with CallbackAction::Paid.
     let Some(ReplyMarkup::InlineKeyboard(kb)) = &photo.reply_markup else {
@@ -693,29 +707,106 @@ async fn qr_callback_settled_credited_and_host_preview_send_editable_paynow_qr()
         .await
         .expect("host preview qr");
 
-    let photos = api.sent_photos.lock().expect("lock");
-    assert_eq!(photos.len(), 3);
-    for p in photos.iter() {
-        assert!(p.photo_png.starts_with(PNG_MAGIC));
-        assert_eq!(
-            p.reply_markup, None,
-            "editable QR must not attach an I Paid button"
-        );
+    {
+        let photos = api.sent_photos.lock().expect("lock");
+        assert_eq!(photos.len(), 3);
+        for p in photos.iter() {
+            assert!(p.photo_png.starts_with(PNG_MAGIC));
+            assert_eq!(
+                p.reply_markup, None,
+                "editable QR must not attach an I Paid button"
+            );
+        }
+
+        let cap_settled = photos[0].caption.as_deref().expect("settled caption");
+        assert!(cap_settled.contains("Balance: <b>S$0.00</b>"));
+        assert!(cap_settled.contains("(editable amount)"));
+        assert!(cap_settled.contains(MASKED_MOBILE));
+
+        let cap_credit = photos[1].caption.as_deref().expect("credit caption");
+        assert!(cap_credit.contains("Credit: <b>S$5.00</b>"));
+        assert!(cap_credit.contains("(editable amount)"));
+
+        let cap_host = photos[2].caption.as_deref().expect("host caption");
+        assert!(cap_host.contains("Host Preview QR"));
+        assert!(cap_host.contains("(editable amount)"));
     }
 
-    let cap_settled = photos[0].caption.as_deref().expect("settled caption");
-    assert!(cap_settled.contains("Balance: <b>S$0.00</b>"));
-    assert!(cap_settled.contains("(editable amount)"));
-    assert!(cap_settled.contains(MASKED_MOBILE));
+    // Once active members join (2 billable members + host = 3 slots -> S$7.00/person),
+    // settled, credited, and host preview switch to LOCKED per-person QRs.
+    api.clear_records();
+    repo.upsert_plan_member("pln-1", "20", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("add alice");
+    repo.upsert_plan_member("pln-1", "21", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("add bob");
 
-    let cap_credit = photos[1].caption.as_deref().expect("credit caption");
-    assert!(cap_credit.contains("Credit: <b>S$5.00</b>"));
-    assert!(cap_credit.contains("(editable amount)"));
+    handle_telegram_update(
+        &callback_update(
+            7,
+            "cq-settled-locked",
+            user(20, "Alice", None),
+            GROUP_CHAT_ID,
+            56,
+            &CallbackAction::Qr {
+                plan_id: "pln-1".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("settled locked qr");
+    handle_telegram_update(
+        &callback_update(
+            8,
+            "cq-credit-locked",
+            user(21, "Bob", None),
+            GROUP_CHAT_ID,
+            57,
+            &CallbackAction::Qr {
+                plan_id: "pln-1".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("credited locked qr");
+    handle_telegram_update(
+        &callback_update(
+            9,
+            "cq-host-locked",
+            user(10, "Host", None),
+            GROUP_CHAT_ID,
+            58,
+            &CallbackAction::Qr {
+                plan_id: "pln-1".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("host locked qr");
 
-    let cap_host = photos[2].caption.as_deref().expect("host caption");
-    assert!(cap_host.contains("Host Preview QR"));
-    assert!(cap_host.contains("(editable amount)"));
-    drop(photos);
+    let locked_photos = api.sent_photos.lock().expect("lock");
+    assert_eq!(locked_photos.len(), 3);
+    let cap_settled_l = locked_photos[0].caption.as_deref().expect("settled locked");
+    assert!(cap_settled_l.contains("Share: <b>S$7.00</b> (locked)"));
+    assert!(cap_settled_l.contains("SpotifyFamily-Apr26-Alice"));
+    assert!(locked_photos[0].reply_markup.is_some());
+
+    let cap_credit_l = locked_photos[1].caption.as_deref().expect("credit locked");
+    assert!(cap_credit_l.contains("Credit: <b>S$5.00</b>"));
+    assert!(cap_credit_l.contains("1-cycle share: <b>S$7.00</b> (locked)"));
+    assert!(cap_credit_l.contains("SpotifyFamily-Apr26-Bob"));
+    assert!(locked_photos[1].reply_markup.is_some());
+
+    let cap_host_l = locked_photos[2].caption.as_deref().expect("host locked");
+    assert!(cap_host_l.contains("Host Preview (<b>S$7.00</b>/person)"));
+    assert!(cap_host_l.contains("Ref: <code>SpotifyFamily-Apr26</code>"));
+    assert!(cap_host_l.contains("Locked to 1 share"));
+    assert_eq!(locked_photos[2].reply_markup, None);
+    drop(locked_photos);
 
     let answers = api.answered_callbacks.lock().expect("lock");
     assert_eq!(answers.len(), 3);
@@ -1994,6 +2085,8 @@ async fn dm_qr_paid_toast_and_dm_settlement_confirm_reject_bulk_notify_members()
                     caption: None,
                     photo: Vec::new(),
                     reply_to_message: None,
+                    entities: Vec::new(),
+                    users_shared: None,
                 }),
                 data: Some(encode_callback(action).expect("encode")),
             }),
@@ -2212,6 +2305,8 @@ async fn qr_callback_blocks_idor_outsider_removed_zero_balance_and_archived_zero
                 caption: None,
                 photo: Vec::new(),
                 reply_to_message: None,
+                entities: Vec::new(),
+                users_shared: None,
             }),
             data: Some(
                 encode_callback(&CallbackAction::Qr {
@@ -2335,6 +2430,8 @@ async fn paid_from_dm_on_group_plan_falls_back_to_group_when_host_dm_disabled_or
                 caption: None,
                 photo: Vec::new(),
                 reply_to_message: None,
+                entities: Vec::new(),
+                users_shared: None,
             }),
             data: Some(
                 encode_callback(&CallbackAction::Paid {
@@ -2464,6 +2561,8 @@ async fn host_reviewing_group_claim_from_dm_posts_confirmation_to_group_chat_too
                 caption: None,
                 photo: Vec::new(),
                 reply_to_message: None,
+                entities: Vec::new(),
+                users_shared: None,
             }),
             data: Some(encode_callback(action).expect("encode")),
         }),
@@ -2563,4 +2662,318 @@ async fn join_callback_rejects_host_without_inserting_membership() {
             .is_empty(),
         "host tapping Join Plan must not insert into plan_members"
     );
+}
+
+#[tokio::test]
+async fn qr_callback_locks_prebill_share_and_offers_locked_2x_3x_topup_buttons() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    // 1. Plan with total_cents = 1500 and split_seats = Some(3) (0 members -> S$5.00/person).
+    let proxy = PayNowProxy::parse(RAW_MOBILE).expect("valid proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-seats".to_string(),
+        chat_id: GROUP_CHAT_ID.to_string(),
+        chat_title: Some("Flatmates".to_string()),
+        name: "Spotify Family".to_string(),
+        host_user_id: "10".to_string(),
+        proxy: proxy.clone(),
+        total_cents: 1500,
+        cadence: Cadence::Monthly,
+        anchor_day: 1,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        split_seats: Some(3),
+        reminder_days: vec![3, 7, 10],
+        next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create plan with split_seats");
+
+    let alice = user(20, "Alice", Some("alice"));
+    let host = user(10, "Host", Some("host"));
+    let outsider = user(99, "Eve", Some("eve"));
+
+    // Alice taps Qr at balance == 0 -> receives LOCKED S$5.00 PNG + [2× (S$10.00)] [3× (S$15.00)] buttons (no I Paid).
+    handle_telegram_update(
+        &callback_update(
+            801,
+            "cq-seats-qr",
+            alice.clone(),
+            GROUP_CHAT_ID,
+            80,
+            &CallbackAction::Qr {
+                plan_id: "pln-seats".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("alice seats qr");
+
+    let expected_5_qr = generate_paynow_qr_png(
+        &PayNowPayloadOptions {
+            proxy: &proxy,
+            amount_cents: Some(500),
+            editable: false,
+            expiry_sgt: Some("20260415"),
+            merchant_name: Some("Spotify Family"),
+            reference: Some("SpotifyFamily-Apr26-Alice"),
+        },
+        PngOptions::default(),
+    )
+    .expect("expected 5.00 qr");
+    assert!(expected_5_qr.payload.contains("03010"));
+    assert!(expected_5_qr.payload.contains("54045.00"));
+
+    {
+        let photos = api.sent_photos.lock().expect("lock");
+        assert_eq!(photos.len(), 1);
+        assert_eq!(
+            photos[0].photo_png, expected_5_qr.png,
+            "pre-bill QR PNG must match locked S$5.00 PayNow payload"
+        );
+        let cap = photos[0].caption.as_deref().expect("caption");
+        assert!(cap.contains("Share: <b>S$5.00</b> (locked)"), "cap: {cap}");
+        assert!(
+            cap.contains("Ref: <code>SpotifyFamily-Apr26-Alice</code>"),
+            "cap: {cap}"
+        );
+        let Some(ReplyMarkup::InlineKeyboard(kb)) = &photos[0].reply_markup else {
+            panic!("expected 2x/3x top-up keyboard");
+        };
+        let btns: Vec<_> = kb.inline_keyboard.iter().flatten().collect();
+        assert!(
+            !btns.iter().any(|b| b.text.contains("I Paid")),
+            "pre-bill QR must not include I Paid button"
+        );
+        let btn_2x = btns
+            .iter()
+            .find(|b| b.text == "2× (S$10.00)")
+            .expect("2x button");
+        assert_eq!(
+            btn_2x.callback_data.as_deref().and_then(decode_callback),
+            Some(CallbackAction::QrMultiple {
+                plan_id: "pln-seats".to_string(),
+                mult: 2,
+            })
+        );
+        let btn_3x = btns
+            .iter()
+            .find(|b| b.text == "3× (S$15.00)")
+            .expect("3x button");
+        assert_eq!(
+            btn_3x.callback_data.as_deref().and_then(decode_callback),
+            Some(CallbackAction::QrMultiple {
+                plan_id: "pln-seats".to_string(),
+                mult: 3,
+            })
+        );
+    }
+
+    // Host taps Qr -> locked S$5.00 QR without personal name in reference, no buttons.
+    api.clear_records();
+    handle_telegram_update(
+        &callback_update(
+            802,
+            "cq-seats-host",
+            host,
+            GROUP_CHAT_ID,
+            81,
+            &CallbackAction::Qr {
+                plan_id: "pln-seats".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("host seats qr");
+    let expected_host_qr = generate_paynow_qr_png(
+        &PayNowPayloadOptions {
+            proxy: &proxy,
+            amount_cents: Some(500),
+            editable: false,
+            expiry_sgt: Some("20260415"),
+            merchant_name: Some("Spotify Family"),
+            reference: Some("SpotifyFamily-Apr26"),
+        },
+        PngOptions::default(),
+    )
+    .expect("expected host qr");
+    {
+        let photos = api.sent_photos.lock().expect("lock");
+        assert_eq!(photos.len(), 1);
+        assert_eq!(photos[0].photo_png, expected_host_qr.png);
+        assert_eq!(photos[0].reply_markup, None);
+        let cap = photos[0].caption.as_deref().expect("caption");
+        assert!(cap.contains("Host Preview (<b>S$5.00</b>/person)"));
+        assert!(cap.contains("Ref: <code>SpotifyFamily-Apr26</code>"));
+    }
+
+    // Alice taps QrMultiple { mult: 2 } -> sends locked S$10.00 QR with no buttons.
+    api.clear_records();
+    handle_telegram_update(
+        &callback_update(
+            803,
+            "cq-seats-2x",
+            alice.clone(),
+            GROUP_CHAT_ID,
+            82,
+            &CallbackAction::QrMultiple {
+                plan_id: "pln-seats".to_string(),
+                mult: 2,
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("alice 2x qr");
+    let expected_10_qr = generate_paynow_qr_png(
+        &PayNowPayloadOptions {
+            proxy: &proxy,
+            amount_cents: Some(1000),
+            editable: false,
+            expiry_sgt: Some("20260415"),
+            merchant_name: Some("Spotify Family"),
+            reference: Some("SpotifyFamily-Apr26-Alice"),
+        },
+        PngOptions::default(),
+    )
+    .expect("expected 10.00 qr");
+    {
+        let photos = api.sent_photos.lock().expect("lock");
+        assert_eq!(photos.len(), 1);
+        assert_eq!(photos[0].photo_png, expected_10_qr.png);
+        assert_eq!(photos[0].reply_markup, None);
+        let cap = photos[0].caption.as_deref().expect("caption");
+        assert!(
+            cap.contains("2× Share: <b>S$10.00</b> (locked)"),
+            "cap: {cap}"
+        );
+        assert!(cap.contains("Locked for 2 cycles."), "cap: {cap}");
+    }
+
+    // Unauthorized outsider tapping QrMultiple from DM -> rejected with "Plan not found."
+    api.clear_records();
+    let outsider_dm_qrm = TelegramUpdate {
+        update_id: 804,
+        message: None,
+        callback_query: Some(TelegramCallbackQuery {
+            id: "cq-outsider-qrm".to_string(),
+            from: outsider.clone(),
+            message: Some(TelegramMessage {
+                message_id: 804,
+                ephemeral_message_id: None,
+                from: None,
+                chat: TelegramChat {
+                    id: outsider.id,
+                    chat_type: "private".to_string(),
+                    title: None,
+                    username: outsider.username.clone(),
+                },
+                text: Some("dm".to_string()),
+                caption: None,
+                photo: Vec::new(),
+                reply_to_message: None,
+                entities: Vec::new(),
+                users_shared: None,
+            }),
+            data: Some(
+                encode_callback(&CallbackAction::QrMultiple {
+                    plan_id: "pln-seats".to_string(),
+                    mult: 2,
+                })
+                .expect("encode qrm"),
+            ),
+        }),
+    };
+    handle_telegram_update(&outsider_dm_qrm, &ctx)
+        .await
+        .expect("outsider qrm");
+    assert!(api.sent_photos.lock().expect("lock").is_empty());
+    {
+        let answers = api.answered_callbacks.lock().expect("lock");
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].text.as_deref(), Some("Plan not found."));
+        assert_eq!(answers[0].show_alert, Some(true));
+    }
+
+    // Archiving the plan causes QrMultiple to reject with "This plan is archived."
+    api.clear_records();
+    repo.update_plan(
+        "pln-seats",
+        &PlanPatch {
+            status: Some(PlanStatus::Archived),
+            ..PlanPatch::default()
+        },
+        NOW_ISO,
+    )
+    .await
+    .expect("archive plan");
+    handle_telegram_update(
+        &callback_update(
+            805,
+            "cq-archived-qrm",
+            alice.clone(),
+            GROUP_CHAT_ID,
+            83,
+            &CallbackAction::QrMultiple {
+                plan_id: "pln-seats".to_string(),
+                mult: 2,
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("archived qrm");
+    assert!(api.sent_photos.lock().expect("lock").is_empty());
+    {
+        let answers = api.answered_callbacks.lock().expect("lock");
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].text.as_deref(), Some("This plan is archived."));
+        assert_eq!(answers[0].show_alert, Some(true));
+    }
+
+    // 2. Plan with split_seats = None and 0 billable members falls back to editable: true.
+    api.clear_records();
+    seed_plan(&repo, "pln-noseats", 10).await;
+    handle_telegram_update(
+        &callback_update(
+            806,
+            "cq-noseats-qr",
+            alice,
+            GROUP_CHAT_ID,
+            84,
+            &CallbackAction::Qr {
+                plan_id: "pln-noseats".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("noseats qr");
+    let expected_editable_qr = generate_paynow_qr_png(
+        &PayNowPayloadOptions {
+            proxy: &proxy,
+            amount_cents: None,
+            editable: true,
+            expiry_sgt: None,
+            merchant_name: Some("Spotify Family"),
+            reference: Some("SpotifyFamily-Apr26-Alice"),
+        },
+        PngOptions::default(),
+    )
+    .expect("expected editable qr");
+    {
+        let photos = api.sent_photos.lock().expect("lock");
+        assert_eq!(photos.len(), 1);
+        assert_eq!(photos[0].photo_png, expected_editable_qr.png);
+        assert_eq!(photos[0].reply_markup, None);
+        let cap = photos[0].caption.as_deref().expect("caption");
+        assert!(cap.contains("(editable amount)"), "cap: {cap}");
+        assert!(cap.contains("Split Seats"), "cap: {cap}");
+    }
 }

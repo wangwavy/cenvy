@@ -5,56 +5,102 @@ use ledger_core::{
 use telegram_bot::ReqwestTelegramClient;
 use telegram_bot::{
     CallbackAction, CopyTextButton, EphemeralMessageParameters, ForceReply, InlineKeyboardButton,
-    InlineKeyboardMarkup, MemberBalanceDisplay, PlanStatusSummary, ReceiptVisionProvider,
-    ReminderMember, ReplyMarkup, SendMessageRequest, TelegramApiError, TelegramMessage,
-    TelegramUpdate, VisionError, decode_callback, encode_callback, escape_html,
+    InlineKeyboardMarkup, KeyboardButton, KeyboardButtonRequestUsers, MemberBalanceDisplay,
+    PlanStatusSummary, ReceiptVisionProvider, ReminderMember, ReplyKeyboardMarkup,
+    ReplyKeyboardRemove, ReplyMarkup, SendMessageRequest, SendPhotoFileIdRequest, SharedUser,
+    TelegramApiError, TelegramMessage, TelegramMessageEntity, TelegramUpdate, UsersShared,
+    VisionError, build_paynow_reference, decode_callback, encode_callback, escape_html,
     format_billing_card, format_reminder_text, format_sgd, format_status_text, parse_sgd_to_cents,
     percent_encode_url_component, telegram_share_url,
 };
 
 #[test]
-fn callback_codec_roundtrips_all_eleven_variants_within_64_bytes() {
+fn callback_codec_roundtrips_all_twenty_three_variants_within_64_bytes() {
+    let plan_id = "pln_AbCdEfGhIjKlMnOp".to_string(); // 20 bytes
+    let claim_id = "clm_AbCdEfGhIjKlMnOp".to_string(); // 20 bytes
+    let user_id = "123456789012".to_string(); // 12-digit Telegram user ID
+
     let cases = vec![
         CallbackAction::Join {
-            plan_id: "plan-123".to_string(),
+            plan_id: plan_id.clone(),
         },
         CallbackAction::Qr {
-            plan_id: "plan-123".to_string(),
+            plan_id: plan_id.clone(),
         },
         CallbackAction::Paid {
-            plan_id: "plan-123".to_string(),
+            plan_id: plan_id.clone(),
         },
         CallbackAction::ConfirmClaim {
-            claim_id: "clm-456".to_string(),
+            claim_id: claim_id.clone(),
         },
         CallbackAction::RejectClaim {
-            claim_id: "clm-456".to_string(),
+            claim_id: claim_id.clone(),
         },
         CallbackAction::BulkConfirm {
-            plan_id: "plan-123".to_string(),
+            plan_id: plan_id.clone(),
         },
         CallbackAction::Snooze {
-            plan_id: "plan-123".to_string(),
+            plan_id: plan_id.clone(),
         },
         CallbackAction::Setup {
             key: "cad".to_string(),
             value: "monthly".to_string(),
         },
         CallbackAction::Edit {
-            plan_id: "plan-123".to_string(),
+            plan_id: plan_id.clone(),
             field: "price".to_string(),
         },
         CallbackAction::Nav {
             target: "status".to_string(),
         },
         CallbackAction::BillNow {
-            plan_id: "plan-123".to_string(),
+            plan_id: plan_id.clone(),
         },
+        CallbackAction::ConfirmClaimStep2 {
+            claim_id: claim_id.clone(),
+        },
+        CallbackAction::ConfirmClaimCustom {
+            claim_id: claim_id.clone(),
+        },
+        CallbackAction::CancelClaim {
+            claim_id: claim_id.clone(),
+        },
+        CallbackAction::AttachProof { claim_id },
+        CallbackAction::BulkConfirmStep2 {
+            plan_id: plan_id.clone(),
+        },
+        CallbackAction::QrMultiple {
+            plan_id: plan_id.clone(),
+            mult: 12,
+        },
+        CallbackAction::PendingClaims {
+            plan_id: plan_id.clone(),
+        },
+        CallbackAction::History {
+            plan_id: plan_id.clone(),
+        },
+        CallbackAction::RemindNow {
+            plan_id: plan_id.clone(),
+        },
+        CallbackAction::BillNowConfirm {
+            plan_id: plan_id.clone(),
+        },
+        CallbackAction::MemberAction {
+            plan_id: plan_id.clone(),
+            action: "pause".to_string(),
+            user_id,
+        },
+        CallbackAction::LeavePlan { plan_id },
     ];
 
     let expected_prefixes = [
         "join:", "qr:", "paid:", "ok:", "no:", "bulk:", "snz:", "st:", "ed:", "nav:", "bill:",
+        "ok2:", "okd:", "can:", "prf:", "blk2:", "qrm:", "pnd:", "hist:", "rmd:", "bill2:", "mem:",
+        "lv:",
     ];
+
+    assert_eq!(cases.len(), 23);
+    assert_eq!(cases.len(), expected_prefixes.len());
 
     for (action, prefix) in cases.iter().zip(expected_prefixes.iter()) {
         let encoded = encode_callback(action).expect("valid action must encode");
@@ -69,6 +115,38 @@ fn callback_codec_roundtrips_all_eleven_variants_within_64_bytes() {
         let decoded = decode_callback(&encoded).expect("encoded callback must decode");
         assert_eq!(&decoded, action);
     }
+
+    // Invalid QrMultiple multipliers (must be 2..=12)
+    for bad_mult in [0u8, 1, 13, 255] {
+        assert!(
+            encode_callback(&CallbackAction::QrMultiple {
+                plan_id: "pln-1".to_string(),
+                mult: bad_mult,
+            })
+            .is_err(),
+            "mult {bad_mult} must be rejected"
+        );
+        assert_eq!(decode_callback(&format!("qrm:pln-1:{bad_mult}")), None);
+    }
+    assert_eq!(decode_callback("qrm:pln-1:02"), None);
+    assert_eq!(decode_callback("qrm:pln-1:+2"), None);
+    assert_eq!(decode_callback("qrm:pln-1:abc"), None);
+    assert_eq!(decode_callback("qrm:pln-1"), None);
+    assert_eq!(decode_callback("qrm:pln-1:2:extra"), None);
+
+    // Invalid MemberAction encodings / decodings
+    assert!(
+        encode_callback(&CallbackAction::MemberAction {
+            plan_id: "pln-1".to_string(),
+            action: "rm:bad".to_string(),
+            user_id: "123".to_string(),
+        })
+        .is_err()
+    );
+    assert_eq!(decode_callback("mem:pln-1:rm"), None);
+    assert_eq!(decode_callback("mem:pln-1:rm:"), None);
+    assert_eq!(decode_callback("mem:pln-1::123"), None);
+    assert_eq!(decode_callback("mem:pln-1:rm:123:extra"), None);
 }
 
 #[test]
@@ -470,4 +548,176 @@ fn ephemeral_telegram_message_deserializes_with_missing_message_id_and_is_bot() 
     assert_eq!(human_msg.message_id, 12);
     assert_eq!(human_msg.ephemeral_message_id, None);
     assert!(!human_msg.from.expect("from").is_bot);
+    assert!(human_msg.entities.is_empty());
+    assert_eq!(human_msg.users_shared, None);
+}
+
+#[test]
+fn telegram_update_deserializes_users_shared_entities_and_serializes_reply_keyboards() {
+    let raw_users_shared = r#"{
+        "update_id": 201,
+        "message": {
+            "message_id": 55,
+            "from": { "id": 10, "first_name": "Host" },
+            "chat": { "id": 10, "type": "private" },
+            "users_shared": {
+                "request_id": 42,
+                "users": [
+                    { "user_id": 20, "first_name": "Alice", "last_name": "Tan", "username": "alicetan" },
+                    { "user_id": 21, "username": "bob_sg" },
+                    { "user_id": 22 }
+                ]
+            }
+        }
+    }"#;
+    let upd: TelegramUpdate =
+        serde_json::from_str(raw_users_shared).expect("users_shared update should deserialize");
+    let shared: UsersShared = upd
+        .message
+        .expect("message")
+        .users_shared
+        .expect("users_shared");
+    assert_eq!(shared.request_id, 42);
+    assert_eq!(shared.users.len(), 3);
+    assert_eq!(shared.users[0].display_name(), "Alice Tan");
+    assert_eq!(shared.users[1].display_name(), "@bob_sg");
+    assert_eq!(shared.users[2].display_name(), "User 22");
+    assert_eq!(
+        SharedUser {
+            user_id: 23,
+            first_name: Some("  ".to_string()),
+            last_name: Some(" Lim ".to_string()),
+            username: None,
+        }
+        .display_name(),
+        "Lim"
+    );
+
+    let raw_entities = r#"{
+        "update_id": 202,
+        "message": {
+            "message_id": 56,
+            "from": { "id": 10, "first_name": "Host" },
+            "chat": { "id": -1001, "type": "supergroup" },
+            "text": "/credit Alice 10",
+            "entities": [
+                { "type": "bot_command", "offset": 0, "length": 7 },
+                {
+                    "type": "text_mention",
+                    "offset": 8,
+                    "length": 5,
+                    "user": { "id": 20, "first_name": "Alice" }
+                }
+            ]
+        }
+    }"#;
+    let ent_upd: TelegramUpdate =
+        serde_json::from_str(raw_entities).expect("entities update should deserialize");
+    let entities: Vec<TelegramMessageEntity> = ent_upd.message.expect("message").entities;
+    assert_eq!(entities.len(), 2);
+    assert_eq!(entities[0].entity_type, "bot_command");
+    assert_eq!(entities[0].user, None);
+    assert_eq!(entities[1].entity_type, "text_mention");
+    assert_eq!(entities[1].offset, 8);
+    assert_eq!(entities[1].length, 5);
+    assert_eq!(entities[1].user.as_ref().expect("user").id, 20);
+
+    // ReplyKeyboardMarkup with request_users serialization
+    let reply_kb = ReplyMarkup::ReplyKeyboard(ReplyKeyboardMarkup {
+        keyboard: vec![vec![KeyboardButton {
+            text: "Pick Members".to_string(),
+            request_users: Some(KeyboardButtonRequestUsers {
+                request_id: 7,
+                user_is_bot: Some(false),
+                max_quantity: Some(10),
+                request_name: Some(true),
+                request_username: Some(true),
+            }),
+        }]],
+        resize_keyboard: Some(true),
+        one_time_keyboard: Some(true),
+        selective: Some(true),
+    });
+    let kb_json = serde_json::to_value(&reply_kb).expect("serialize ReplyKeyboardMarkup");
+    assert_eq!(kb_json["keyboard"][0][0]["text"], "Pick Members");
+    assert_eq!(kb_json["keyboard"][0][0]["request_users"]["request_id"], 7);
+    assert_eq!(
+        kb_json["keyboard"][0][0]["request_users"]["user_is_bot"],
+        false
+    );
+    assert_eq!(
+        kb_json["keyboard"][0][0]["request_users"]["max_quantity"],
+        10
+    );
+    assert_eq!(kb_json["resize_keyboard"], true);
+    assert_eq!(kb_json["one_time_keyboard"], true);
+    assert_eq!(kb_json["selective"], true);
+
+    // ReplyKeyboardRemove serialization
+    let remove_kb = ReplyMarkup::ReplyKeyboardRemove(ReplyKeyboardRemove {
+        remove_keyboard: true,
+        selective: None,
+    });
+    let rm_json = serde_json::to_value(&remove_kb).expect("serialize ReplyKeyboardRemove");
+    assert_eq!(rm_json["remove_keyboard"], true);
+    assert!(rm_json.get("selective").is_none());
+
+    // SendPhotoFileIdRequest serialization uses `"photo"` key
+    let file_id_req = SendPhotoFileIdRequest {
+        chat_id: "10".to_string(),
+        photo_file_id: "AgACAgUAAxkBAAIB".to_string(),
+        caption: Some("Proof".to_string()),
+        parse_mode: Some("HTML"),
+        reply_markup: None,
+    };
+    let fid_json = serde_json::to_value(&file_id_req).expect("serialize SendPhotoFileIdRequest");
+    assert_eq!(fid_json["chat_id"], "10");
+    assert_eq!(fid_json["photo"], "AgACAgUAAxkBAAIB");
+    assert_eq!(fid_json["caption"], "Proof");
+    assert_eq!(fid_json["parse_mode"], "HTML");
+    assert!(fid_json.get("reply_markup").is_none());
+}
+
+#[test]
+fn paynow_reference_embeds_plan_month_and_payer_within_25_ascii_bytes() {
+    let apr = CivilDate::new(2026, 4, 15).expect("valid date");
+    let dec = CivilDate::new(2026, 12, 1).expect("valid date");
+    let jan = CivilDate::new(2005, 1, 9).expect("valid date");
+
+    let assert_valid_ref = |r: &str| {
+        assert!(r.len() <= 25, "ref `{r}` exceeded 25 bytes ({})", r.len());
+        assert!(
+            r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "ref `{r}` contains invalid char"
+        );
+    };
+
+    // Normal ASCII plan + short payer
+    let normal = build_paynow_reference("Spotify Family", apr, Some("Alice"));
+    assert_valid_ref(&normal);
+    assert_eq!(normal, "SpotifyFamily-Apr26-Alice");
+
+    // Long plan + long payer -> payer capped at 8, plan gets at least 10
+    let long = build_paynow_reference(
+        "Super Ultra Mega Family Streaming Bundle 2026",
+        apr,
+        Some("Bartholomew Tan"),
+    );
+    assert_valid_ref(&long);
+    assert_eq!(long.len(), 25);
+    assert_eq!(long, "SuperUltra-Apr26-Bartholo");
+
+    // Emoji / Unicode plan & payer
+    let emoji_both = build_paynow_reference("🎵家庭计划🎶", dec, Some("小明"));
+    assert_valid_ref(&emoji_both);
+    assert_eq!(emoji_both, "CENVY-Dec26");
+
+    let emoji_plan_ascii_payer = build_paynow_reference("🎵家庭计划🎶", dec, Some("Wei Jie!"));
+    assert_valid_ref(&emoji_plan_ascii_payer);
+    assert_eq!(emoji_plan_ascii_payer, "CENVY-Dec26-WeiJie");
+
+    // Host preview (no payer)
+    let host_preview = build_paynow_reference("Netflix 4K", jan, None);
+    assert_valid_ref(&host_preview);
+    assert_eq!(host_preview, "Netflix4K-Jan05");
 }

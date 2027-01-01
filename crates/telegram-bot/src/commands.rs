@@ -163,7 +163,7 @@ async fn handle_start<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     }
 
     if let Some(plan_id) = payload.strip_prefix("qr_") {
-        return handle_start_qr_deeplink(ctx, &chat_id_str, &user_id_str, plan_id).await;
+        return handle_start_qr_deeplink(ctx, &chat_id_str, from, &user_id_str, plan_id).await;
     }
 
     if payload.starts_with("dm_") {
@@ -381,6 +381,7 @@ async fn handle_start_join_deeplink<E: SqlExecutor, A: TelegramApi, I: IdGenerat
 async fn handle_start_qr_deeplink<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     dm_chat_id: &str,
+    from: &TelegramUser,
     user_id_str: &str,
     plan_id: &str,
 ) -> Result<(), BotError> {
@@ -414,7 +415,18 @@ async fn handle_start_qr_deeplink<E: SqlExecutor, A: TelegramApi, I: IdGenerator
         return Ok(());
     }
 
-    match prepare_member_qr(ctx, &plan_record, balance_cents, user_id_str).await? {
+    let payer_name = from.display_name();
+    match prepare_member_qr(
+        ctx,
+        &plan_record,
+        &members,
+        balance_cents,
+        user_id_str,
+        Some(payer_name.as_str()),
+        None,
+    )
+    .await?
+    {
         MemberQrOutcome::Message(message) => {
             send_html(ctx, dm_chat_id, &escape_html(&message), None, None).await?;
         }
@@ -758,13 +770,17 @@ pub(crate) async fn execute_billnow_for_plan<E: SqlExecutor, A: TelegramApi, I: 
 
             if sync_dm_attempts < MAX_SYNC_BILLNOW_DM_PHOTOS {
                 sync_dm_attempts += 1;
+                let payer_name = users_by_id.get(member_uid).map(|u| u.display_name.as_str());
                 if let Ok(artifact) = build_member_qr_artifact(
                     selected,
+                    &members,
                     proxy,
                     bal,
                     member_uid,
+                    payer_name,
                     today_sgt,
                     Some(&cycle_key),
+                    None,
                 ) {
                     match ctx
                         .api

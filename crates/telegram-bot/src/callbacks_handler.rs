@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use ledger_core::{
-    CivilDate, ClaimAction, ClaimStatus, LedgerError, MemberStatus, PaymentClaim, PlanStatus,
-    compute_member_balances, transition_claim, validate_new_claim,
+    CivilDate, ClaimAction, ClaimStatus, LedgerError, MemberStatus, PaymentClaim, PlanMember,
+    PlanStatus, compute_member_balances, preview_member_share_cents, transition_claim,
+    validate_new_claim,
 };
 use paynow_qr::{PayNowPayloadOptions, PayNowProxy, PngOptions, generate_paynow_qr_png};
 use storage::{PlanRecord, SqlExecutor};
@@ -27,8 +28,13 @@ use crate::telegram_api::{
 };
 
 const MAX_PAYNOW_REF_LEN: usize = 25;
+const MAX_PAYNOW_PAYER_LEN: usize = 8;
+const MAX_PAYNOW_AMOUNT_CENTS: u64 = 99_999_999;
 const QR_EXPIRY_DAYS: i32 = 14;
 const SNOOZE_DAYS: i32 = 2;
+const MONTH_ABBREVS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 /// Generated PayNow QR image, caption, filename, and inline keyboard shared by group & DM flows.
 pub(crate) struct MemberQrArtifact {
@@ -36,6 +42,8 @@ pub(crate) struct MemberQrArtifact {
     pub filename: String,
     pub caption: String,
     pub reply_markup: Option<ReplyMarkup>,
+    #[cfg(test)]
+    pub payload: String,
 }
 
 /// Outcome of preparing a member's PayNow QR for a plan.
@@ -44,24 +52,37 @@ pub(crate) enum MemberQrOutcome {
     Message(String),
 }
 
-/// Builds a PayNow QR PNG, standardized caption, and optional `✅ I Paid` keyboard.
+/// Builds a PayNow QR PNG, standardized caption, and optional action keyboard.
 ///
-/// - When `balance_cents > 0`: locked-amount QR with 14-day expiry and `[ ✅ I Paid {amt} ]`.
-/// - When `balance_cents <= 0`: editable-amount QR (host preview, credit, or settled) without expiry or `I Paid`.
+/// - When `balance_cents > 0 && multiplier.is_none()`: locked-amount QR with 14-day expiry and `[ ✅ I Paid {amt} ]`.
+/// - When `balance_cents <= 0` or `multiplier.is_some()`: computes `preview_member_share_cents`:
+///   - If `Some(share)`: locked-amount QR (`editable: false`) for `share * mult` with 14-day expiry,
+///     plus `[ 2× (S$...) ]` / `[ 3× (S$...) ]` top-up buttons for non-host single-cycle previews.
+///   - If `None`: falls back to an editable-amount QR (`editable: true`, no expiry) when `multiplier.is_none()`,
+///     or returns `LedgerError::InvalidAmount` if a multiplier was requested without a known share.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_member_qr_artifact(
     plan_record: &PlanRecord,
+    members: &[PlanMember],
     proxy: &PayNowProxy,
     balance_cents: i64,
     caller_user_id: &str,
+    payer_display_name: Option<&str>,
     today_sgt: CivilDate,
     cycle_key: Option<&str>,
+    multiplier: Option<u8>,
 ) -> Result<MemberQrArtifact, BotError> {
     let escaped_name = escape_html(&plan_record.plan.name);
     let escaped_mask = escape_html(&plan_record.paynow_proxy_mask);
+    let is_host = caller_user_id == plan_record.plan.host_user_id;
+    let payer_for_ref = (!is_host).then_some(payer_display_name).flatten();
 
-    if balance_cents > 0 {
-        let amount_cents = u64::try_from(balance_cents).map_err(|_| LedgerError::InvalidAmount)?;
-        let reference = build_paynow_reference(&plan_record.plan.name, today_sgt);
+    if balance_cents > 0 && multiplier.is_none() {
+        let amount_cents = u64::try_from(balance_cents)
+            .ok()
+            .filter(|&v| v <= MAX_PAYNOW_AMOUNT_CENTS)
+            .ok_or(LedgerError::InvalidAmount)?;
+        let reference = build_paynow_reference(&plan_record.plan.name, today_sgt, payer_for_ref);
         let expiry_date = today_sgt.add_days(QR_EXPIRY_DAYS)?;
         let expiry_sgt = format!(
             "{:04}{:02}{:02}",
@@ -111,9 +132,105 @@ pub(crate) fn build_member_qr_artifact(
             filename: format!("paynow-{}.png", plan_record.plan.id),
             caption,
             reply_markup,
+            #[cfg(test)]
+            payload: qr.payload,
         })
+    } else if let Some(share) = preview_member_share_cents(&plan_record.plan, members) {
+        let mult = u64::from(multiplier.unwrap_or(1));
+        if mult == 0 {
+            return Err(LedgerError::InvalidAmount.into());
+        }
+        let target_cents = share
+            .checked_mul(mult)
+            .filter(|&v| (1..=MAX_PAYNOW_AMOUNT_CENTS).contains(&v))
+            .ok_or(LedgerError::InvalidAmount)?;
+
+        let reference = build_paynow_reference(&plan_record.plan.name, today_sgt, payer_for_ref);
+        let expiry_date = today_sgt.add_days(QR_EXPIRY_DAYS)?;
+        let expiry_sgt = format!(
+            "{:04}{:02}{:02}",
+            expiry_date.year(),
+            expiry_date.month(),
+            expiry_date.day()
+        );
+
+        let qr = generate_paynow_qr_png(
+            &PayNowPayloadOptions {
+                proxy,
+                amount_cents: Some(target_cents),
+                editable: false,
+                expiry_sgt: Some(&expiry_sgt),
+                merchant_name: Some(&plan_record.plan.name),
+                reference: Some(&reference),
+            },
+            PngOptions::default(),
+        )?;
+
+        let amount_str = format_sgd_u64(target_cents);
+        let escaped_ref = escape_html(&reference);
+        let caption = if let Some(m) = multiplier {
+            format!(
+                "<b>{escaped_name}</b> — {m}× Share: <b>{amount_str}</b> (locked)\n\
+                 PayNow: <code>{escaped_mask}</code> • Ref: <code>{escaped_ref}</code>\n\
+                 Locked for {m} cycles."
+            )
+        } else if is_host {
+            format!(
+                "<b>{escaped_name}</b> — Host Preview (<b>{amount_str}</b>/person)\n\
+                 PayNow: <code>{escaped_mask}</code> • Ref: <code>{escaped_ref}</code>\n\
+                 Locked to 1 share. Save or forward to friends."
+            )
+        } else if balance_cents < 0 {
+            let credit = format_sgd_abs(balance_cents);
+            format!(
+                "<b>{escaped_name}</b> — Credit: <b>{credit}</b>\n\
+                 1-cycle share: <b>{amount_str}</b> (locked) • Ref: <code>{escaped_ref}</code>\n\
+                 Paid ahead. Tap below to top up 2× or 3×."
+            )
+        } else {
+            format!(
+                "<b>{escaped_name}</b> — Share: <b>{amount_str}</b> (locked)\n\
+                 PayNow: <code>{escaped_mask}</code> • Ref: <code>{escaped_ref}</code>\n\
+                 No bill due yet. Save to pay early or pick 2×/3× below."
+            )
+        };
+
+        let reply_markup = if !is_host && multiplier.is_none() {
+            let mut topup_row = Vec::new();
+            for m in [2u8, 3u8] {
+                if let Some(m_cents) = share
+                    .checked_mul(u64::from(m))
+                    .filter(|&v| v <= MAX_PAYNOW_AMOUNT_CENTS)
+                    && let Some(btn) = callback_button(
+                        format!("{m}× ({})", format_sgd_u64(m_cents)),
+                        &CallbackAction::QrMultiple {
+                            plan_id: plan_record.plan.id.clone(),
+                            mult: m,
+                        },
+                    )
+                {
+                    topup_row.push(btn);
+                }
+            }
+            (!topup_row.is_empty()).then_some(ReplyMarkup::InlineKeyboard(InlineKeyboardMarkup {
+                inline_keyboard: vec![topup_row],
+            }))
+        } else {
+            None
+        };
+
+        Ok(MemberQrArtifact {
+            photo_png: qr.png,
+            filename: format!("paynow-{}.png", plan_record.plan.id),
+            caption,
+            reply_markup,
+            #[cfg(test)]
+            payload: qr.payload,
+        })
+    } else if multiplier.is_some() {
+        Err(LedgerError::InvalidAmount.into())
     } else {
-        let reference = build_editable_paynow_reference(&plan_record.plan.name);
+        let reference = build_paynow_reference(&plan_record.plan.name, today_sgt, payer_for_ref);
         let qr = generate_paynow_qr_png(
             &PayNowPayloadOptions {
                 proxy,
@@ -126,24 +243,25 @@ pub(crate) fn build_member_qr_artifact(
             PngOptions::default(),
         )?;
 
-        let caption = if caller_user_id == plan_record.plan.host_user_id {
+        let escaped_ref = escape_html(&reference);
+        let caption = if is_host {
             format!(
                 "<b>{escaped_name}</b> — Host Preview QR\n\
-                 PayNow: <code>{escaped_mask}</code> (editable amount)\n\
-                 Save to gallery or forward to friends."
+                 PayNow: <code>{escaped_mask}</code> (editable amount) • Ref: <code>{escaped_ref}</code>\n\
+                 No share set yet — add members or set Split Seats to lock the amount."
             )
         } else if balance_cents < 0 {
             let credit = format_sgd_abs(balance_cents);
             format!(
                 "<b>{escaped_name}</b> — Credit: <b>{credit}</b>\n\
-                 PayNow: <code>{escaped_mask}</code> (editable amount)\n\
-                 You're paid ahead. Save this QR if topping up early."
+                 PayNow: <code>{escaped_mask}</code> (editable amount) • Ref: <code>{escaped_ref}</code>\n\
+                 No share set yet — add members or set Split Seats to lock the amount."
             )
         } else {
             format!(
                 "<b>{escaped_name}</b> — Balance: <b>S$0.00</b>\n\
-                 PayNow: <code>{escaped_mask}</code> (editable amount)\n\
-                 No bill due yet — save this QR to pay early, or wait for billing day."
+                 PayNow: <code>{escaped_mask}</code> (editable amount) • Ref: <code>{escaped_ref}</code>\n\
+                 No share set yet — add members or set Split Seats to lock the amount."
             )
         };
 
@@ -152,20 +270,32 @@ pub(crate) fn build_member_qr_artifact(
             filename: format!("paynow-{}.png", plan_record.plan.id),
             caption,
             reply_markup: None,
+            #[cfg(test)]
+            payload: qr.payload,
         })
     }
 }
 
 /// Validates redaction state, loads the plan's PayNow proxy, and builds a QR artifact.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_member_qr<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     plan_record: &PlanRecord,
+    members: &[PlanMember],
     balance_cents: i64,
     caller_user_id: &str,
+    payer_display_name: Option<&str>,
+    multiplier: Option<u8>,
 ) -> Result<MemberQrOutcome, BotError> {
     if plan_record.paynow_proxy_mask == "REDACTED" {
         return Ok(MemberQrOutcome::Message(
             "This plan's PayNow details have been redacted.".to_string(),
+        ));
+    }
+
+    if multiplier.is_some() && preview_member_share_cents(&plan_record.plan, members).is_none() {
+        return Ok(MemberQrOutcome::Message(
+            "No per-person share set yet — add members or set Split Seats first.".to_string(),
         ));
     }
 
@@ -181,11 +311,14 @@ pub(crate) async fn prepare_member_qr<E: SqlExecutor, A: TelegramApi, I: IdGener
 
     let artifact = build_member_qr_artifact(
         plan_record,
+        members,
         &proxy,
         balance_cents,
         caller_user_id,
+        payer_display_name,
         ctx.today_sgt(),
         None,
+        multiplier,
     )?;
     Ok(MemberQrOutcome::Ready(artifact))
 }
@@ -226,7 +359,10 @@ pub async fn handle_callback_query<E: SqlExecutor, A: TelegramApi, I: IdGenerato
 
     let res = match action {
         CallbackAction::Join { plan_id } => handle_join(cq, ctx, &plan_id, &mut answered).await,
-        CallbackAction::Qr { plan_id } => handle_qr(cq, ctx, &plan_id, &mut answered).await,
+        CallbackAction::Qr { plan_id } => handle_qr(cq, ctx, &plan_id, None, &mut answered).await,
+        CallbackAction::QrMultiple { plan_id, mult } => {
+            handle_qr(cq, ctx, &plan_id, Some(mult), &mut answered).await
+        }
         CallbackAction::Paid { plan_id } => handle_paid(cq, ctx, &plan_id, &mut answered).await,
         CallbackAction::ConfirmClaim { claim_id } => {
             handle_review_claim(cq, ctx, &claim_id, ClaimAction::Confirm, &mut answered).await
@@ -247,6 +383,26 @@ pub async fn handle_callback_query<E: SqlExecutor, A: TelegramApi, I: IdGenerato
         CallbackAction::Nav { target } => handle_nav(cq, ctx, &target, &mut answered).await,
         CallbackAction::BillNow { plan_id } => {
             handle_billnow_callback(cq, ctx, &plan_id, &mut answered).await
+        }
+        CallbackAction::ConfirmClaimStep2 { .. }
+        | CallbackAction::ConfirmClaimCustom { .. }
+        | CallbackAction::CancelClaim { .. }
+        | CallbackAction::AttachProof { .. }
+        | CallbackAction::BulkConfirmStep2 { .. }
+        | CallbackAction::PendingClaims { .. }
+        | CallbackAction::History { .. }
+        | CallbackAction::RemindNow { .. }
+        | CallbackAction::BillNowConfirm { .. }
+        | CallbackAction::MemberAction { .. }
+        | CallbackAction::LeavePlan { .. } => {
+            answer_callback(
+                ctx,
+                &cq.id,
+                "Action not available yet.",
+                true,
+                &mut answered,
+            )
+            .await
         }
     };
 
@@ -322,8 +478,23 @@ async fn handle_qr<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     cq: &TelegramCallbackQuery,
     ctx: &BotContext<'_, E, A, I>,
     plan_id: &str,
+    multiplier: Option<u8>,
     answered: &mut bool,
 ) -> Result<(), BotError> {
+    if let Some(m) = multiplier
+        && !(2..=12).contains(&m)
+    {
+        answer_callback(
+            ctx,
+            &cq.id,
+            "This button is no longer valid.",
+            true,
+            answered,
+        )
+        .await?;
+        return Ok(());
+    }
+
     let Some(plan_record) = ctx.repo.get_plan(plan_id).await? else {
         answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await?;
         return Ok(());
@@ -366,12 +537,23 @@ async fn handle_qr<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         return Ok(());
     }
 
-    if plan_record.plan.status == PlanStatus::Archived && bal <= 0 {
+    if plan_record.plan.status == PlanStatus::Archived && (bal <= 0 || multiplier.is_some()) {
         answer_callback(ctx, &cq.id, "This plan is archived.", true, answered).await?;
         return Ok(());
     }
 
-    let artifact = match prepare_member_qr(ctx, &plan_record, bal, &user_id).await {
+    let payer_name = cq.from.display_name();
+    let artifact = match prepare_member_qr(
+        ctx,
+        &plan_record,
+        &members,
+        bal,
+        &user_id,
+        Some(payer_name.as_str()),
+        multiplier,
+    )
+    .await
+    {
         Ok(MemberQrOutcome::Ready(artifact)) => artifact,
         Ok(MemberQrOutcome::Message(message)) => {
             answer_callback(ctx, &cq.id, &message, true, answered).await?;
@@ -1297,34 +1479,48 @@ fn host_confirm_keyboard(claim_id: &str, plan_id: &str) -> InlineKeyboardMarkup 
     }
 }
 
-/// Builds a `<= 25`-byte ASCII PayNow reference string `"{short_plan}-{YYYYMM}"`.
-fn build_paynow_reference(plan_name: &str, today_sgt: CivilDate) -> String {
-    let cycle_compact = today_sgt.cycle_key().replace('-', "");
-    let max_prefix = MAX_PAYNOW_REF_LEN.saturating_sub(cycle_compact.len() + 1);
-    let mut short_plan: String = plan_name
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .take(max_prefix)
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    if short_plan.is_empty() {
-        short_plan.push_str("CENVY");
-    }
-    format!("{short_plan}-{cycle_compact}")
-}
+/// Builds a `<= 25`-byte ASCII PayNow reference string using only `[A-Za-z0-9-]`.
+///
+/// Format: `{PlanShort}-{MonYY}-{PayerShort}` when `payer_name` contains ASCII alphanumerics,
+/// or `{PlanShort}-{MonYY}` for host previews or non-ASCII payer names.
+pub fn build_paynow_reference(
+    plan_name: &str,
+    today_sgt: CivilDate,
+    payer_name: Option<&str>,
+) -> String {
+    let month_idx = usize::from(today_sgt.month().saturating_sub(1)).min(11);
+    let mon = MONTH_ABBREVS[month_idx];
+    let yy = today_sgt.year().rem_euclid(100);
+    let mon_yy = format!("{mon}{yy:02}");
 
-/// Builds a `<= 25`-byte ASCII PayNow reference string `"{short_plan}"` for editable-amount QRs.
-fn build_editable_paynow_reference(plan_name: &str) -> String {
-    let mut short_plan: String = plan_name
+    let payer_short: String = payer_name
+        .unwrap_or("")
         .chars()
         .filter(char::is_ascii_alphanumeric)
-        .take(MAX_PAYNOW_REF_LEN)
-        .map(|c| c.to_ascii_uppercase())
+        .take(MAX_PAYNOW_PAYER_LEN)
         .collect();
-    if short_plan.is_empty() {
-        short_plan.push_str("CENVY");
+
+    let suffix_len = if payer_short.is_empty() {
+        1 + mon_yy.len()
+    } else {
+        1 + mon_yy.len() + 1 + payer_short.len()
+    };
+    let max_plan_len = MAX_PAYNOW_REF_LEN.saturating_sub(suffix_len);
+
+    let mut plan_short: String = plan_name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(max_plan_len)
+        .collect();
+    if plan_short.is_empty() {
+        plan_short.push_str("CENVY");
     }
-    short_plan
+
+    if payer_short.is_empty() {
+        format!("{plan_short}-{mon_yy}")
+    } else {
+        format!("{plan_short}-{mon_yy}-{payer_short}")
+    }
 }
 
 async fn notify_member_dm_best_effort<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
@@ -1373,24 +1569,126 @@ async fn answer_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ledger_core::{Cadence, Plan, RoundingMode};
 
     #[test]
     fn paynow_reference_stays_within_25_ascii_bytes() {
         let date = CivilDate::new(2026, 4, 15).expect("valid date");
 
-        let standard = build_paynow_reference("Spotify Family", date);
-        assert_eq!(standard, "SPOTIFYFAMILY-202604");
+        let standard = build_paynow_reference("Spotify Family", date, Some("Alice"));
+        assert_eq!(standard, "SpotifyFamily-Apr26-Alice");
         assert!(standard.len() <= MAX_PAYNOW_REF_LEN);
         assert!(standard.is_ascii());
 
-        let long_name =
-            build_paynow_reference("Super Ultra Mega Family Streaming Bundle 2026", date);
-        assert!(long_name.len() <= MAX_PAYNOW_REF_LEN);
-        assert!(long_name.ends_with("-202604"));
-        assert!(long_name.is_ascii());
+        let host_only = build_paynow_reference("Spotify Family", date, None);
+        assert_eq!(host_only, "SpotifyFamily-Apr26");
+        assert!(host_only.len() <= MAX_PAYNOW_REF_LEN);
 
-        let non_ascii = build_paynow_reference("🎵家庭计划🎶", date);
-        assert_eq!(non_ascii, "CENVY-202604");
+        let long_name = build_paynow_reference(
+            "Super Ultra Mega Family Streaming Bundle 2026",
+            date,
+            Some("Bartholomew"),
+        );
+        assert_eq!(long_name, "SuperUltra-Apr26-Bartholo");
+        assert_eq!(long_name.len(), MAX_PAYNOW_REF_LEN);
+
+        let non_ascii = build_paynow_reference("🎵家庭计划🎶", date, Some("小明"));
+        assert_eq!(non_ascii, "CENVY-Apr26");
         assert!(non_ascii.len() <= MAX_PAYNOW_REF_LEN);
+    }
+
+    #[test]
+    fn build_member_qr_artifact_payload_locks_prebill_share_and_embeds_ref() {
+        let date = CivilDate::new(2026, 4, 1).expect("valid date");
+        let proxy = PayNowProxy::parse("+6591234567").expect("valid proxy");
+        let mut plan_record = PlanRecord {
+            plan: Plan {
+                id: "pln-1".to_string(),
+                chat_id: "-1001".to_string(),
+                name: "Spotify Family".to_string(),
+                host_user_id: "10".to_string(),
+                total_cents: 1500,
+                cadence: Cadence::Monthly,
+                anchor_day: 1,
+                rounding_mode: RoundingMode::HostSafeCeil,
+                host_participates: true,
+                split_seats: Some(3),
+                reminder_days: vec![3, 7, 10],
+                next_bill_date: date,
+                cycle_count: 0,
+                status: PlanStatus::Active,
+            },
+            chat_title: Some("Flatmates".to_string()),
+            paynow_proxy_type: paynow_qr::ProxyKind::Mobile,
+            paynow_proxy_mask: "+65 **** 4567".to_string(),
+        };
+
+        let locked = build_member_qr_artifact(
+            &plan_record,
+            &[],
+            &proxy,
+            0,
+            "20",
+            Some("Alice"),
+            date,
+            None,
+            None,
+        )
+        .expect("locked pre-bill artifact");
+        assert!(locked.payload.contains("03010"), "must set editable=0");
+        assert!(locked.payload.contains("54045.00"), "must lock 5.00");
+        assert!(
+            locked.payload.contains("62290125SpotifyFamily-Apr26-Alice"),
+            "payload missing ref TLV: {}",
+            locked.payload
+        );
+
+        let mult_2x = build_member_qr_artifact(
+            &plan_record,
+            &[],
+            &proxy,
+            0,
+            "20",
+            Some("Alice"),
+            date,
+            None,
+            Some(2),
+        )
+        .expect("locked 2x artifact");
+        assert!(mult_2x.payload.contains("03010"));
+        assert!(mult_2x.payload.contains("540510.00"));
+
+        // Host preview omits payer name from reference
+        let host = build_member_qr_artifact(
+            &plan_record,
+            &[],
+            &proxy,
+            0,
+            "10",
+            Some("HostName"),
+            date,
+            None,
+            None,
+        )
+        .expect("host locked preview");
+        assert!(host.payload.contains("03010"));
+        assert!(host.payload.contains("62230119SpotifyFamily-Apr26"));
+
+        // Fallback to editable=1 when split_seats is None and 0 billable members
+        plan_record.plan.split_seats = None;
+        let editable = build_member_qr_artifact(
+            &plan_record,
+            &[],
+            &proxy,
+            0,
+            "20",
+            Some("Alice"),
+            date,
+            None,
+            None,
+        )
+        .expect("editable fallback");
+        assert!(editable.payload.contains("03011"), "must set editable=1");
+        assert!(editable.payload.contains("SpotifyFamily-Apr26-Alice"));
     }
 }

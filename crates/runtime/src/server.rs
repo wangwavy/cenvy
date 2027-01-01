@@ -288,7 +288,8 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use telegram_bot::{
         AnswerCallbackQueryRequest, EditMessageTextRequest, SendDocumentRequest,
-        SendMessageRequest, SendPhotoRequest, TelegramApiError, TelegramChat, TelegramMessage,
+        SendMessageRequest, SendPhotoFileIdRequest, SendPhotoRequest, TelegramApiError,
+        TelegramChat, TelegramMessage,
     };
 
     use super::*;
@@ -312,6 +313,8 @@ mod tests {
                 caption: None,
                 photo: Vec::new(),
                 reply_to_message: None,
+                entities: Vec::new(),
+                users_shared: None,
             }
         }
     }
@@ -327,6 +330,13 @@ mod tests {
         async fn send_photo(
             &self,
             _req: SendPhotoRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(Self::fake_message(0))
+        }
+
+        async fn send_photo_file_id(
+            &self,
+            _req: SendPhotoFileIdRequest,
         ) -> Result<TelegramMessage, TelegramApiError> {
             Ok(Self::fake_message(0))
         }

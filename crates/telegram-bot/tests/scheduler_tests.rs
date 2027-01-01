@@ -13,8 +13,9 @@ use storage::{
 };
 use telegram_bot::{
     AnswerCallbackQueryRequest, BotContext, CallbackAction, EditMessageTextRequest, IdGenerator,
-    ScheduledTickOptions, SendDocumentRequest, SendMessageRequest, SendPhotoRequest, TelegramApi,
-    TelegramApiError, TelegramMessage, TickStats, encode_callback, run_scheduled_tick,
+    ScheduledTickOptions, SendDocumentRequest, SendMessageRequest, SendPhotoFileIdRequest,
+    SendPhotoRequest, TelegramApi, TelegramApiError, TelegramMessage, TickStats, encode_callback,
+    run_scheduled_tick,
 };
 
 const RAW_MOBILE: &str = "+6591234567";
@@ -171,6 +172,13 @@ impl TelegramApi for MockRawApi {
         _req: SendPhotoRequest,
     ) -> Result<TelegramMessage, TelegramApiError> {
         panic!("unexpected send_photo");
+    }
+
+    async fn send_photo_file_id(
+        &self,
+        _req: SendPhotoFileIdRequest,
+    ) -> Result<TelegramMessage, TelegramApiError> {
+        panic!("unexpected send_photo_file_id");
     }
 
     async fn send_document(

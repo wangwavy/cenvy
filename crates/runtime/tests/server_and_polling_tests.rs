@@ -14,7 +14,8 @@ use runtime::{
 use storage::{CenvyRepository, ProxyCipher, SqliteExecutor, run_migrations};
 use telegram_bot::{
     AnswerCallbackQueryRequest, EditMessageTextRequest, SendDocumentRequest, SendMessageRequest,
-    SendPhotoRequest, TelegramApi, TelegramApiError, TelegramChat, TelegramMessage,
+    SendPhotoFileIdRequest, SendPhotoRequest, TelegramApi, TelegramApiError, TelegramChat,
+    TelegramMessage,
 };
 
 const TEST_WEBHOOK_SECRET: &str = "super_secret_webhook_token_12345";
@@ -61,6 +62,8 @@ impl MockTelegramApi {
             caption: None,
             photo: Vec::new(),
             reply_to_message: None,
+            entities: Vec::new(),
+            users_shared: None,
         }
     }
 }
@@ -98,6 +101,14 @@ impl TelegramApi for MockTelegramApi {
             .as_deref()
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
+        Ok(Self::fake_message(chat_id))
+    }
+
+    async fn send_photo_file_id(
+        &self,
+        req: SendPhotoFileIdRequest,
+    ) -> Result<TelegramMessage, TelegramApiError> {
+        let chat_id = req.chat_id.parse::<i64>().unwrap_or(0);
         Ok(Self::fake_message(chat_id))
     }
 
@@ -582,6 +593,12 @@ async fn run_polling_loop_cancels_promptly_during_hanging_delete_webhook() {
         ) -> Result<TelegramMessage, TelegramApiError> {
             Ok(MockTelegramApi::fake_message(0))
         }
+        async fn send_photo_file_id(
+            &self,
+            _req: SendPhotoFileIdRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(MockTelegramApi::fake_message(0))
+        }
         async fn send_document(
             &self,
             _req: SendDocumentRequest,
@@ -665,6 +682,12 @@ async fn run_polling_loop_cancels_promptly_during_idle_get_updates() {
         async fn send_photo(
             &self,
             _req: SendPhotoRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(MockTelegramApi::fake_message(0))
+        }
+        async fn send_photo_file_id(
+            &self,
+            _req: SendPhotoFileIdRequest,
         ) -> Result<TelegramMessage, TelegramApiError> {
             Ok(MockTelegramApi::fake_message(0))
         }
@@ -765,6 +788,12 @@ async fn run_polling_loop_cancels_idle_poll_but_finishes_in_flight_update_handle
         async fn send_photo(
             &self,
             _req: SendPhotoRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(MockTelegramApi::fake_message(0))
+        }
+        async fn send_photo_file_id(
+            &self,
+            _req: SendPhotoFileIdRequest,
         ) -> Result<TelegramMessage, TelegramApiError> {
             Ok(MockTelegramApi::fake_message(0))
         }
@@ -883,6 +912,12 @@ async fn run_polling_loop_bounds_stuck_cron_shutdown() {
         async fn send_photo(
             &self,
             _req: SendPhotoRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(MockTelegramApi::fake_message(0))
+        }
+        async fn send_photo_file_id(
+            &self,
+            _req: SendPhotoFileIdRequest,
         ) -> Result<TelegramMessage, TelegramApiError> {
             Ok(MockTelegramApi::fake_message(0))
         }

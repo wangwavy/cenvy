@@ -12,10 +12,10 @@ use storage::{
 use telegram_bot::{
     AnswerCallbackQueryRequest, BotContext, CallbackAction, CopyTextButton, EditMessageTextRequest,
     EphemeralMessageParameters, ForceReply, IdGenerator, ReplyMarkup, SendDocumentRequest,
-    SendMessageRequest, SendPhotoRequest, TelegramApi, TelegramApiError, TelegramCallbackQuery,
-    TelegramChat, TelegramMessage, TelegramUser, decode_callback, encode_callback,
-    handle_callback_query, handle_command, handle_edit_callback, handle_setup_callback,
-    handle_setup_text_reply, parse_command, setup_session_key,
+    SendMessageRequest, SendPhotoFileIdRequest, SendPhotoRequest, TelegramApi, TelegramApiError,
+    TelegramCallbackQuery, TelegramChat, TelegramMessage, TelegramUser, decode_callback,
+    encode_callback, handle_callback_query, handle_command, handle_edit_callback,
+    handle_setup_callback, handle_setup_text_reply, parse_command, setup_session_key,
 };
 
 struct SeqIdGen {
@@ -90,6 +90,8 @@ impl MockTelegramApi {
             caption: None,
             photo: Vec::new(),
             reply_to_message: None,
+            entities: Vec::new(),
+            users_shared: None,
         }
     }
 
@@ -148,6 +150,8 @@ impl MockTelegramApi {
             caption: None,
             photo: Vec::new(),
             reply_to_message: None,
+            entities: Vec::new(),
+            users_shared: None,
         }
     }
 }
@@ -196,6 +200,14 @@ impl TelegramApi for MockTelegramApi {
         let cap = req.caption.clone();
         self.sent_photos.lock().expect("lock").push(req);
         Ok(self.fake_msg(chat_id, cap))
+    }
+
+    async fn send_photo_file_id(
+        &self,
+        req: SendPhotoFileIdRequest,
+    ) -> Result<TelegramMessage, TelegramApiError> {
+        let chat_id = req.chat_id.parse::<i64>().unwrap_or(0);
+        Ok(self.fake_msg(chat_id, req.caption))
     }
 
     async fn send_document(
@@ -297,6 +309,8 @@ fn dm_msg(message_id: i64, from: TelegramUser, text: &str) -> TelegramMessage {
         caption: None,
         photo: Vec::new(),
         reply_to_message: None,
+        entities: Vec::new(),
+        users_shared: None,
     }
 }
 
@@ -321,6 +335,8 @@ fn group_msg(
         caption: None,
         photo: Vec::new(),
         reply_to_message: reply_to.map(Box::new),
+        entities: Vec::new(),
+        users_shared: None,
     }
 }
 
@@ -352,6 +368,8 @@ fn callback_query(
             caption: None,
             photo: Vec::new(),
             reply_to_message: None,
+            entities: Vec::new(),
+            users_shared: None,
         }),
         data: Some(encode_callback(action).expect("encode callback")),
     }
@@ -490,7 +508,7 @@ async fn start_in_dm_enables_dm_with_pdpa_notice_and_qr_deep_link_delivers_png()
         assert!(cap.contains("S$7.00"), "caption missing amount: {cap}");
         assert!(cap.contains("+65 **** 4567"), "caption missing mask: {cap}");
         assert!(
-            cap.contains("SPOTIFYFAMILY-202604"),
+            cap.contains("SpotifyFamily-Apr26-Alice"),
             "caption missing ref: {cap}"
         );
         assert!(!cap.contains(raw_mobile), "raw phone leaked in caption!");
@@ -505,7 +523,7 @@ async fn start_in_dm_enables_dm_with_pdpa_notice_and_qr_deep_link_delivers_png()
         );
     }
 
-    // Bob owes S$0.00 -> /start qr_pln-qr1 still sends an editable-amount PayNow QR photo (no I Paid button).
+    // Bob owes S$0.00 -> /start qr_pln-qr1 sends locked 1-cycle share QR (S$10.50) with 2×/3× top-up buttons (no I Paid).
     handle_command(&ctx, &dm_msg(4, bob, "/start qr_pln-qr1"))
         .await
         .expect("start qr bob");
@@ -515,14 +533,23 @@ async fn start_in_dm_enables_dm_with_pdpa_notice_and_qr_deep_link_delivers_png()
         assert_eq!(photos[1].chat_id.as_deref(), Some("202"));
         assert!(photos[1].photo_png.starts_with(b"\x89PNG\r\n\x1a\n"));
         let cap = photos[1].caption.as_deref().unwrap_or("");
-        assert!(cap.contains("Balance: <b>S$0.00</b>"), "caption: {cap}");
-        assert!(cap.contains("(editable amount)"), "caption: {cap}");
+        assert!(
+            cap.contains("Share: <b>S$10.50</b> (locked)"),
+            "caption: {cap}"
+        );
         assert!(cap.contains("+65 **** 4567"), "caption: {cap}");
+        assert!(cap.contains("SpotifyFamily-Apr26-Bob"), "caption: {cap}");
         assert!(!cap.contains(raw_mobile), "raw phone leaked in caption!");
-        assert_eq!(photos[1].reply_markup, None);
+        let Some(ReplyMarkup::InlineKeyboard(kb)) = &photos[1].reply_markup else {
+            panic!("expected 2x/3x top-up keyboard on pre-bill QR");
+        };
+        let btns: Vec<_> = kb.inline_keyboard.iter().flatten().collect();
+        assert!(!btns.iter().any(|b| b.text.contains("I Paid")));
+        assert!(btns.iter().any(|b| b.text == "2× (S$21.00)"));
+        assert!(btns.iter().any(|b| b.text == "3× (S$31.50)"));
     }
 
-    // Host (999) can also use /start qr_pln-qr1 to get a Host Preview QR even without being in plan_members.
+    // Host (999) can also use /start qr_pln-qr1 to get a locked Host Preview QR even without being in plan_members.
     let host = user(999, "Host", Some("host"));
     handle_command(&ctx, &dm_msg(5, host, "/start qr_pln-qr1"))
         .await
@@ -531,8 +558,14 @@ async fn start_in_dm_enables_dm_with_pdpa_notice_and_qr_deep_link_delivers_png()
         let photos = api.sent_photos.lock().expect("lock");
         assert_eq!(photos.len(), 3);
         let cap = photos[2].caption.as_deref().unwrap_or("");
-        assert!(cap.contains("Host Preview QR"), "caption: {cap}");
-        assert!(cap.contains("(editable amount)"), "caption: {cap}");
+        assert!(
+            cap.contains("Host Preview (<b>S$10.50</b>/person)"),
+            "caption: {cap}"
+        );
+        assert!(
+            cap.contains("Ref: <code>SpotifyFamily-Apr26</code>"),
+            "caption: {cap}"
+        );
         assert_eq!(photos[2].reply_markup, None);
     }
 }
