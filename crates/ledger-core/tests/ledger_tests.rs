@@ -583,3 +583,68 @@ fn end_to_end_cycle_debit_and_claim_confirmation_updates_balances() {
         BTreeMap::from([("alice".to_owned(), -100), ("bob".to_owned(), 500)])
     );
 }
+
+#[test]
+fn build_cycle_debits_skips_zero_cent_shares_under_fair_rotation_and_feeds_balances() {
+    let plan = sample_plan(true, RoundingMode::FairRotation, 2);
+    let members = vec![
+        member("host-1", MemberStatus::Active),
+        member("alice", MemberStatus::Active),
+        member("bob", MemberStatus::Active),
+    ];
+    let req = CycleDebitRequest {
+        plan: &plan,
+        members: &members,
+        cycle_id: "cyc-subcent",
+        cycle_key: "2027-03",
+        cycle_index: 0,
+        created_at: "2027-03-01T00:00:00Z",
+    };
+
+    // 2 cents across 3 slots (host-1, alice, bob) at cycle_index=0:
+    // host-1 gets 1, alice gets 1, bob gets 0 (skipped).
+    let debits = build_cycle_debits(&req, |uid| format!("debit-{uid}")).expect("debits");
+    assert_eq!(debits.len(), 1);
+    assert_eq!(debits[0].member_user_id, "alice");
+    assert_eq!(debits[0].amount_cents, 1);
+    assert!(debits.iter().all(|entry| entry.amount_cents > 0));
+
+    let balances = compute_member_balances(&debits).expect("zero-cent shares skipped cleanly");
+    assert_eq!(balances, BTreeMap::from([("alice".to_owned(), 1)]));
+}
+
+#[test]
+fn build_cycle_debits_ignores_foreign_plan_members() {
+    let plan = sample_plan(false, RoundingMode::HostSafeCeil, 1000);
+    let members = vec![
+        PlanMember {
+            plan_id: "plan-2".to_owned(),
+            user_id: "alice".to_owned(),
+            status: MemberStatus::Paused,
+            snoozed_until_sgt: None,
+        },
+        PlanMember {
+            plan_id: "plan-2".to_owned(),
+            user_id: "foreign-active".to_owned(),
+            status: MemberStatus::Active,
+            snoozed_until_sgt: None,
+        },
+        member("alice", MemberStatus::Active),
+        member("bob", MemberStatus::Active),
+    ];
+    let req = CycleDebitRequest {
+        plan: &plan,
+        members: &members,
+        cycle_id: "cyc-mixed",
+        cycle_key: "2027-04",
+        cycle_index: 0,
+        created_at: "2027-04-01T00:00:00Z",
+    };
+
+    let debits = build_cycle_debits(&req, |uid| format!("debit-{uid}")).expect("debits");
+    let amounts: Vec<(&str, i64)> = debits
+        .iter()
+        .map(|entry| (entry.member_user_id.as_str(), entry.amount_cents))
+        .collect();
+    assert_eq!(amounts, vec![("alice", 500), ("bob", 500)]);
+}

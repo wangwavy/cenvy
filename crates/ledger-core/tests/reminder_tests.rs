@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ledger_core::{
-    Cadence, CivilDate, ClaimStatus, CycleRef, MemberStatus, PaymentClaim, Plan, PlanMember,
-    PlanStatus, ReminderAction, ReminderEvalInput, ReminderTone, RoundingMode, evaluate_reminders,
+    Cadence, CivilDate, ClaimStatus, CycleDebitRequest, CycleRef, LedgerEntry, LedgerEntryKind,
+    MemberStatus, PaymentClaim, Plan, PlanMember, PlanStatus, ReminderAction, ReminderEvalInput,
+    ReminderTone, RoundingMode, advance_cycle_date, build_cycle_debits, compute_member_balances,
+    evaluate_reminders,
 };
 
 fn date(year: u16, month: u8, day: u8) -> CivilDate {
@@ -439,4 +441,139 @@ fn evaluate_reminders_deduplicates_and_sorts_deterministically_by_member_user_id
         .map(|action| action.member_user_id.as_str())
         .collect();
     assert_eq!(member_ids, vec!["alice", "bob", "zoe"]);
+}
+
+#[test]
+fn evaluate_reminders_ignores_foreign_plan_members_and_snoozes() {
+    let plan = sample_plan(PlanStatus::Active, vec![3, 7, 14]);
+    let members = vec![
+        PlanMember {
+            plan_id: "plan-other".to_owned(),
+            user_id: "alice".to_owned(),
+            status: MemberStatus::Removed,
+            snoozed_until_sgt: Some(date(2027, 1, 20)),
+        },
+        PlanMember {
+            plan_id: "plan-other".to_owned(),
+            user_id: "foreign-only".to_owned(),
+            status: MemberStatus::Active,
+            snoozed_until_sgt: None,
+        },
+        member("alice", MemberStatus::Active, None),
+        member("bob", MemberStatus::Active, Some(date(2027, 1, 10))),
+    ];
+    let balances = BTreeMap::from([
+        ("alice".to_owned(), 1000),
+        ("bob".to_owned(), 1000),
+        ("foreign-only".to_owned(), 500),
+    ]);
+    let sent_offsets = BTreeSet::new();
+
+    let actions = evaluate_reminders(&ReminderEvalInput {
+        plan: &plan,
+        latest_cycle: cycle(date(2027, 1, 1)),
+        members: &members,
+        balances: &balances,
+        pending_claims: &[],
+        sent_offsets: &sent_offsets,
+        today_sgt: date(2027, 1, 4),
+    });
+
+    assert_eq!(
+        actions,
+        vec![ReminderAction {
+            plan_id: "plan-1".to_owned(),
+            cycle_id: "cycle-2027-01".to_owned(),
+            member_user_id: "alice".to_owned(),
+            offset_days: 3,
+            tone: ReminderTone::Gentle,
+            amount_owed_cents: 1000,
+        }]
+    );
+}
+
+#[test]
+fn six_cycle_pay_ahead_prepay_absorbs_six_debits_then_reminds_on_seventh() {
+    let mut plan = sample_plan(PlanStatus::Active, vec![1, 3, 7]);
+    plan.total_cents = 700;
+    let members = vec![
+        member("host-1", MemberStatus::Active, None),
+        member("alice", MemberStatus::Active, None),
+    ];
+
+    let mut entries = vec![LedgerEntry {
+        id: "prepay-1".to_owned(),
+        plan_id: plan.id.clone(),
+        cycle_id: None,
+        member_user_id: "alice".to_owned(),
+        kind: LedgerEntryKind::CreditPrepay,
+        amount_cents: 2100, // S$21.00 = 6 * 350 cents
+        note: Some("6-month prepay".to_owned()),
+        actor_user_id: "host-1".to_owned(),
+        created_at: "2027-01-01T00:00:00Z".to_owned(),
+    }];
+
+    let sent_offsets = BTreeSet::new();
+    let mut due_date = date(2027, 1, 1);
+
+    for cycle_num in 1..=7u64 {
+        let cycle_id = format!("cycle-{cycle_num}");
+        let cycle_key = format!("2027-{cycle_num:02}");
+        let debits = build_cycle_debits(
+            &CycleDebitRequest {
+                plan: &plan,
+                members: &members,
+                cycle_id: &cycle_id,
+                cycle_key: &cycle_key,
+                cycle_index: cycle_num - 1,
+                created_at: "2027-01-01T00:00:00Z",
+            },
+            |uid| format!("debit-{cycle_num}-{uid}"),
+        )
+        .expect("cycle debits should build");
+        assert_eq!(debits.len(), 1);
+        assert_eq!(debits[0].amount_cents, 350);
+
+        entries.extend(debits);
+        let balances = compute_member_balances(&entries).expect("balances should compute");
+
+        let today_sgt = CivilDate::new(due_date.year(), due_date.month(), due_date.day() + 3)
+            .expect("valid date");
+        let actions = evaluate_reminders(&ReminderEvalInput {
+            plan: &plan,
+            latest_cycle: CycleRef {
+                id: &cycle_id,
+                cycle_key: &cycle_key,
+                due_date,
+            },
+            members: &members,
+            balances: &balances,
+            pending_claims: &[],
+            sent_offsets: &sent_offsets,
+            today_sgt,
+        });
+
+        if cycle_num <= 6 {
+            assert!(
+                actions.is_empty(),
+                "expected no reminder on cycle {cycle_num}, balance={:?}",
+                balances.get("alice")
+            );
+        } else {
+            assert_eq!(
+                actions,
+                vec![ReminderAction {
+                    plan_id: "plan-1".to_owned(),
+                    cycle_id: "cycle-7".to_owned(),
+                    member_user_id: "alice".to_owned(),
+                    offset_days: 3,
+                    tone: ReminderTone::Gentle,
+                    amount_owed_cents: 350,
+                }]
+            );
+        }
+
+        due_date = advance_cycle_date(plan.anchor_day, due_date, plan.cadence)
+            .expect("valid next cycle date");
+    }
 }

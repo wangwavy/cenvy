@@ -72,7 +72,11 @@ pub fn evaluate_reminders(input: &ReminderEvalInput<'_>) -> Vec<ReminderAction> 
         .collect();
 
     let mut members_by_id: BTreeMap<&str, &PlanMember> = BTreeMap::new();
-    for member in input.members {
+    for member in input
+        .members
+        .iter()
+        .filter(|member| member.plan_id == input.plan.id)
+    {
         members_by_id
             .entry(member.user_id.as_str())
             .or_insert(member);

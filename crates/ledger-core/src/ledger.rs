@@ -35,6 +35,7 @@ pub struct ClaimTransition {
 /// Computes deterministic per-member net balances from an append-only ledger journal.
 ///
 /// Positive balances indicate arrears owed by the member; negative balances indicate credit.
+/// Callers are expected to pass ledger entries scoped to a single plan.
 pub fn compute_member_balances(
     entries: &[LedgerEntry],
 ) -> Result<BTreeMap<String, i64>, LedgerError> {
@@ -69,7 +70,11 @@ pub fn compute_member_balances(
             }
         };
 
-        balances.insert(entry.member_user_id.clone(), updated);
+        if let Some(slot) = balances.get_mut(&entry.member_user_id) {
+            *slot = updated;
+        } else {
+            balances.insert(entry.member_user_id.clone(), updated);
+        }
     }
 
     Ok(balances)
@@ -84,7 +89,9 @@ pub fn build_cycle_debits(
         .members
         .iter()
         .filter(|member| {
-            member.status == MemberStatus::Active && member.user_id != req.plan.host_user_id
+            member.plan_id == req.plan.id
+                && member.status == MemberStatus::Active
+                && member.user_id != req.plan.host_user_id
         })
         .map(|member| member.user_id.as_str())
         .collect();
@@ -99,6 +106,9 @@ pub fn build_cycle_debits(
 
     let mut debits = Vec::with_capacity(split.shares.len());
     for (user_id, share) in split.shares {
+        if share == 0 {
+            continue;
+        }
         let amount_cents = i64::try_from(share).map_err(|_| LedgerError::ArithmeticOverflow)?;
         debits.push(LedgerEntry {
             id: id_factory(&user_id),
@@ -117,6 +127,8 @@ pub fn build_cycle_debits(
 }
 
 /// Validates that a new payment claim has a positive `i64`-representable amount and no pending duplicate.
+///
+/// Callers are expected to pass existing claims scoped to a single plan.
 pub fn validate_new_claim(
     existing_claims: &[PaymentClaim],
     member_user_id: &str,
