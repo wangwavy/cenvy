@@ -1112,3 +1112,158 @@ async fn status_editplan_snooze_export_forget_and_cancel_workflows() {
     // Final check: raw mobile number NEVER leaked anywhere!
     assert!(!api.all_outbound_text().contains(raw_mobile));
 }
+
+#[tokio::test]
+async fn archived_plan_rejects_stale_edit_callbacks_and_price_replies() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let chat_id = -101001;
+    let host = user(800, "Host", Some("host800"));
+    let proxy = PayNowProxy::parse("93456789").expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-arch1".to_string(),
+        chat_id: chat_id.to_string(),
+        name: "Disney+".to_string(),
+        host_user_id: "800".to_string(),
+        proxy,
+        total_cents: 2000,
+        cadence: Cadence::Monthly,
+        anchor_day: 12,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        reminder_days: vec![3, 7, 10],
+        next_bill_date: CivilDate::new(2026, 4, 12).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create plan");
+
+    // 1. Host opens a price edit session before archiving the plan.
+    let open_price_q = callback_query(
+        "cb-open-price",
+        host.clone(),
+        chat_id,
+        120,
+        &CallbackAction::Edit {
+            plan_id: "pln-arch1".to_string(),
+            field: "price".to_string(),
+        },
+    );
+    handle_edit_callback(&ctx, &open_price_q, "pln-arch1", "price")
+        .await
+        .expect("open price session");
+    let sess_key = setup_session_key(chat_id, host.id);
+    assert!(
+        repo.get_setup_session(&sess_key, NOW_ISO)
+            .await
+            .expect("session")
+            .is_some()
+    );
+
+    // 2. Host archives the plan.
+    let archive_q = callback_query(
+        "cb-arch",
+        host.clone(),
+        chat_id,
+        120,
+        &CallbackAction::Edit {
+            plan_id: "pln-arch1".to_string(),
+            field: "archive".to_string(),
+        },
+    );
+    handle_edit_callback(&ctx, &archive_q, "pln-arch1", "archive")
+        .await
+        .expect("archive plan");
+
+    // 3. Stale reply to earlier price ForceReply must be rejected and clear the session.
+    assert!(
+        handle_setup_text_reply(&ctx, &group_msg(chat_id, 50, host.clone(), "99.99", None))
+            .await
+            .expect("stale price reply")
+    );
+    assert!(
+        repo.get_setup_session(&sess_key, NOW_ISO)
+            .await
+            .expect("session cleared")
+            .is_none()
+    );
+    let after_reply = repo
+        .get_plan("pln-arch1")
+        .await
+        .expect("get")
+        .expect("plan");
+    assert_eq!(after_reply.plan.status, PlanStatus::Archived);
+    assert_eq!(after_reply.plan.total_cents, 2000);
+    let last_msg = api
+        .sent_messages
+        .lock()
+        .expect("lock")
+        .last()
+        .expect("msg")
+        .text
+        .clone();
+    assert!(
+        last_msg.to_lowercase().contains("archived"),
+        "expected archived rejection message, got: {last_msg}"
+    );
+
+    // 4. Stale resume/pause/price/archive callbacks must all alert & leave plan Archived.
+    for field in ["resume", "pause", "price", "archive"] {
+        let stale_q = callback_query(
+            &format!("cb-stale-{field}"),
+            host.clone(),
+            chat_id,
+            120,
+            &CallbackAction::Edit {
+                plan_id: "pln-arch1".to_string(),
+                field: field.to_string(),
+            },
+        );
+        handle_edit_callback(&ctx, &stale_q, "pln-arch1", field)
+            .await
+            .expect("stale callback");
+
+        let last_cb = api
+            .answered_callbacks
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("answered callback")
+            .clone();
+        assert_eq!(last_cb.show_alert, Some(true));
+        assert!(
+            last_cb
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("archived"),
+            "expected archived alert for `{field}`, got: {:?}",
+            last_cb.text
+        );
+    }
+
+    let final_plan = repo
+        .get_plan("pln-arch1")
+        .await
+        .expect("get")
+        .expect("plan");
+    assert_eq!(final_plan.plan.status, PlanStatus::Archived);
+    assert_eq!(final_plan.plan.total_cents, 2000);
+    assert!(
+        repo.get_setup_session(&sess_key, NOW_ISO)
+            .await
+            .expect("no new session")
+            .is_none()
+    );
+}

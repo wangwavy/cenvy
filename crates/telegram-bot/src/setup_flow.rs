@@ -368,20 +368,6 @@ async fn handle_editplan_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerato
     let edit_session: EditPlanSession = serde_json::from_str(state_json)?;
     let chat_id_str = msg.chat.id.to_string();
 
-    let Some(cents) = parse_sgd_to_cents(text) else {
-        ctx.api
-            .send_message(SendMessageRequest {
-                chat_id: Some(chat_id_str),
-                text: "Invalid SGD amount. Reply with a positive amount like <code>25.98</code> (or /cancel).".to_string(),
-                parse_mode: Some("HTML"),
-                reply_to_message_id: Some(msg.message_id),
-                reply_markup: Some(force_reply()),
-                ephemeral: None,
-            })
-            .await?;
-        return Ok(true);
-    };
-
     let Some(plan_record) = ctx.repo.get_plan(&edit_session.plan_id).await? else {
         ctx.repo.delete_setup_session(session_key).await?;
         ctx.api
@@ -413,6 +399,38 @@ async fn handle_editplan_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerato
             .await?;
         return Ok(true);
     }
+
+    if plan_record.plan.status == PlanStatus::Archived {
+        ctx.repo.delete_setup_session(session_key).await?;
+        ctx.api
+            .send_message(SendMessageRequest {
+                chat_id: Some(chat_id_str),
+                text: format!(
+                    "Plan <b>{}</b> is archived and cannot be edited.",
+                    escape_html(&plan_record.plan.name)
+                ),
+                parse_mode: Some("HTML"),
+                reply_to_message_id: Some(msg.message_id),
+                reply_markup: None,
+                ephemeral: None,
+            })
+            .await?;
+        return Ok(true);
+    }
+
+    let Some(cents) = parse_sgd_to_cents(text) else {
+        ctx.api
+            .send_message(SendMessageRequest {
+                chat_id: Some(chat_id_str),
+                text: "Invalid SGD amount. Reply with a positive amount like <code>25.98</code> (or /cancel).".to_string(),
+                parse_mode: Some("HTML"),
+                reply_to_message_id: Some(msg.message_id),
+                reply_markup: Some(force_reply()),
+                ephemeral: None,
+            })
+            .await?;
+        return Ok(true);
+    };
 
     ctx.repo
         .update_plan(
@@ -702,6 +720,17 @@ pub async fn handle_edit_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator
             true,
         )
         .await?;
+        return Ok(());
+    }
+
+    if plan_record.plan.status == PlanStatus::Archived {
+        let sess_key = setup_session_key(chat_id, query.from.id);
+        if let Some(sess) = ctx.repo.get_setup_session(&sess_key, ctx.now_iso).await?
+            && sess.flow == FLOW_EDITPLAN
+        {
+            ctx.repo.delete_setup_session(&sess_key).await?;
+        }
+        answer_callback(ctx, &query.id, "Archived plans cannot be edited.", true).await?;
         return Ok(());
     }
 
