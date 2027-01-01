@@ -2,7 +2,7 @@
 
 > PayNow is a registered trademark of The Association of Banks in Singapore (ABS). Cenvy is an independent clean-room project, not affiliated with or endorsed by ABS or any bank.
 
-A fast, clean-room **Rust** Telegram bot for friends in Singapore who share recurring subscriptions (like Spotify Family, Netflix, or iCloud). Cenvy bills each member on schedule, delivers a private locked-amount **PayNow QR** inside the group, sends polite automated reminders until settled, and maintains an integer-cent running ledger with pay-ahead credit and arrears carry-over.
+A fast, clean-room **Rust** Telegram bot (`@CenvyBot`) for friends in Singapore who share recurring subscriptions (like Spotify Family, Netflix, or iCloud). Cenvy bills each member on schedule, delivers a private locked-amount **PayNow QR** inside the group, sends polite automated reminders until settled, and maintains an integer-cent running ledger with pay-ahead credit and arrears carry-over.
 
 ## Workspace Sub-Projects
 
@@ -12,13 +12,40 @@ A fast, clean-room **Rust** Telegram bot for friends in Singapore who share recu
 | 2 | `crates/ledger-core` | Zero-I/O SGT calendar math, integer-cent splitting, pay-ahead/arrears ledger, claim transitions, escalating reminders, AI receipt verifier | Complete (39/39 tests) |
 | 3 | `crates/storage` | SQLite / Cloudflare D1 repository, AES-256-GCM proxy encryption, idempotent outbox, PDPA `/export` & `/forget` | Complete (28/28 tests) |
 | 4 | `crates/telegram-bot` | Telegram Bot API 10.5 client, Privacy-Mode-ON setup, ephemeral PayNow QR photos, 2-step settlement, outbox scheduler, AI receipt seam | Complete (49/49 tests) |
-| 5 | `crates/runtime` | Dual-target runtime: $0/mo Cloudflare Workers WASM + portable native Axum/SQLite single binary | Planned |
+| 5 | `crates/runtime` | Dual-target runtime (`--no-default-features` WASM/Workers core + portable native Axum/SQLite binary, local `poll` mode, `cenvy` CLI, `wrangler.toml`, `Dockerfile`) | Complete (28/28 tests) |
+
+## Quick Start (Run `@CenvyBot` Locally)
+
+1. Generate your local encryption key and webhook secret:
+   ```bash
+   cargo run --release -p runtime --bin cenvy -- keygen
+   ```
+2. Copy `.env.example` to `.env` (gitignored) and paste your `TELEGRAM_BOT_TOKEN` + generated `PROXY_ENCRYPTION_KEY_B64`.
+3. Register the 10 Telegram bot commands:
+   ```bash
+   cargo run --release -p runtime --bin cenvy -- set-commands
+   ```
+4. Start local long-polling mode (no HTTPS domain or ngrok needed):
+   ```bash
+   cargo run --release -p runtime --bin cenvy -- poll
+   ```
+5. Or run the HTTP webhook server (`GET /health`, `POST /webhook`) + 15-minute scheduler:
+   ```bash
+   cargo run --release -p runtime --bin cenvy -- set-webhook https://your-domain.example/webhook
+   cargo run --release -p runtime --bin cenvy -- serve
+   ```
+6. Optional — generate 4 PayNow QR test PNGs for manual verification on DBS digibank, DBS PayLah!, OCBC Digital, and UOB TMRW:
+   ```bash
+   cargo run --release -p runtime --bin cenvy -- generate-test-qrs --mobile +6591234567
+   ```
 
 ## Running Tests
 
 ```bash
 cargo test --workspace
-cargo test --workspace --release -- --nocapture
+cargo test --workspace --release
+cargo test -p telegram-bot --no-default-features
+cargo test -p runtime --no-default-features
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
 ```
