@@ -1,0 +1,299 @@
+#![cfg(feature = "sqlite")]
+
+use std::collections::BTreeSet;
+use storage::{
+    INITIAL_MIGRATION_STATEMENTS, SqlExecutor, SqlRow, SqlStatement, SqlValue, SqliteExecutor,
+    StorageError, run_migrations,
+};
+
+#[tokio::test]
+async fn run_migrations_is_idempotent_and_creates_all_tables_and_indexes() {
+    let exec = SqliteExecutor::open_in_memory().expect("open in-memory sqlite");
+
+    run_migrations(&exec)
+        .await
+        .expect("first migration run should succeed");
+    run_migrations(&exec)
+        .await
+        .expect("second migration run must be idempotent");
+
+    let table_rows = exec
+        .query_all(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            &[],
+        )
+        .await
+        .expect("query tables");
+
+    let tables: BTreeSet<String> = table_rows
+        .iter()
+        .map(|row| row.get_str(0).expect("table name").to_owned())
+        .collect();
+
+    let expected_tables: BTreeSet<String> = [
+        "users",
+        "plans",
+        "plan_members",
+        "billing_cycles",
+        "ledger_entries",
+        "payment_claims",
+        "reminder_logs",
+        "outbox_messages",
+        "setup_sessions",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+
+    assert_eq!(tables, expected_tables);
+
+    let index_rows = exec
+        .query_all(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'",
+            &[],
+        )
+        .await
+        .expect("query indexes");
+
+    let indexes: BTreeSet<String> = index_rows
+        .iter()
+        .map(|row| row.get_str(0).expect("index name").to_owned())
+        .collect();
+
+    for expected_idx in [
+        "idx_claims_one_pending",
+        "idx_plans_chat_status",
+        "idx_plans_due",
+        "idx_ledger_plan",
+        "idx_outbox_due",
+    ] {
+        assert!(
+            indexes.contains(expected_idx),
+            "missing expected index {expected_idx}, got {indexes:?}"
+        );
+    }
+}
+
+#[test]
+fn sql_file_matches_initial_migration_statements() {
+    let sql_file = include_str!("../migrations/0001_initial.sql");
+    let file_statements: Vec<String> = sql_file
+        .split(';')
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let const_statements: Vec<String> = INITIAL_MIGRATION_STATEMENTS
+        .iter()
+        .map(|s| {
+            s.trim()
+                .trim_end_matches(';')
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+
+    assert_eq!(file_statements, const_statements);
+}
+
+#[tokio::test]
+async fn batch_rolls_back_atomically_on_unique_violation() {
+    let exec = SqliteExecutor::open_in_memory().expect("open in-memory sqlite");
+    run_migrations(&exec).await.expect("migrations");
+
+    let insert_sql = "INSERT INTO users (telegram_user_id, display_name, username, dm_enabled, privacy_accepted_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+    exec.execute(
+        insert_sql,
+        &[
+            SqlValue::Text("u1".into()),
+            SqlValue::Text("Alice".into()),
+            SqlValue::Null,
+            SqlValue::Int(0),
+            SqlValue::Null,
+            SqlValue::Text("2026-01-01T00:00:00Z".into()),
+            SqlValue::Text("2026-01-01T00:00:00Z".into()),
+        ],
+    )
+    .await
+    .expect("seed u1");
+
+    let batch_err = exec
+        .batch(&[
+            SqlStatement::new(
+                insert_sql,
+                vec![
+                    SqlValue::Text("u2".into()),
+                    SqlValue::Text("Bob".into()),
+                    SqlValue::Text("bob".into()),
+                    SqlValue::Int(1),
+                    SqlValue::Text("2026-01-01T00:00:00Z".into()),
+                    SqlValue::Text("2026-01-01T00:00:00Z".into()),
+                    SqlValue::Text("2026-01-01T00:00:00Z".into()),
+                ],
+            ),
+            SqlStatement::new(
+                insert_sql,
+                vec![
+                    SqlValue::Text("u1".into()),
+                    SqlValue::Text("Duplicate Alice".into()),
+                    SqlValue::Null,
+                    SqlValue::Int(0),
+                    SqlValue::Null,
+                    SqlValue::Text("2026-01-01T00:00:00Z".into()),
+                    SqlValue::Text("2026-01-01T00:00:00Z".into()),
+                ],
+            ),
+        ])
+        .await
+        .expect_err("duplicate primary key in batch must fail");
+
+    assert_eq!(batch_err, StorageError::UniqueViolation);
+
+    let u2 = exec
+        .query_one(
+            "SELECT telegram_user_id FROM users WHERE telegram_user_id = ?1",
+            &[SqlValue::Text("u2".into())],
+        )
+        .await
+        .expect("query u2");
+    assert!(u2.is_none(), "u2 must have been rolled back by batch()");
+}
+
+#[tokio::test]
+async fn partial_unique_index_allows_multiple_confirmed_but_rejects_second_pending() {
+    let exec = SqliteExecutor::open_in_memory().expect("open in-memory sqlite");
+    run_migrations(&exec).await.expect("migrations");
+
+    let insert_claim = "INSERT INTO payment_claims (id, plan_id, member_user_id, amount_cents, proof_file_id, status, reviewed_by, created_at, reviewed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
+
+    for (id, status) in [
+        ("c1", "confirmed"),
+        ("c2", "confirmed"),
+        ("c3", "rejected"),
+        ("c4", "cancelled"),
+        ("c5", "pending"),
+    ] {
+        exec.execute(
+            insert_claim,
+            &[
+                SqlValue::Text(id.into()),
+                SqlValue::Text("plan_1".into()),
+                SqlValue::Text("user_1".into()),
+                SqlValue::Int(1500),
+                SqlValue::Null,
+                SqlValue::Text(status.into()),
+                SqlValue::Null,
+                SqlValue::Text("2026-01-01T00:00:00Z".into()),
+                SqlValue::Null,
+            ],
+        )
+        .await
+        .unwrap_or_else(|e| panic!("insert {id} ({status}) failed: {e}"));
+    }
+
+    let second_pending_err = exec
+        .execute(
+            insert_claim,
+            &[
+                SqlValue::Text("c6".into()),
+                SqlValue::Text("plan_1".into()),
+                SqlValue::Text("user_1".into()),
+                SqlValue::Int(1500),
+                SqlValue::Null,
+                SqlValue::Text("pending".into()),
+                SqlValue::Null,
+                SqlValue::Text("2026-01-01T00:01:00Z".into()),
+                SqlValue::Null,
+            ],
+        )
+        .await
+        .expect_err("second pending claim for same plan+member must fail");
+
+    assert_eq!(second_pending_err, StorageError::UniqueViolation);
+}
+
+#[tokio::test]
+async fn sql_row_accessors_and_sqlite_file_open_work() {
+    let row = SqlRow::new(vec![
+        SqlValue::Text("hello".into()),
+        SqlValue::Int(42),
+        SqlValue::Null,
+    ]);
+    assert_eq!(row.len(), 3);
+    assert!(!row.is_empty());
+    assert_eq!(row.get_str(0).expect("str"), "hello");
+    assert_eq!(row.get_opt_str(0).expect("opt str"), Some("hello"));
+    assert_eq!(row.get_opt_str(2).expect("null opt str"), None);
+    assert_eq!(row.get_i64(1).expect("i64"), 42);
+    assert_eq!(row.get_opt_i64(1).expect("opt i64"), Some(42));
+    assert_eq!(row.get_opt_i64(2).expect("null opt i64"), None);
+    assert!(matches!(row.get_str(1), Err(StorageError::InvalidData(_))));
+    assert!(matches!(row.get_i64(0), Err(StorageError::InvalidData(_))));
+    assert!(matches!(row.get_str(9), Err(StorageError::InvalidData(_))));
+
+    let empty = SqlRow::new(vec![]);
+    assert!(empty.is_empty());
+
+    let dir = std::env::temp_dir().join(format!("cenvy_storage_test_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db_path = dir.join("test.db");
+
+    {
+        let exec = SqliteExecutor::open_file(&db_path).expect("open file sqlite");
+
+        let fk = exec
+            .query_one("PRAGMA foreign_keys", &[])
+            .await
+            .expect("pragma foreign_keys")
+            .expect("fk row");
+        assert_eq!(fk.get_i64(0).expect("fk value"), 1);
+
+        let jm = exec
+            .query_one("PRAGMA journal_mode", &[])
+            .await
+            .expect("pragma journal_mode")
+            .expect("jm row");
+        assert_eq!(jm.get_str(0).expect("jm value").to_lowercase(), "wal");
+
+        let bt = exec
+            .query_one("PRAGMA busy_timeout", &[])
+            .await
+            .expect("pragma busy_timeout")
+            .expect("bt row");
+        assert_eq!(bt.get_i64(0).expect("bt value"), 5000);
+
+        run_migrations(&exec).await.expect("migrations on file db");
+        let affected = exec
+            .execute(
+                "INSERT INTO setup_sessions (key, flow, state_json, expires_at) VALUES (?1, ?2, ?3, ?4)",
+                &[
+                    SqlValue::Text("k1".into()),
+                    SqlValue::Text("newplan".into()),
+                    SqlValue::Text("{}".into()),
+                    SqlValue::Text("2026-01-02T00:00:00Z".into()),
+                ],
+            )
+            .await
+            .expect("insert setup session");
+        assert_eq!(affected, 1);
+
+        let check_err = exec
+            .execute(
+                "INSERT INTO payment_claims (id, plan_id, member_user_id, amount_cents, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                &[
+                    SqlValue::Text("bad".into()),
+                    SqlValue::Text("p1".into()),
+                    SqlValue::Text("u1".into()),
+                    SqlValue::Int(0),
+                    SqlValue::Text("pending".into()),
+                    SqlValue::Text("2026-01-01T00:00:00Z".into()),
+                ],
+            )
+            .await
+            .expect_err("CHECK(amount_cents > 0) violation should fail");
+        assert!(matches!(check_err, StorageError::Database(_)));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

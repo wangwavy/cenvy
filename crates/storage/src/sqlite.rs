@@ -1,0 +1,160 @@
+use std::path::Path;
+use std::sync::Mutex;
+
+use rusqlite::types::{ToSqlOutput, ValueRef};
+use rusqlite::{Connection, ErrorCode, Row, ToSql, TransactionBehavior, ffi, params_from_iter};
+
+use crate::error::StorageError;
+use crate::executor::{SqlExecutor, SqlRow, SqlStatement, SqlValue};
+
+/// Bundled SQLite implementation of [`SqlExecutor`].
+#[derive(Debug)]
+pub struct SqliteExecutor {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteExecutor {
+    /// Opens an isolated in-memory SQLite database with foreign keys enabled.
+    pub fn open_in_memory() -> Result<Self, StorageError> {
+        let conn = Connection::open_in_memory().map_err(map_sqlite_err)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .map_err(map_sqlite_err)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Opens or creates a file-backed SQLite database configured with WAL mode and busy timeout.
+    pub fn open_file(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let conn = Connection::open(path).map_err(map_sqlite_err)?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(map_sqlite_err)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StorageError> {
+        self.conn
+            .lock()
+            .map_err(|_| StorageError::Database("sqlite connection lock poisoned".into()))
+    }
+}
+
+impl SqlExecutor for SqliteExecutor {
+    async fn query_all(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<SqlRow>, StorageError> {
+        let conn = self.lock_conn()?;
+        query_rows_sync(&conn, sql, params)
+    }
+
+    async fn query_one(
+        &self,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<Option<SqlRow>, StorageError> {
+        let conn = self.lock_conn()?;
+        let rows = query_rows_sync(&conn, sql, params)?;
+        Ok(rows.into_iter().next())
+    }
+
+    async fn execute(&self, sql: &str, params: &[SqlValue]) -> Result<u64, StorageError> {
+        let conn = self.lock_conn()?;
+        let affected = conn
+            .execute(sql, params_from_iter(params.iter().map(SqlParam)))
+            .map_err(map_sqlite_err)?;
+        Ok(affected as u64)
+    }
+
+    async fn batch(&self, statements: &[SqlStatement]) -> Result<(), StorageError> {
+        if statements.is_empty() {
+            return Ok(());
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+
+        for stmt in statements {
+            tx.execute(stmt.sql, params_from_iter(stmt.params.iter().map(SqlParam)))
+                .map_err(map_sqlite_err)?;
+        }
+
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(())
+    }
+}
+
+struct SqlParam<'a>(&'a SqlValue);
+
+impl ToSql for SqlParam<'_> {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        let val = match self.0 {
+            SqlValue::Null => ValueRef::Null,
+            SqlValue::Int(i) => ValueRef::Integer(*i),
+            SqlValue::Text(s) => ValueRef::Text(s.as_bytes()),
+        };
+        Ok(ToSqlOutput::Borrowed(val))
+    }
+}
+
+fn query_rows_sync(
+    conn: &Connection,
+    sql: &str,
+    params: &[SqlValue],
+) -> Result<Vec<SqlRow>, StorageError> {
+    let mut stmt = conn.prepare(sql).map_err(map_sqlite_err)?;
+    let col_count = stmt.column_count();
+    let mut rows = stmt
+        .query(params_from_iter(params.iter().map(SqlParam)))
+        .map_err(map_sqlite_err)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+        out.push(row_to_sql_row(row, col_count)?);
+    }
+    Ok(out)
+}
+
+fn row_to_sql_row(row: &Row<'_>, col_count: usize) -> Result<SqlRow, StorageError> {
+    let mut cols = Vec::with_capacity(col_count);
+    for idx in 0..col_count {
+        let val = match row.get_ref(idx).map_err(map_sqlite_err)? {
+            ValueRef::Null => SqlValue::Null,
+            ValueRef::Integer(n) => SqlValue::Int(n),
+            ValueRef::Text(bytes) => {
+                let s = std::str::from_utf8(bytes).map_err(|err| {
+                    StorageError::InvalidData(format!("non-utf8 text column {idx}: {err}"))
+                })?;
+                SqlValue::Text(s.to_owned())
+            }
+            ValueRef::Real(f) => {
+                return Err(StorageError::InvalidData(format!(
+                    "unsupported REAL column {idx} ({f})"
+                )));
+            }
+            ValueRef::Blob(b) => {
+                return Err(StorageError::InvalidData(format!(
+                    "unsupported BLOB column {idx} ({} bytes)",
+                    b.len()
+                )));
+            }
+        };
+        cols.push(val);
+    }
+    Ok(SqlRow::new(cols))
+}
+
+fn map_sqlite_err(err: rusqlite::Error) -> StorageError {
+    match &err {
+        rusqlite::Error::SqliteFailure(ffi_err, _)
+            if ffi_err.code == ErrorCode::ConstraintViolation
+                && (ffi_err.extended_code == ffi::SQLITE_CONSTRAINT_UNIQUE
+                    || ffi_err.extended_code == ffi::SQLITE_CONSTRAINT_PRIMARYKEY) =>
+        {
+            StorageError::UniqueViolation
+        }
+        _ => StorageError::Database(err.to_string()),
+    }
+}
