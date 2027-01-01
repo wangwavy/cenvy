@@ -1,14 +1,23 @@
 #![forbid(unsafe_code)]
 
 pub mod callbacks;
+pub mod commands;
+pub mod context;
 pub mod formatting;
+pub mod setup_flow;
 pub mod telegram_api;
 pub mod vision;
 
 pub use callbacks::{CallbackAction, decode_callback, encode_callback};
+pub use commands::{handle_command, parse_command};
+pub use context::{BotContext, BotError, IdGenerator};
 pub use formatting::{
     MemberBalanceDisplay, PlanStatusSummary, ReminderMember, escape_html, format_billing_card,
     format_reminder_text, format_sgd, format_status_text, parse_sgd_to_cents,
+};
+pub use setup_flow::{
+    SETUP_SESSION_TTL_SECS, handle_edit_callback, handle_setup_callback, handle_setup_text_reply,
+    setup_session_key, start_new_plan_flow,
 };
 #[cfg(feature = "http-client")]
 pub use telegram_api::ReqwestTelegramClient;

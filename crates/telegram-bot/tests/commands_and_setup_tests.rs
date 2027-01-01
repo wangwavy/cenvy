@@ -1,0 +1,1114 @@
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use ledger_core::{
+    Cadence, CivilDate, ClaimStatus, LedgerEntry, LedgerEntryKind, MemberStatus, PaymentClaim,
+    PlanStatus, RoundingMode, compute_member_balances,
+};
+use paynow_qr::PayNowProxy;
+use storage::{CenvyRepository, CreatePlanInput, ProxyCipher, SqliteExecutor, run_migrations};
+use telegram_bot::{
+    AnswerCallbackQueryRequest, BotContext, CallbackAction, EditMessageTextRequest, IdGenerator,
+    ReplyMarkup, SendDocumentRequest, SendMessageRequest, SendPhotoRequest, TelegramApi,
+    TelegramApiError, TelegramCallbackQuery, TelegramChat, TelegramMessage, TelegramUser,
+    decode_callback, encode_callback, handle_command, handle_edit_callback, handle_setup_callback,
+    handle_setup_text_reply, parse_command, setup_session_key,
+};
+
+struct SeqIdGen {
+    counter: AtomicU64,
+}
+
+impl SeqIdGen {
+    fn new() -> Self {
+        Self {
+            counter: AtomicU64::new(1),
+        }
+    }
+}
+
+impl IdGenerator for SeqIdGen {
+    fn next_id(&self, prefix: &str) -> String {
+        let n = self.counter.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}-{n}")
+    }
+}
+
+#[derive(Default)]
+struct MockTelegramApi {
+    sent_messages: Mutex<Vec<SendMessageRequest>>,
+    sent_photos: Mutex<Vec<SendPhotoRequest>>,
+    sent_documents: Mutex<Vec<SendDocumentRequest>>,
+    edited_messages: Mutex<Vec<EditMessageTextRequest>>,
+    answered_callbacks: Mutex<Vec<AnswerCallbackQueryRequest>>,
+    deleted_messages: Mutex<Vec<(String, i64)>>,
+    fail_delete_message: AtomicBool,
+    next_message_id: AtomicU64,
+}
+
+impl MockTelegramApi {
+    fn new() -> Self {
+        Self {
+            next_message_id: AtomicU64::new(100),
+            ..Self::default()
+        }
+    }
+
+    fn set_fail_delete_message(&self, fail: bool) {
+        self.fail_delete_message.store(fail, Ordering::Relaxed);
+    }
+
+    fn all_outbound_text(&self) -> String {
+        let mut out = String::new();
+        for m in self.sent_messages.lock().expect("lock").iter() {
+            out.push_str(&m.text);
+            out.push('\n');
+        }
+        for p in self.sent_photos.lock().expect("lock").iter() {
+            if let Some(cap) = &p.caption {
+                out.push_str(cap);
+                out.push('\n');
+            }
+        }
+        for d in self.sent_documents.lock().expect("lock").iter() {
+            if let Some(cap) = &d.caption {
+                out.push_str(cap);
+                out.push('\n');
+            }
+            if let Ok(csv) = std::str::from_utf8(&d.bytes) {
+                out.push_str(csv);
+                out.push('\n');
+            }
+        }
+        for e in self.edited_messages.lock().expect("lock").iter() {
+            out.push_str(&e.text);
+            out.push('\n');
+        }
+        for a in self.answered_callbacks.lock().expect("lock").iter() {
+            if let Some(t) = &a.text {
+                out.push_str(t);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    fn fake_msg(&self, chat_id: i64, text: Option<String>) -> TelegramMessage {
+        let id = self.next_message_id.fetch_add(1, Ordering::Relaxed) as i64;
+        TelegramMessage {
+            message_id: id,
+            from: None,
+            chat: TelegramChat {
+                id: chat_id,
+                chat_type: if chat_id < 0 {
+                    "supergroup".to_string()
+                } else {
+                    "private".to_string()
+                },
+                title: None,
+                username: None,
+            },
+            text,
+            caption: None,
+            photo: Vec::new(),
+            reply_to_message: None,
+        }
+    }
+}
+
+impl TelegramApi for MockTelegramApi {
+    async fn send_message(
+        &self,
+        req: SendMessageRequest,
+    ) -> Result<TelegramMessage, TelegramApiError> {
+        let chat_id = req
+            .chat_id
+            .as_deref()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let text = Some(req.text.clone());
+        self.sent_messages.lock().expect("lock").push(req);
+        Ok(self.fake_msg(chat_id, text))
+    }
+
+    async fn send_photo(&self, req: SendPhotoRequest) -> Result<TelegramMessage, TelegramApiError> {
+        let chat_id = req
+            .chat_id
+            .as_deref()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let cap = req.caption.clone();
+        self.sent_photos.lock().expect("lock").push(req);
+        Ok(self.fake_msg(chat_id, cap))
+    }
+
+    async fn send_document(
+        &self,
+        req: SendDocumentRequest,
+    ) -> Result<TelegramMessage, TelegramApiError> {
+        let chat_id = req.chat_id.parse::<i64>().unwrap_or(0);
+        let cap = req.caption.clone();
+        self.sent_documents.lock().expect("lock").push(req);
+        Ok(self.fake_msg(chat_id, cap))
+    }
+
+    async fn edit_message_text(
+        &self,
+        req: EditMessageTextRequest,
+    ) -> Result<TelegramMessage, TelegramApiError> {
+        let chat_id = req.chat_id.parse::<i64>().unwrap_or(0);
+        let text = Some(req.text.clone());
+        self.edited_messages.lock().expect("lock").push(req);
+        Ok(self.fake_msg(chat_id, text))
+    }
+
+    async fn answer_callback_query(
+        &self,
+        req: AnswerCallbackQueryRequest,
+    ) -> Result<(), TelegramApiError> {
+        self.answered_callbacks.lock().expect("lock").push(req);
+        Ok(())
+    }
+
+    async fn delete_message(&self, chat_id: &str, message_id: i64) -> Result<(), TelegramApiError> {
+        self.deleted_messages
+            .lock()
+            .expect("lock")
+            .push((chat_id.to_string(), message_id));
+        if self.fail_delete_message.load(Ordering::Relaxed) {
+            return Err(TelegramApiError {
+                status_code: 400,
+                description: "Bad Request: message can't be deleted".to_string(),
+                retry_after_sec: None,
+            });
+        }
+        Ok(())
+    }
+
+    async fn raw_call(
+        &self,
+        _method: &str,
+        _payload: &serde_json::Value,
+    ) -> Result<serde_json::Value, TelegramApiError> {
+        Ok(serde_json::json!({}))
+    }
+}
+
+async fn setup_repo() -> CenvyRepository<SqliteExecutor> {
+    let exec = SqliteExecutor::open_in_memory().expect("open sqlite");
+    run_migrations(&exec).await.expect("migrations");
+    let cipher = ProxyCipher::from_raw_key(&[0x42u8; 32]);
+    CenvyRepository::new(exec, cipher)
+}
+
+fn user(id: i64, first_name: &str, username: Option<&str>) -> TelegramUser {
+    TelegramUser {
+        id,
+        first_name: first_name.to_string(),
+        last_name: None,
+        username: username.map(str::to_string),
+    }
+}
+
+fn dm_msg(message_id: i64, from: TelegramUser, text: &str) -> TelegramMessage {
+    TelegramMessage {
+        message_id,
+        chat: TelegramChat {
+            id: from.id,
+            chat_type: "private".to_string(),
+            title: None,
+            username: from.username.clone(),
+        },
+        from: Some(from),
+        text: Some(text.to_string()),
+        caption: None,
+        photo: Vec::new(),
+        reply_to_message: None,
+    }
+}
+
+fn group_msg(
+    chat_id: i64,
+    message_id: i64,
+    from: TelegramUser,
+    text: &str,
+    reply_to: Option<TelegramMessage>,
+) -> TelegramMessage {
+    TelegramMessage {
+        message_id,
+        chat: TelegramChat {
+            id: chat_id,
+            chat_type: "supergroup".to_string(),
+            title: Some("Flatmates".to_string()),
+            username: None,
+        },
+        from: Some(from),
+        text: Some(text.to_string()),
+        caption: None,
+        photo: Vec::new(),
+        reply_to_message: reply_to.map(Box::new),
+    }
+}
+
+fn callback_query(
+    id: &str,
+    from: TelegramUser,
+    chat_id: i64,
+    message_id: i64,
+    action: &CallbackAction,
+) -> TelegramCallbackQuery {
+    TelegramCallbackQuery {
+        id: id.to_string(),
+        from,
+        message: Some(TelegramMessage {
+            message_id,
+            from: None,
+            chat: TelegramChat {
+                id: chat_id,
+                chat_type: if chat_id < 0 {
+                    "supergroup".to_string()
+                } else {
+                    "private".to_string()
+                },
+                title: None,
+                username: None,
+            },
+            text: Some("prompt".to_string()),
+            caption: None,
+            photo: Vec::new(),
+            reply_to_message: None,
+        }),
+        data: Some(encode_callback(action).expect("encode callback")),
+    }
+}
+
+const NOW_UNIX: i64 = 1_775_001_600; // 2026-04-01T00:00:00Z (SGT 2026-04-01 08:00:00)
+const NOW_ISO: &str = "2026-04-01T00:00:00Z";
+
+#[test]
+fn parse_command_strips_matching_bot_username_and_ignores_other_bots() {
+    assert_eq!(parse_command("/status", "CenvyBot"), Some(("/status", "")));
+    assert_eq!(
+        parse_command("/status@CenvyBot", "CenvyBot"),
+        Some(("/status", ""))
+    );
+    assert_eq!(
+        parse_command("/credit@cenvybot 21.00 Spotify", "CenvyBot"),
+        Some(("/credit", "21.00 Spotify"))
+    );
+    assert_eq!(parse_command("/status@OtherBot", "CenvyBot"), None);
+    assert_eq!(parse_command("hello world", "CenvyBot"), None);
+}
+
+#[tokio::test]
+async fn start_in_dm_enables_dm_with_pdpa_notice_and_qr_deep_link_delivers_png() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let alice = user(101, "Alice", Some("alice"));
+    let bob = user(202, "Bob", Some("bob"));
+
+    // 1. Plain /start in DM enables DM + shows PDPA privacy notice.
+    let handled = handle_command(&ctx, &dm_msg(1, alice.clone(), "/start"))
+        .await
+        .expect("start dm");
+    assert!(handled);
+
+    let saved_alice = repo
+        .get_user("101")
+        .await
+        .expect("get user")
+        .expect("alice stored");
+    assert!(saved_alice.dm_enabled);
+    assert_eq!(saved_alice.privacy_accepted_at.as_deref(), Some(NOW_ISO));
+
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert_eq!(msgs.len(), 1);
+        assert!(
+            msgs[0].text.contains("PDPA") || msgs[0].text.to_lowercase().contains("privacy"),
+            "expected PDPA/privacy notice in /start DM response: {}",
+            msgs[0].text
+        );
+    }
+
+    // 2. /start dm_-1001 confirms DM reminders enabled.
+    handle_command(&ctx, &dm_msg(2, alice.clone(), "/start dm_-1001"))
+        .await
+        .expect("start dm_");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs[1].text.to_lowercase().contains("dm"));
+    }
+
+    // 3. Seed a plan with debit for Alice and settled balance for Bob.
+    let raw_mobile = "91234567";
+    let proxy = PayNowProxy::parse(raw_mobile).expect("valid proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-qr1".to_string(),
+        chat_id: "-1001".to_string(),
+        name: "Spotify Family".to_string(),
+        host_user_id: "999".to_string(),
+        proxy,
+        total_cents: 2100,
+        cadence: Cadence::Monthly,
+        anchor_day: 15,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        reminder_days: vec![3, 7, 10],
+        next_bill_date: CivilDate::new(2026, 4, 15).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create plan");
+
+    repo.append_ledger_entry(&LedgerEntry {
+        id: "led-1".to_string(),
+        plan_id: "pln-qr1".to_string(),
+        cycle_id: None,
+        member_user_id: "101".to_string(),
+        kind: LedgerEntryKind::Debit,
+        amount_cents: 700,
+        note: Some("2026-04".to_string()),
+        actor_user_id: "999".to_string(),
+        created_at: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("append debit");
+
+    // Alice owes S$7.00 -> /start qr_pln-qr1 sends PNG photo in DM without raw phone digits.
+    handle_command(&ctx, &dm_msg(3, alice, "/start qr_pln-qr1"))
+        .await
+        .expect("start qr alice");
+    {
+        let photos = api.sent_photos.lock().expect("lock");
+        assert_eq!(photos.len(), 1);
+        assert_eq!(photos[0].chat_id.as_deref(), Some("101"));
+        assert!(
+            photos[0].photo_png.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "expected PNG header bytes"
+        );
+        let cap = photos[0].caption.as_deref().unwrap_or("");
+        assert!(cap.contains("S$7.00"), "caption missing amount: {cap}");
+        assert!(cap.contains("+65 **** 4567"), "caption missing mask: {cap}");
+        assert!(!cap.contains(raw_mobile), "raw phone leaked in caption!");
+    }
+
+    // Bob owes S$0.00 -> /start qr_pln-qr1 replies "You're all settled!" with no photo.
+    handle_command(&ctx, &dm_msg(4, bob, "/start qr_pln-qr1"))
+        .await
+        .expect("start qr bob");
+    assert_eq!(api.sent_photos.lock().expect("lock").len(), 1);
+    let last_text = api
+        .sent_messages
+        .lock()
+        .expect("lock")
+        .last()
+        .expect("bob msg")
+        .text
+        .clone();
+    assert!(
+        last_text.contains("You're all settled!"),
+        "expected settled text, got: {last_text}"
+    );
+}
+
+#[tokio::test]
+async fn newplan_full_guided_flow_deletes_proxy_never_leaks_digits_and_posts_join_card() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let chat_id = -100555;
+    let host = user(500, "Host <Admin>", Some("hostuser"));
+    let raw_phone = "98765432";
+
+    // Start /newplan
+    assert!(
+        handle_command(
+            &ctx,
+            &group_msg(chat_id, 10, host.clone(), "/newplan", None)
+        )
+        .await
+        .expect("newplan start")
+    );
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert!(matches!(
+            msgs.last().and_then(|m| m.reply_markup.as_ref()),
+            Some(ReplyMarkup::ForceReply(fr)) if fr.force_reply && fr.selective
+        ));
+    }
+
+    // Step 1: Name
+    assert!(
+        handle_setup_text_reply(
+            &ctx,
+            &group_msg(chat_id, 11, host.clone(), "Netflix & Chill", None),
+        )
+        .await
+        .expect("step name")
+    );
+
+    // Step 2: Total
+    assert!(
+        handle_setup_text_reply(&ctx, &group_msg(chat_id, 12, host.clone(), "S$25.98", None))
+            .await
+            .expect("step total")
+    );
+
+    // Step 3: Cadence (inline callback)
+    let cad_query = callback_query(
+        "cb-1",
+        host.clone(),
+        chat_id,
+        102,
+        &CallbackAction::Setup {
+            key: "cad".to_string(),
+            value: "monthly".to_string(),
+        },
+    );
+    handle_setup_callback(&ctx, &cad_query, "cad", "monthly")
+        .await
+        .expect("step cadence");
+
+    // Step 4: AnchorDay
+    assert!(
+        handle_setup_text_reply(&ctx, &group_msg(chat_id, 13, host.clone(), "15", None))
+            .await
+            .expect("step anchor day")
+    );
+
+    // Step 5: Proxy (must immediately delete_message on message_id=14!)
+    assert!(
+        handle_setup_text_reply(&ctx, &group_msg(chat_id, 14, host.clone(), raw_phone, None))
+            .await
+            .expect("step proxy")
+    );
+    {
+        let deleted = api.deleted_messages.lock().expect("lock");
+        assert_eq!(deleted.as_slice(), &[("-100555".to_string(), 14)]);
+    }
+
+    // Step 6: HostSeat
+    let seat_query = callback_query(
+        "cb-2",
+        host.clone(),
+        chat_id,
+        105,
+        &CallbackAction::Setup {
+            key: "seat".to_string(),
+            value: "yes".to_string(),
+        },
+    );
+    handle_setup_callback(&ctx, &seat_query, "seat", "yes")
+        .await
+        .expect("step host seat");
+
+    // Step 7: Rounding -> creates plan & posts setup card
+    let rnd_query = callback_query(
+        "cb-3",
+        host.clone(),
+        chat_id,
+        106,
+        &CallbackAction::Setup {
+            key: "rnd".to_string(),
+            value: "ceil".to_string(),
+        },
+    );
+    handle_setup_callback(&ctx, &rnd_query, "rnd", "ceil")
+        .await
+        .expect("step rounding");
+
+    // Session must be deleted after completion.
+    let key = setup_session_key(chat_id, host.id);
+    assert!(
+        repo.get_setup_session(&key, NOW_ISO)
+            .await
+            .expect("check session")
+            .is_none()
+    );
+
+    // Plan persisted with encrypted proxy & host enrolled.
+    let plans = repo
+        .list_plans_by_chat("-100555", false)
+        .await
+        .expect("list plans");
+    assert_eq!(plans.len(), 1);
+    let created = &plans[0];
+    assert_eq!(created.plan.name, "Netflix & Chill");
+    assert_eq!(created.plan.total_cents, 2598);
+    assert_eq!(created.plan.cadence, Cadence::Monthly);
+    assert_eq!(created.plan.anchor_day, 15);
+    assert!(created.plan.host_participates);
+    assert_eq!(created.plan.rounding_mode, RoundingMode::HostSafeCeil);
+    assert_eq!(created.paynow_proxy_mask, "+65 **** 5432");
+
+    let decrypted = repo
+        .get_decrypted_plan_proxy(&created.plan.id)
+        .await
+        .expect("decrypt")
+        .expect("proxy present");
+    assert_eq!(decrypted.value(), "+6598765432");
+
+    let members = repo
+        .list_plan_members(&created.plan.id)
+        .await
+        .expect("members");
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].user_id, "500");
+    assert_eq!(members[0].status, MemberStatus::Active);
+
+    // Final group card checks: Join Plan, My PayNow QR, Enable DM Reminders deep link, HTML escaped.
+    let msgs = api.sent_messages.lock().expect("lock");
+    let final_card = msgs.last().expect("setup card");
+    assert!(final_card.text.contains("Netflix &amp; Chill"));
+    assert!(final_card.text.contains("+65 **** 5432"));
+    let Some(ReplyMarkup::InlineKeyboard(kb)) = &final_card.reply_markup else {
+        panic!("expected inline keyboard on setup card");
+    };
+    let buttons: Vec<_> = kb.inline_keyboard.iter().flatten().collect();
+    assert!(buttons.iter().any(|b| {
+        b.text.contains("Join Plan")
+            && b.callback_data.as_deref().and_then(decode_callback)
+                == Some(CallbackAction::Join {
+                    plan_id: created.plan.id.clone(),
+                })
+    }));
+    assert!(buttons.iter().any(|b| {
+        b.text.contains("My PayNow QR")
+            && b.callback_data.as_deref().and_then(decode_callback)
+                == Some(CallbackAction::Qr {
+                    plan_id: created.plan.id.clone(),
+                })
+    }));
+    assert!(buttons.iter().any(|b| {
+        b.text.contains("Enable DM Reminders")
+            && b.url.as_deref() == Some("https://t.me/CenvyBot?start=dm_-100555")
+    }));
+    drop(msgs);
+
+    // Critical privacy invariant: raw phone digits must NEVER appear anywhere in outbound messages!
+    let all_out = api.all_outbound_text();
+    assert!(
+        !all_out.contains(raw_phone) && !all_out.contains("+6598765432"),
+        "raw PayNow digits leaked in outbound text:\n{all_out}"
+    );
+}
+
+#[tokio::test]
+async fn newplan_delete_failure_in_group_warns_host_without_leaking_proxy() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    api.set_fail_delete_message(true);
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let chat_id = -100777;
+    let host = user(501, "Host", None);
+    let raw_phone = "81234567";
+
+    handle_command(&ctx, &group_msg(chat_id, 1, host.clone(), "/newplan", None))
+        .await
+        .expect("start");
+    handle_setup_text_reply(&ctx, &group_msg(chat_id, 2, host.clone(), "iCloud", None))
+        .await
+        .expect("name");
+    handle_setup_text_reply(&ctx, &group_msg(chat_id, 3, host.clone(), "13.98", None))
+        .await
+        .expect("total");
+    let cad_q = callback_query(
+        "cb-c",
+        host.clone(),
+        chat_id,
+        102,
+        &CallbackAction::Setup {
+            key: "cad".to_string(),
+            value: "monthly".to_string(),
+        },
+    );
+    handle_setup_callback(&ctx, &cad_q, "cad", "monthly")
+        .await
+        .expect("cad");
+    handle_setup_text_reply(&ctx, &group_msg(chat_id, 4, host.clone(), "5", None))
+        .await
+        .expect("anchor");
+    handle_setup_text_reply(&ctx, &group_msg(chat_id, 5, host.clone(), raw_phone, None))
+        .await
+        .expect("proxy should succeed even if delete fails");
+
+    let last = api
+        .sent_messages
+        .lock()
+        .expect("lock")
+        .last()
+        .expect("msg")
+        .text
+        .clone();
+    assert!(
+        last.to_lowercase().contains("delete"),
+        "expected manual deletion reminder when delete_message fails: {last}"
+    );
+    assert!(!api.all_outbound_text().contains(raw_phone));
+}
+
+#[tokio::test]
+async fn credit_command_allows_host_and_rejects_non_host() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let chat_id = -100888;
+    let host = user(600, "Host", Some("host"));
+    let member = user(601, "Bob", Some("bob"));
+
+    let proxy = PayNowProxy::parse("91112222").expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-c1".to_string(),
+        chat_id: chat_id.to_string(),
+        name: "Spotify".to_string(),
+        host_user_id: "600".to_string(),
+        proxy,
+        total_cents: 2100,
+        cadence: Cadence::Monthly,
+        anchor_day: 1,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        reminder_days: vec![3, 7, 10],
+        next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create plan");
+
+    let bob_msg = group_msg(
+        chat_id,
+        20,
+        member.clone(),
+        "Paid ahead for 3 months!",
+        None,
+    );
+
+    // Non-host attempt must be rejected cleanly with zero ledger entries written.
+    let non_host_cmd = group_msg(
+        chat_id,
+        21,
+        member.clone(),
+        "/credit 21.00",
+        Some(bob_msg.clone()),
+    );
+    handle_command(&ctx, &non_host_cmd)
+        .await
+        .expect("non-host credit");
+    assert!(
+        repo.list_ledger_entries("pln-c1")
+            .await
+            .expect("entries")
+            .is_empty()
+    );
+    let reject_text = api
+        .sent_messages
+        .lock()
+        .expect("lock")
+        .last()
+        .expect("reject")
+        .text
+        .clone();
+    assert!(
+        reject_text.to_lowercase().contains("host"),
+        "expected host-only rejection: {reject_text}"
+    );
+
+    // Host attempt succeeds and records CreditPrepay of 2100 cents.
+    let host_cmd = group_msg(
+        chat_id,
+        22,
+        host.clone(),
+        "/credit@CenvyBot 21.00",
+        Some(bob_msg),
+    );
+    handle_command(&ctx, &host_cmd).await.expect("host credit");
+
+    let entries = repo.list_ledger_entries("pln-c1").await.expect("entries");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].kind, LedgerEntryKind::CreditPrepay);
+    assert_eq!(entries[0].amount_cents, 2100);
+    assert_eq!(entries[0].member_user_id, "601");
+    assert_eq!(entries[0].actor_user_id, "600");
+
+    let balances = compute_member_balances(&entries).expect("balances");
+    assert_eq!(balances.get("601").copied(), Some(-2100));
+
+    let confirm_text = api
+        .sent_messages
+        .lock()
+        .expect("lock")
+        .last()
+        .expect("confirm")
+        .text
+        .clone();
+    assert!(confirm_text.contains("S$21.00"));
+}
+
+#[tokio::test]
+async fn status_editplan_snooze_export_forget_and_cancel_workflows() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let chat_id = -100999;
+    let host = user(700, "Host", Some("host700"));
+    let member = user(701, "Alice <SG>", Some("alice701"));
+    let raw_mobile = "92345678";
+
+    repo.upsert_user(
+        "700",
+        "Host",
+        Some("host700"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("upsert host");
+    repo.upsert_user(
+        "701",
+        "Alice <SG>",
+        Some("alice701"),
+        Some(false),
+        None,
+        NOW_ISO,
+    )
+    .await
+    .expect("upsert member");
+
+    let proxy = PayNowProxy::parse(raw_mobile).expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-w1".to_string(),
+        chat_id: chat_id.to_string(),
+        name: "YouTube <Family>".to_string(),
+        host_user_id: "700".to_string(),
+        proxy,
+        total_cents: 2398,
+        cadence: Cadence::Monthly,
+        anchor_day: 10,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        reminder_days: vec![3, 7, 10],
+        next_bill_date: CivilDate::new(2026, 4, 10).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create plan");
+
+    repo.upsert_plan_member("pln-w1", "700", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("add host");
+    repo.upsert_plan_member("pln-w1", "701", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("add member");
+    repo.append_ledger_entry(&LedgerEntry {
+        id: "led-w1".to_string(),
+        plan_id: "pln-w1".to_string(),
+        cycle_id: None,
+        member_user_id: "701".to_string(),
+        kind: LedgerEntryKind::Debit,
+        amount_cents: 1199,
+        note: Some("2026-04".to_string()),
+        actor_user_id: "700".to_string(),
+        created_at: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("debit");
+    repo.create_pending_claim(&PaymentClaim {
+        id: "clm-w1".to_string(),
+        plan_id: "pln-w1".to_string(),
+        member_user_id: "701".to_string(),
+        amount_cents: 1199,
+        proof_file_id: None,
+        status: ClaimStatus::Pending,
+        reviewed_by: None,
+        created_at: NOW_ISO.to_string(),
+        reviewed_at: None,
+    })
+    .await
+    .expect("claim");
+
+    // 1. /status lists plan with escaped HTML, pending claim, masked proxy, and action buttons.
+    handle_command(
+        &ctx,
+        &group_msg(chat_id, 30, member.clone(), "/status@CenvyBot", None),
+    )
+    .await
+    .expect("status");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let status_msg = msgs.last().expect("status msg");
+        assert!(status_msg.text.contains("YouTube &lt;Family&gt;"));
+        assert!(status_msg.text.contains("Alice &lt;SG&gt;"));
+        assert!(status_msg.text.contains("S$11.99"));
+        assert!(status_msg.text.contains("pending confirmation"));
+        assert!(status_msg.text.contains("+65 **** 5678"));
+        let Some(ReplyMarkup::InlineKeyboard(kb)) = &status_msg.reply_markup else {
+            panic!("expected inline keyboard on /status");
+        };
+        let buttons: Vec<_> = kb.inline_keyboard.iter().flatten().collect();
+        assert!(buttons.iter().any(|b| b.text.contains("My PayNow QR")));
+        assert!(buttons.iter().any(|b| b.text.contains("I Paid")));
+        assert!(
+            buttons
+                .iter()
+                .any(|b| b.text.contains("Enable DM Reminders"))
+        );
+    }
+
+    // 2. /snooze sets snoozed_until to today_sgt + 2 days.
+    handle_command(
+        &ctx,
+        &group_msg(chat_id, 31, member.clone(), "/snooze", None),
+    )
+    .await
+    .expect("snooze");
+    let expected_snooze = ctx.today_sgt().add_days(2).expect("add days");
+    let members = repo.list_plan_members("pln-w1").await.expect("members");
+    let alice_member = members
+        .iter()
+        .find(|m| m.user_id == "701")
+        .expect("alice member");
+    assert_eq!(alice_member.snoozed_until_sgt, Some(expected_snooze));
+
+    // 3. /export sends cenvy-ledger.csv document with no raw phone digits.
+    handle_command(&ctx, &group_msg(chat_id, 32, host.clone(), "/export", None))
+        .await
+        .expect("export");
+    {
+        let docs = api.sent_documents.lock().expect("lock");
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].filename, "cenvy-ledger.csv");
+        let csv = std::str::from_utf8(&docs[0].bytes).expect("utf8 csv");
+        assert!(csv.contains("pln-w1"));
+        assert!(csv.contains("+65 **** 5678"));
+        assert!(!csv.contains(raw_mobile));
+    }
+
+    // 4. /forget while hosting active plan -> blocked & lists plan name.
+    handle_command(&ctx, &group_msg(chat_id, 33, host.clone(), "/forget", None))
+        .await
+        .expect("forget blocked");
+    {
+        let last = api
+            .sent_messages
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("msg")
+            .text
+            .clone();
+        assert!(last.contains("YouTube &lt;Family&gt;"));
+    }
+
+    // 5. /editplan -> price update -> pause -> resume -> archive.
+    handle_command(
+        &ctx,
+        &group_msg(chat_id, 34, host.clone(), "/editplan", None),
+    )
+    .await
+    .expect("editplan");
+    let price_q = callback_query(
+        "cb-pr",
+        host.clone(),
+        chat_id,
+        110,
+        &CallbackAction::Edit {
+            plan_id: "pln-w1".to_string(),
+            field: "price".to_string(),
+        },
+    );
+    handle_edit_callback(&ctx, &price_q, "pln-w1", "price")
+        .await
+        .expect("price callback");
+    assert!(
+        handle_setup_text_reply(&ctx, &group_msg(chat_id, 340, host.clone(), "29.98", None))
+            .await
+            .expect("price reply")
+    );
+    assert_eq!(
+        repo.get_plan("pln-w1")
+            .await
+            .expect("get")
+            .expect("plan")
+            .plan
+            .total_cents,
+        2998
+    );
+
+    let pause_q = callback_query(
+        "cb-p",
+        host.clone(),
+        chat_id,
+        110,
+        &CallbackAction::Edit {
+            plan_id: "pln-w1".to_string(),
+            field: "pause".to_string(),
+        },
+    );
+    handle_edit_callback(&ctx, &pause_q, "pln-w1", "pause")
+        .await
+        .expect("pause");
+    assert_eq!(
+        repo.get_plan("pln-w1")
+            .await
+            .expect("get")
+            .expect("plan")
+            .plan
+            .status,
+        PlanStatus::Paused
+    );
+
+    let resume_q = callback_query(
+        "cb-r",
+        host.clone(),
+        chat_id,
+        110,
+        &CallbackAction::Edit {
+            plan_id: "pln-w1".to_string(),
+            field: "resume".to_string(),
+        },
+    );
+    handle_edit_callback(&ctx, &resume_q, "pln-w1", "resume")
+        .await
+        .expect("resume");
+    assert_eq!(
+        repo.get_plan("pln-w1")
+            .await
+            .expect("get")
+            .expect("plan")
+            .plan
+            .status,
+        PlanStatus::Active
+    );
+
+    let archive_q = callback_query(
+        "cb-a",
+        host.clone(),
+        chat_id,
+        110,
+        &CallbackAction::Edit {
+            plan_id: "pln-w1".to_string(),
+            field: "archive".to_string(),
+        },
+    );
+    handle_edit_callback(&ctx, &archive_q, "pln-w1", "archive")
+        .await
+        .expect("archive");
+    assert_eq!(
+        repo.get_plan("pln-w1")
+            .await
+            .expect("get")
+            .expect("plan")
+            .plan
+            .status,
+        PlanStatus::Archived
+    );
+
+    // 6. /forget now succeeds after archiving hosted plan!
+    handle_command(&ctx, &group_msg(chat_id, 35, host.clone(), "/forget", None))
+        .await
+        .expect("forget ok");
+    let forgotten_host = repo.get_user("700").await.expect("get").expect("user");
+    assert_eq!(forgotten_host.display_name, "Former Member");
+    assert!(!forgotten_host.dm_enabled);
+
+    // 7. /cancel clears an active setup session.
+    handle_command(
+        &ctx,
+        &group_msg(chat_id, 36, member.clone(), "/newplan", None),
+    )
+    .await
+    .expect("start newplan");
+    let sess_key = setup_session_key(chat_id, member.id);
+    assert!(
+        repo.get_setup_session(&sess_key, NOW_ISO)
+            .await
+            .expect("session")
+            .is_some()
+    );
+    handle_command(
+        &ctx,
+        &group_msg(chat_id, 37, member.clone(), "/cancel", None),
+    )
+    .await
+    .expect("cancel");
+    assert!(
+        repo.get_setup_session(&sess_key, NOW_ISO)
+            .await
+            .expect("session after cancel")
+            .is_none()
+    );
+    assert!(
+        !handle_setup_text_reply(&ctx, &group_msg(chat_id, 38, member, "ignored", None))
+            .await
+            .expect("no session")
+    );
+
+    // 8. /help, /start in group, and /newplan in DM return concise guidance.
+    assert!(
+        handle_command(&ctx, &group_msg(chat_id, 39, host.clone(), "/help", None))
+            .await
+            .expect("help")
+    );
+    assert!(
+        handle_command(&ctx, &group_msg(chat_id, 40, host.clone(), "/start", None))
+            .await
+            .expect("group start")
+    );
+    assert!(
+        handle_command(&ctx, &dm_msg(41, host, "/newplan"))
+            .await
+            .expect("dm newplan")
+    );
+
+    // Final check: raw mobile number NEVER leaked anywhere!
+    assert!(!api.all_outbound_text().contains(raw_mobile));
+}
