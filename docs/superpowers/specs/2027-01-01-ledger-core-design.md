@@ -1,69 +1,34 @@
-﻿# Sub-Project 2 Design Spec: `packages/ledger-core`
+﻿# Sub-Project 2 Design Spec (Rust): `crates/ledger-core`
 
 **Parent Spec:** [Master Research & Architecture](2027-01-01-master-research-and-architecture.md)  
-**Purpose:** Pure, zero-I/O TypeScript domain engine governing shared subscription plans, SGT calendar math, integer-cent split rounding, append-only member ledgers (with pay-ahead credit and arrears carry-over), 2-step payment claim state transitions, polite reminder scheduling, and a clean Phase-2 seam for one-off bill splits.
+**Purpose:** Pure, zero-I/O, zero-runtime-dependency, `#![forbid(unsafe_code)]` Rust domain crate governing Cenvy's shared subscription plans, Asia/Singapore (`UTC+8`) civil calendar math, integer-cent split rounding (recurring & one-off), deterministic AI receipt total verification, append-only member ledgers (with pay-ahead credit and arrears carry-over), 2-step payment claim state transitions, and polite escalating reminder evaluation.
 
 ---
 
 ## 1. Goals, Non-Goals & Anti-Goals
 * **Goals:**
-  * Express every money value as an integer in **SGD cents** (`number`, validated with `Number.isSafeInteger`).
-  * Compute civil dates strictly in **Asia/Singapore (`YYYY-MM-DD`)** with month-end `anchorDay` clamping (e.g., `anchorDay = 31` â†’ `2027-01-31`, `2027-02-28`, `2027-03-31`, `2028-02-29`).
-  * Split totals cleanly across active members with two explicit, auditable rounding modes:
-    * `host_safe_ceil` (default): `Math.ceil(totalCents / n)` per non-host member so the host is never underpaid; tracks exact over-collection cents transparently.
-    * `fair_rotation`: exact sum equals `totalCents`; base `Math.floor(totalCents / n)` plus +1 cent assigned to `totalCents % n` members rotated deterministically by `(cycleIndex + memberIndex) % n`.
-  * Maintain an **append-only ledger** per `(planId, memberId)` where net balance = `sum(debits) - sum(confirmedCredits)`:
-    * `balanceCents > 0` â†’ member **owes** that exact amount (QR encodes this net balance!).
-    * `balanceCents === 0` â†’ **settled**.
-    * `balanceCents < 0` â†’ member is **in credit** (paid ahead; automatically covers future cycles with zero nagging until balance turns positive).
-  * Drive **polite escalating reminders** (pure function of ledger state + pending claims + snooze timestamps + SGT date) so reminder logic is 100% deterministic and unit-testable without clocks or databases.
-  * Support **versioned plan changes** (price change, cadence change, member add/remove/pause) taking effect strictly on future cycles without altering historical cycles.
-  * Support **one-off split calculation** (`computeOneOffSplit`) sharing the same `LedgerEntry` primitive so Phase 2 requires zero core rewrite.
-* **Non-Goals:** Database SQL, Telegram message formatting, PayNow QR rendering, currency conversion (SGD-only in v1; `currency: 'SGD'` field reserved for later).
-* **Anti-Goals:** Floating-point dollar math (`20.98 / 6 = 3.496666...`), mutating historical cycle records on price edits, or double-billing a cycle when a cron retries.
+  * `#![forbid(unsafe_code)]`, empty `[dependencies]`, Rust 2024 edition, compiling cleanly for native x86_64/ARM64 and `wasm32-unknown-unknown`.
+  * Express every monetary value in integer **SGD cents** (`u64` for strictly positive totals/shares/claims, `i64` for signed balances/adjustments) with overflow-checked arithmetic (`checked_add`, `checked_sub`, `checked_div`). Zero floating-point arithmetic.
+  * Compute civil dates strictly in **`Asia/Singapore` (UTC+8)** via a lightweight `CivilDate { year: u16, month: u8, day: u8 }` value type with safe `anchor_day` clamping (`31` → `2027-02-28` → `2027-03-31`, `2028-02-29`).
+  * Split recurring totals with two auditable rounding modes:
+    * `RoundingMode::HostSafeCeil` (default): `total_cents.div_ceil(slot_count)` per non-host active member so the host is never short, reporting exact `over_collection_cents`.
+    * `RoundingMode::FairRotation`: exact total preserved (`over_collection_cents == 0`); base `total_cents / slot_count` plus `+1` cent assigned to `total_cents % slot_count` slots rotated deterministically by `(cycle_index + slot_idx) % slot_count`.
+  * Provide **Phase-2 seams** right in `ledger-core`:
+    * `compute_one_off_split` (equal or exact custom amounts excluding payer).
+    * `verify_receipt_totals` (deterministic Rust verifier checking `sum(items) + service_charge + gst - discount == total_cents` for future Vision LLM receipt extraction).
+  * Maintain an **append-only ledger** per `(plan_id, member_user_id)` where `net_balance_cents = sum(debits) - sum(credits) + sum(adjustments)`:
+    * `> 0` → owes that exact amount.
+    * `== 0` → settled.
+    * `< 0` → paid ahead (in credit; auto-covers future cycles with zero nagging).
+  * Enforce **2-step payment claim lifecycle** (`Pending -> Confirmed | Rejected | Cancelled`) with host-only confirmation/rejection and member-or-host cancellation.
+  * Evaluate **polite escalating reminders** deterministically (`Gentle` <= 3d, `Firm` <= 7d, `Final` > 7d), skipping members who are settled/credited, have an open `Pending` claim, are snoozed, or already received that offset reminder.
+* **Non-Goals:** Database SQL, Telegram message formatting, PayNow QR rendering, wall-clock `SystemTime::now()` inside domain functions (callers always pass explicit UTC timestamps or `CivilDate`).
+* **Anti-Goals:** Floating-point money math, panicking on overflow/invalid input/zero active members, mutating historical cycles, or letting a member self-confirm their own payment claim.
 
-## 2. Approaches Considered
-1. **Monthly boolean paid/unpaid checklist table** â€” Simple, but completely breaks when a friend pays 6 months upfront, overpays by $0.50, or falls 2 months behind.
-2. **Append-only integer-cent ledger + pure domain state machine** *(Recommended & Selected)* â€” Every debit, prepayment credit, confirmed payment, and adjustment is an immutable entry; current balance is a pure sum. Handles pay-ahead, arrears, partial payments, price hikes, and future one-off splits seamlessly.
-
-## 3. Core Domain Rules
-
-### A. Calendar & Cadence (`Asia/Singapore` Civil Dates)
-* Civil date format: `YYYY-MM-DD` validated strictly against real calendar days (leap years included).
-* Cadences: `'monthly'` (+1 month), `'quarterly'` (+3 months), `'semiannual'` (+6 months), `'yearly'` (+12 months).
-* `advanceCycleDate(anchorDay: 1..31, currentYm: 'YYYY-MM', cadence)`: advances month count, clamps day to `daysInMonth(targetYear, targetMonth)`, returns next `YYYY-MM-DD`.
-* Cycle key: `YYYY-MM` (unique per plan â†’ guarantees idempotent billing even if cron fires multiple times).
-
-### B. Billing & Split Math
-* `Plan` tracks: `id`, `chatId`, `name`, `hostUserId`, `totalCents`, `cadence`, `anchorDay`, `roundingMode`, `hostParticipates: boolean` (true for Spotify Family where host uses 1 of 6 seats; false if host only pays on behalf of friends), `status: 'active' | 'paused' | 'archived'`.
-* Active members in a cycle: members with `status === 'active'` as of cycle generation (`'paused'` and `'removed'` members are skipped, though their existing unpaid balance remains collectible!).
-* Share calculation:
-  * Divisor `slotCount = activeNonHostMembers.length + (hostParticipates ? 1 : 0)`.
-  * Host is never billed a collectible debit against themselves; only non-host active members receive `debit` entries.
-  * For `fair_rotation`, non-host members sorted deterministically by `userId` ascending; remainder slots rotate by `cycleIndex`.
-
-### C. Payment Claim & Settlement Lifecycle
-* States of a `PaymentClaim`: `'pending' -> 'confirmed' | 'rejected' | 'cancelled'`.
-* Only one active `'pending'` claim per `(planId, memberId)` at a time (prevents duplicate taps/spam).
-* Confirming a claim emits an immutable `LedgerEntry` (`kind: 'payment_confirmed'`, `amountCents: claim.amountCents`).
-* Rejecting or cancelling a claim emits no ledger entry and re-enables reminders.
-* Host can also record direct credits (`/credit @friend 21.00`) emitting `kind: 'credit_prepay'` (handles upfront lump sums without a claim step).
-
-### D. Polite Escalating Reminder Engine
-* Default reminder offsets from billing date: `[3, 7, 14]` days (configurable per plan).
-* Pure function `evaluateReminders(input)` returns exact reminder actions to enqueue for `todaySgt`:
-  * Skip member if `netBalanceCents <= 0` (settled or in credit).
-  * Skip member if member has an open `'pending'` claim (waiting on host, not the friend!).
-  * Skip member if `snoozedUntilSgt && todaySgt < snoozedUntilSgt`.
-  * Pick highest due offset `d` in `reminderDays` where `daysSince(cycleDueDate, todaySgt) >= d` and reminder `(cycleId, memberId, d)` has not been sent yet.
-  * Escalation tone levels: `offset <= 3` â†’ `'gentle'`, `offset <= 7` â†’ `'firm'`, `offset > 7` â†’ `'final'`.
-
-## 4. Public API Surface
-* `parseCivilDate`, `formatCivilDate`, `daysInMonth`, `advanceCycleDate`, `diffCivilDays`, `toSgtCivilDate(utcDate: Date)`
-* `computeCycleShares(params: SplitParams): CycleShareResult`
-* `computeOneOffSplit(params: OneOffSplitParams): OneOffSplitResult`
-* `computeMemberBalances(entries: readonly LedgerEntry[]): Map<string, number>`
-* `createCycleDebits(plan: Plan, members: readonly PlanMember[], cycleKey: string, dueDateSgt: string, cycleIndex: number): LedgerEntry[]`
-* `canCreateClaim(existingClaims: readonly PaymentClaim[], memberId: string, amountCents: number): ValidationResult`
-* `transitionClaim(claim: PaymentClaim, action: 'confirm' | 'reject' | 'cancel', actorUserId: string, hostUserId: string, nowIso: string): ClaimTransitionResult`
-* `evaluateReminders(input: ReminderEvalInput): ReminderAction[]`
+## 2. Public Rust API Surface (`crates/ledger-core/src/lib.rs`)
+* `LedgerError` (`Copy`, `Display`, `Error`)
+* Calendar (`src/calendar.rs`): `CivilDate`, `Cadence`, `days_in_month`, `is_leap_year`, `sgt_date_and_hour_from_unix_secs`, `CivilDate::parse`, `CivilDate::format`, `CivilDate::add_days`, `CivilDate::diff_days`, `CivilDate::cycle_key`, `advance_cycle_date`
+* Domain Types (`src/types.rs`): `RoundingMode`, `MemberStatus`, `PlanStatus`, `LedgerEntryKind`, `ClaimStatus`, `ReminderTone`, `Plan`, `PlanMember`, `LedgerEntry`, `PaymentClaim`
+* Splitting & Receipt Verification (`src/splitting.rs`): `CycleSplitInput`, `CycleSplitResult`, `compute_cycle_shares`, `OneOffParticipant`, `OneOffSplitInput`, `compute_one_off_split`, `ReceiptLineItem`, `ExtractedReceipt`, `ReceiptVerification`, `verify_receipt_totals`
+* Ledger & Claims (`src/ledger.rs`): `compute_member_balances`, `CycleDebitSpec`, `build_cycle_debits`, `validate_new_claim`, `ClaimAction`, `ClaimTransition`, `transition_claim`
+* Reminders (`src/reminders.rs`): `CycleRef`, `ReminderEvalInput`, `ReminderAction`, `evaluate_reminders`

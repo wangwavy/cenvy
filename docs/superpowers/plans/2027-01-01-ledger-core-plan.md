@@ -1,473 +1,324 @@
-﻿# `packages/ledger-core` Implementation Plan
+﻿# `crates/ledger-core` Implementation Plan (Rust)
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build the zero-I/O TypeScript domain engine handling Asia/Singapore civil dates, integer-cent split rounding (recurring & one-off), append-only member ledgers with pay-ahead credit and arrears carry-over, 2-step payment claim transitions, and polite escalating reminder evaluation.
+**Goal:** Build a zero-runtime-dependency, `#![forbid(unsafe_code)]`, zero-I/O Rust domain engine (`ledger-core`) handling Asia/Singapore civil dates, integer-cent recurring & one-off splits, AI receipt math verification, append-only member ledgers (pay-ahead credits & arrears), 2-step payment claim state transitions, and polite escalating reminder evaluation.
 
-**Architecture:** Five focused modules under `packages/ledger-core/src/`: `types.ts` (all canonical domain types shared across the repo), `calendar.ts` (SGT civil date & `anchorDay` clamping), `splitting.ts` (recurring + one-off cent math), `ledger.ts` (balance summation, cycle debits, claim state transitions), and `reminders.ts` (deterministic escalation evaluator), exported from `index.ts`.
+**Architecture:** Six focused modules under `crates/ledger-core/src/`: `error.rs`, `calendar.rs` (`CivilDate`, SGT UTC+8 conversion, `anchor_day` clamping), `types.rs` (canonical domain models), `splitting.rs` (recurring + one-off + receipt verifier), `ledger.rs` (balances, cycle debits, claim transitions), and `reminders.rs` (deterministic escalation evaluator), re-exported from `lib.rs`.
 
-**Tech Stack:** TypeScript 5.x (strict, ESM, ES2022), Vitest. Zero runtime dependencies.
+**Tech Stack:** Rust 2024 edition (`rustc 1.100`), Cargo workspace, `#![forbid(unsafe_code)]`, zero runtime or dev dependencies (`[dependencies]` empty).
 
 **Spec:** [docs/superpowers/specs/2027-01-01-ledger-core-design.md](../specs/2027-01-01-ledger-core-design.md)
 
 ## Global Constraints
 
-- Zero runtime dependencies; zero I/O; zero wall-clock `Date.now()` inside domain functions (callers always pass explicit `todaySgt` / `nowIso`).
-- All money amounts are safe integers in SGD cents (`Number.isSafeInteger`).
-- All dates are explicit `YYYY-MM-DD` civil dates in `Asia/Singapore` (UTC+8).
-- Historical billing cycles are immutable; plan rate/member changes apply only to newly generated cycles.
+- `#![forbid(unsafe_code)]` at crate root; zero runtime dependencies and zero dev dependencies in `crates/ledger-core/Cargo.toml`.
+- Zero panics (`unwrap`/`expect` forbidden in library code); all arithmetic uses overflow-safe `checked_*` operations; all fallible inputs return `Result<_, LedgerError>`.
+- Zero floating-point arithmetic anywhere in the crate; all money values are integer SGD cents (`u64` / `i64`).
+- Deterministic pure functions: no `SystemTime::now()`, no `HashMap` iteration-order non-determinism (use `BTreeMap` / `BTreeSet` for deterministic ordering!).
+- All calendar dates are explicit `Asia/Singapore` (UTC+8) `CivilDate` (`YYYY-MM-DD`).
 
 ## Review Focus
 
-- **Leap-year & 31st-of-month clamping drift:** A plan anchored to `anchorDay = 31` starting `2027-01-31` must bill `2027-02-28`, snap *back* to `2027-03-31`, and hit `2028-02-29` on a leap year â€” never permanently drifting to the 28th (pinned in Task 1).
-- **Zero billable members (all non-host members paused/removed):** Cycle generation when no non-host members are active must emit 0 debits cleanly instead of dividing by zero (`Infinity`/`NaN`) (pinned in Task 2).
-- **Pay-ahead credit absorbing multiple future cycles:** A member who prepaid S$21.00 (`-2100` balance) on a S$3.50/mo plan must show `balanceCents < 0` and receive **zero** reminders for the next 6 cycles until credit is exhausted (pinned in Task 3 & Task 4).
-- **Non-host attempting to confirm their own payment claim:** `transitionClaim(..., 'confirm', memberId, hostId)` must reject with an authorization error so friends cannot self-confirm (pinned in Task 3).
-- **Reminder spam while waiting on host confirmation:** If a member tapped "I Paid" (`status === 'pending'`), `evaluateReminders` must skip them even past Day +7/+14 so the bot never nags a friend who already paid (pinned in Task 4).
+- **Leap-year & 31st-of-month clamping drift:** `anchor_day = 31` starting `2027-01-31` must bill `2027-02-28`, snap *back* to `2027-03-31`, and hit `2028-02-29` on a leap year — never permanently drifting to the 28th (pinned in Task 1).
+- **Zero billable members (all non-host members paused/removed):** `compute_cycle_shares` and `build_cycle_debits` must return empty shares and `host_share_cents = total_cents` cleanly with zero division-by-zero panic (pinned in Task 2).
+- **Pay-ahead credit absorbing multiple future cycles & `i64` overflow safety:** A member who prepaid S$21.00 (`-2100`) on a S$3.50/mo plan must remain `< 0` with zero reminders for 6 cycles; summing entries exceeding `i64::MAX` must return `Err(LedgerError::ArithmeticOverflow)` rather than wrapping/panicking (pinned in Task 3 & Task 4).
+- **Non-host attempting to confirm or reject a payment claim (or transitioning a non-pending claim):** `transition_claim` must reject with `Err(LedgerError::Unauthorized)` / `Err(LedgerError::ClaimNotPending)` (pinned in Task 3).
+- **Reminder spam while waiting on host confirmation or during snooze:** `evaluate_reminders` must skip any member with an open `Pending` claim or active snooze (`today_sgt < snoozed_until`), while still reminding `'removed'` members who still owe arrears (`balance > 0`) (pinned in Task 4).
 
 ---
 
-### Task 1: Domain Types & `Asia/Singapore` Civil Calendar Math
+### Task 1: Crate Scaffold, `LedgerError` & `Asia/Singapore` Civil Calendar Math
 
 **Files:**
-- Create: `packages/ledger-core/package.json`
-- Create: `packages/ledger-core/tsconfig.json`
-- Create: `packages/ledger-core/src/types.ts`
-- Create: `packages/ledger-core/src/calendar.ts`
-- Test: `packages/ledger-core/test/calendar.test.ts`
+- Create: `crates/ledger-core/Cargo.toml`
+- Create: `crates/ledger-core/src/error.rs`
+- Create: `crates/ledger-core/src/calendar.rs`
+- Create: `crates/ledger-core/src/lib.rs`
+- Test: `crates/ledger-core/tests/calendar_tests.rs`
 
 **Interfaces:**
 - Consumes: none
 - Produces:
-  ```ts
-  export type Cadence = 'monthly' | 'quarterly' | 'semiannual' | 'yearly';
-  export type RoundingMode = 'host_safe_ceil' | 'fair_rotation';
-  export type MemberStatus = 'active' | 'paused' | 'removed';
-  export type PlanStatus = 'active' | 'paused' | 'archived';
-  export type LedgerEntryKind = 'debit' | 'payment_confirmed' | 'credit_prepay' | 'adjustment' | 'one_off_debit';
-  export type ClaimStatus = 'pending' | 'confirmed' | 'rejected' | 'cancelled';
-  export type ReminderTone = 'gentle' | 'firm' | 'final';
+  ```rust
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  pub enum LedgerError {
+      InvalidDate,
+      InvalidAnchorDay,
+      InvalidAmount,
+      InvalidParticipants,
+      DuplicatePendingClaim,
+      ClaimNotPending,
+      Unauthorized,
+      ArithmeticOverflow,
+  }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+  pub struct CivilDate { year: u16, month: u8, day: u8 }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  pub enum Cadence { Monthly, Quarterly, Semiannual, Yearly }
 
-  export interface Plan {
-    readonly id: string;
-    readonly chatId: string;
-    readonly name: string;
-    readonly hostUserId: string;
-    readonly totalCents: number;
-    readonly cadence: Cadence;
-    readonly anchorDay: number; // 1..31
-    readonly roundingMode: RoundingMode;
-    readonly hostParticipates: boolean;
-    readonly reminderDays: readonly number[];
-    readonly nextBillDate: string; // YYYY-MM-DD SGT
-    readonly cycleCount: number;
-    readonly status: PlanStatus;
+  pub fn is_leap_year(year: u16) -> bool;
+  pub fn days_in_month(year: u16, month: u8) -> Result<u8, LedgerError>;
+  impl CivilDate {
+      pub fn new(year: u16, month: u8, day: u8) -> Result<Self, LedgerError>;
+      pub fn parse(s: &str) -> Result<Self, LedgerError>; // strict YYYY-MM-DD
+      pub fn year(self) -> u16;
+      pub fn month(self) -> u8;
+      pub fn day(self) -> u8;
+      pub fn cycle_key(self) -> String; // YYYY-MM
+      pub fn add_days(self, days: i32) -> Result<Self, LedgerError>;
+      pub fn diff_days(self, later: Self) -> i64; // later - self in days
   }
-  export interface PlanMember {
-    readonly planId: string;
-    readonly userId: string;
-    readonly status: MemberStatus;
-    readonly snoozedUntilSgt: string | null;
-  }
-  export interface LedgerEntry {
-    readonly id: string;
-    readonly planId: string;
-    readonly cycleId: string | null;
-    readonly memberUserId: string;
-    readonly kind: LedgerEntryKind;
-    readonly amountCents: number; // >0 for debit/payment/credit; signed for adjustment
-    readonly note: string | null;
-    readonly actorUserId: string;
-    readonly createdAt: string;
-  }
-  export interface PaymentClaim {
-    readonly id: string;
-    readonly planId: string;
-    readonly memberUserId: string;
-    readonly amountCents: number;
-    readonly proofFileId: string | null;
-    readonly status: ClaimStatus;
-    readonly reviewedBy: string | null;
-    readonly createdAt: string;
-    readonly reviewedAt: string | null;
-  }
-
-  export function daysInMonth(year: number, month: number): number;
-  export function parseCivilDate(dateStr: string): { year: number; month: number; day: number };
-  export function formatCivilDate(year: number, month: number, day: number): string;
-  export function toSgtCivilDate(utcDate: Date): string;
-  export function toSgtHour(utcDate: Date): number;
-  export function addCivilDays(dateStr: string, days: number): string;
-  export function diffCivilDays(fromDate: string, toDate: string): number;
-  export function cycleKeyFromDate(dateStr: string): string; // 'YYYY-MM'
-  export function advanceCycleDate(anchorDay: number, currentDateStr: string, cadence: Cadence): string;
+  // Display for CivilDate formats YYYY-MM-DD.
+  pub fn sgt_date_and_hour_from_unix_secs(unix_secs: i64) -> Result<(CivilDate, u8), LedgerError>;
+  pub fn advance_cycle_date(anchor_day: u8, current: CivilDate, cadence: Cadence) -> Result<CivilDate, LedgerError>;
   ```
 
-- [ ] **Step 1: Create `packages/ledger-core/package.json` & `tsconfig.json`**
+- [ ] **Step 1: Create `crates/ledger-core/Cargo.toml` and failing `crates/ledger-core/tests/calendar_tests.rs`**
 
-Set `"name": "@cenvy/ledger-core"`, `"dependencies": {}`, `"devDependencies": { "vitest": "^3.0.0", "typescript": "^5.7.0" }`, extending `../../tsconfig.base.json`.
+Assert `anchor_day = 31` (`2027-01-31 -> 2027-02-28 -> 2027-03-31`, `2028-01-31 -> 2028-02-29`, quarterly `2027-01-31 -> 2027-04-30`, yearly `2028-02-29 -> 2029-02-28`), `sgt_date_and_hour_from_unix_secs` around UTC midnight (`2027-01-01T16:30:00Z` -> `2027-01-02`, hour `0`; `2027-01-01T01:05:00Z` -> `2027-01-01`, hour `9`), `add_days`/`diff_days` across month/year/leap boundaries, and rejection of `2027-02-29`, `anchor_day = 0`, `anchor_day = 32`.
 
-- [ ] **Step 2: Write the failing test in `packages/ledger-core/test/calendar.test.ts`**
+- [ ] **Step 2: Run test to verify it fails**
 
-```ts
-import { describe, expect, it } from 'vitest';
-import { addCivilDays, advanceCycleDate, diffCivilDays, parseCivilDate, toSgtCivilDate, toSgtHour } from '../src/calendar.js';
+Run: `cargo test -p ledger-core --test calendar_tests`
+Expected: FAIL.
 
-describe('calendar', () => {
-  it('clamps anchorDay 31 on Feb and snaps back on March, including leap years', () => {
-    expect(advanceCycleDate(31, '2027-01-31', 'monthly')).toBe('2027-02-28');
-    expect(advanceCycleDate(31, '2027-02-28', 'monthly')).toBe('2027-03-31');
-    expect(advanceCycleDate(31, '2028-01-31', 'monthly')).toBe('2028-02-29');
-    expect(advanceCycleDate(31, '2027-01-31', 'quarterly')).toBe('2027-04-30');
-    expect(advanceCycleDate(29, '2028-02-29', 'yearly')).toBe('2029-02-28');
-  });
+- [ ] **Step 3: Implement `error.rs`, `calendar.rs`, and `lib.rs`**
 
-  it('converts UTC instants near midnight to Asia/Singapore (UTC+8) civil date and hour', () => {
-    expect(toSgtCivilDate(new Date('2027-01-01T16:30:00Z'))).toBe('2027-01-02');
-    expect(toSgtHour(new Date('2027-01-01T01:05:00Z'))).toBe(9);
-  });
+Use Howard Hinnant's civil-from-days / days-from-civil O(1) integer algorithm (exact across all Gregorian dates, zero loops, zero external crates), adding `+28_800` seconds (UTC+8) with `checked_add` for SGT conversion.
 
-  it('computes exact civil day differences and additions, rejecting impossible dates', () => {
-    expect(diffCivilDays('2027-01-31', '2027-02-03')).toBe(3);
-    expect(addCivilDays('2027-01-30', 2)).toBe('2027-02-01');
-    expect(() => parseCivilDate('2027-02-29')).toThrow();
-  });
-});
-```
+- [ ] **Step 4: Run tests & clippy to verify pass**
 
-- [ ] **Step 3: Run test to verify it fails**
+Run: `cargo test -p ledger-core && cargo clippy -p ledger-core --all-targets -- -D warnings`
+Expected: PASS (0 warnings).
 
-Run: `pnpm --filter @cenvy/ledger-core test`
-Expected: FAIL (`Cannot find module '../src/calendar.js'`).
-
-- [ ] **Step 4: Implement `packages/ledger-core/src/types.ts` and `packages/ledger-core/src/calendar.ts`**
-
-Use fixed UTC+8 offset (`8 * 3600 * 1000` ms â€” Singapore observes no DST since 1982) for `toSgtCivilDate`/`toSgtHour`, and `Date.UTC(y, m - 1, d)` strictly for integer day arithmetic.
-
-- [ ] **Step 5: Run test to verify it passes**
-
-Run: `pnpm --filter @cenvy/ledger-core test`
-Expected: PASS.
-
-- [ ] **Step 6: Commit**
+- [ ] **Step 5: Commit**
 
 ```bash
-git add packages/ledger-core
-git commit -m "feat(ledger-core): add domain types and SGT civil calendar math"
+git add crates/ledger-core
+git commit -m "feat(ledger-core): scaffold crate with LedgerError and SGT civil calendar math"
 ```
 
 ---
 
-### Task 2: Integer-Cent Split Engine (Recurring & One-Off Extension Seam)
+### Task 2: Domain Types, Integer-Cent Splitting (Recurring + One-Off) & AI Receipt Verifier
 
 **Files:**
-- Create: `packages/ledger-core/src/splitting.ts`
-- Test: `packages/ledger-core/test/splitting.test.ts`
+- Create: `crates/ledger-core/src/types.rs`
+- Create: `crates/ledger-core/src/splitting.rs`
+- Modify: `crates/ledger-core/src/lib.rs`
+- Test: `crates/ledger-core/tests/splitting_tests.rs`
 
 **Interfaces:**
-- Consumes: `RoundingMode` from `./types.js`
+- Consumes: `LedgerError`, `CivilDate`, `Cadence`
 - Produces:
-  ```ts
-  export interface CycleSplitInput {
-    totalCents: number;
-    billableMemberIds: readonly string[]; // non-host active members
-    hostParticipates: boolean;
-    roundingMode: RoundingMode;
-    cycleIndex: number; // 0-based, drives fair_rotation
-  }
-  export interface CycleSplitResult {
-    readonly shares: ReadonlyMap<string, number>; // memberId -> integer cents
-    readonly hostShareCents: number;
-    readonly overCollectionCents: number; // >= 0 (0 in fair_rotation)
-  }
-  export function computeCycleShares(input: CycleSplitInput): CycleSplitResult;
+  - Canonical domain enums/structs in `types.rs`: `RoundingMode` (`HostSafeCeil`, `FairRotation`), `MemberStatus` (`Active`, `Paused`, `Removed`), `PlanStatus` (`Active`, `Paused`, `Archived`), `LedgerEntryKind` (`Debit`, `PaymentConfirmed`, `CreditPrepay`, `Adjustment`, `OneOffDebit`), `ClaimStatus` (`Pending`, `Confirmed`, `Rejected`, `Cancelled`), `ReminderTone` (`Gentle`, `Firm`, `Final`), `Plan`, `PlanMember`, `LedgerEntry`, `PaymentClaim`.
+  - Splitting & receipt verifier in `splitting.rs`:
+    ```rust
+    pub struct CycleSplitInput<'a> {
+        pub total_cents: u64,
+        pub billable_member_ids: &'a [&'a str],
+        pub host_participates: bool,
+        pub rounding_mode: RoundingMode,
+        pub cycle_index: u64,
+    }
+    pub struct CycleSplitResult {
+        pub shares: BTreeMap<String, u64>,
+        pub host_share_cents: u64,
+        pub over_collection_cents: u64,
+    }
+    pub fn compute_cycle_shares(input: &CycleSplitInput<'_>) -> Result<CycleSplitResult, LedgerError>;
 
-  export interface OneOffSplitInput {
-    totalCents: number;
-    payerUserId: string;
-    participants: readonly { userId: string; exactCents?: number }[]; // all equal if exactCents omitted
-  }
-  export function computeOneOffSplit(input: OneOffSplitInput): ReadonlyMap<string, number>;
-  ```
+    pub struct OneOffParticipant<'a> {
+        pub user_id: &'a str,
+        pub exact_cents: Option<u64>,
+    }
+    pub struct OneOffSplitInput<'a> {
+        pub total_cents: u64,
+        pub payer_user_id: &'a str,
+        pub participants: &'a [OneOffParticipant<'a>],
+    }
+    pub fn compute_one_off_split(input: &OneOffSplitInput<'_>) -> Result<BTreeMap<String, u64>, LedgerError>;
 
-- [ ] **Step 1: Write the failing test in `packages/ledger-core/test/splitting.test.ts`**
+    pub struct ReceiptLineItem { pub name: String, pub qty: u32, pub line_total_cents: u64 }
+    pub struct ExtractedReceipt {
+        pub items: Vec<ReceiptLineItem>,
+        pub service_charge_cents: u64,
+        pub gst_cents: u64,
+        pub discount_cents: u64,
+        pub reported_total_cents: u64,
+    }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ReceiptVerification {
+        Matched { computed_total_cents: u64 },
+        Mismatch { computed_total_cents: u64, reported_total_cents: u64, delta_cents: i64 },
+    }
+    pub fn verify_receipt_totals(receipt: &ExtractedReceipt) -> Result<ReceiptVerification, LedgerError>;
+    ```
 
-```ts
-import { describe, expect, it } from 'vitest';
-import { computeCycleShares, computeOneOffSplit } from '../src/splitting.js';
+- [ ] **Step 1: Write failing `crates/ledger-core/tests/splitting_tests.rs`**
 
-describe('computeCycleShares', () => {
-  it('rounds up per member in host_safe_ceil and reports exact over-collection', () => {
-    // Spotify Family SG S$20.98 / 6 seats = 349.666... -> 350 cents each
-    const res = computeCycleShares({
-      totalCents: 2098,
-      billableMemberIds: ['u5', 'u1', 'u3', 'u2', 'u4'],
-      hostParticipates: true,
-      roundingMode: 'host_safe_ceil',
-      cycleIndex: 0,
-    });
-    expect(res.shares.size).toBe(5);
-    for (const v of res.shares.values()) expect(v).toBe(350);
-    expect(res.overCollectionCents).toBe(2); // 350*6 - 2098 = 2 cents
-  });
-
-  it('preserves exact total and rotates extra cents across cycles in fair_rotation', () => {
-    // 1000 cents / 3 seats (host + a + b) = 333 base + 1 remainder
-    const c0 = computeCycleShares({ totalCents: 1000, billableMemberIds: ['b', 'a'], hostParticipates: true, roundingMode: 'fair_rotation', cycleIndex: 0 });
-    const c1 = computeCycleShares({ totalCents: 1000, billableMemberIds: ['b', 'a'], hostParticipates: true, roundingMode: 'fair_rotation', cycleIndex: 1 });
-    expect(c0.overCollectionCents).toBe(0);
-    expect((c0.shares.get('a') ?? 0) + (c0.shares.get('b') ?? 0) + c0.hostShareCents).toBe(1000);
-    expect(c0.shares.get('a')).not.toBe(c1.shares.get('a'));
-  });
-
-  it('returns empty shares safely when no billable members are active', () => {
-    const res = computeCycleShares({ totalCents: 2098, billableMemberIds: [], hostParticipates: true, roundingMode: 'host_safe_ceil', cycleIndex: 0 });
-    expect(res.shares.size).toBe(0);
-    expect(res.hostShareCents).toBe(2098);
-  });
-});
-
-describe('computeOneOffSplit', () => {
-  it('supports equal and exact custom one-off splits excluding the payer', () => {
-    const eq = computeOneOffSplit({ totalCents: 1000, payerUserId: 'host', participants: [{ userId: 'host' }, { userId: 'a' }, { userId: 'b' }] });
-    expect(eq.get('a')).toBe(334);
-    expect(eq.get('b')).toBe(334);
-    expect(eq.has('host')).toBe(false);
-    expect(() => computeOneOffSplit({ totalCents: 1000, payerUserId: 'host', participants: [{ userId: 'a', exactCents: 1200 }] })).toThrow();
-  });
-});
-```
+Assert:
+1. `HostSafeCeil`: Spotify Family `2098` cents / 6 seats (host + 5 members) → `350` each, `over_collection_cents == 2`.
+2. `FairRotation`: `1000` cents / 3 seats (host + `b`, `a`) preserves exact sum `1000`, `over_collection_cents == 0`, rotates the `+1` cent fairly across `cycle_index = 0, 1, 2` so every seat gets the extra cent once every 3 cycles, independent of input order.
+3. Zero billable members returns empty `shares`, `host_share_cents == total_cents`, `over_collection_cents == 0`.
+4. `compute_one_off_split`: equal split (`1000` across host + a + b → a=334, b=334, host omitted), exact custom split, and error when custom shares exceed `total_cents`.
+5. `verify_receipt_totals`: exact SG restaurant receipt (`items=5000, svc=500, gst=495, discount=0, reported=5995` → `Matched`), discount case, and blurry 10-cent discrepancy (`Mismatch { delta_cents: 10 }`).
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `pnpm --filter @cenvy/ledger-core test`
-Expected: FAIL (`Cannot find module '../src/splitting.js'`).
+Run: `cargo test -p ledger-core --test splitting_tests`
+Expected: FAIL.
 
-- [ ] **Step 3: Implement `computeCycleShares` and `computeOneOffSplit` in `packages/ledger-core/src/splitting.ts`**
+- [ ] **Step 3: Implement `types.rs` and `splitting.rs` and export from `lib.rs`**
 
-Validate integer cents (`totalCents > 0`), deduplicate & lexicographically sort `billableMemberIds`, handle `billableMemberIds.length === 0` safely. In `fair_rotation`, treat slots as `[...(hostParticipates ? ['__HOST__'] : []), ...sortedMembers]` and add `+1` cent to slots at indices `(cycleIndex + k) % slotCount` for `k = 0..remainder-1`.
+Deduplicate & sort `billable_member_ids` into a `BTreeSet` for deterministic ordering; use `checked_add`/`checked_sub`/`checked_mul` everywhere.
 
-- [ ] **Step 4: Run test to verify it passes**
+- [ ] **Step 4: Run tests & clippy to verify pass**
 
-Run: `pnpm --filter @cenvy/ledger-core test`
+Run: `cargo test -p ledger-core && cargo clippy -p ledger-core --all-targets -- -D warnings`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add packages/ledger-core/src/splitting.ts packages/ledger-core/test/splitting.test.ts
-git commit -m "feat(ledger-core): implement integer-cent recurring and one-off split engine"
+git add crates/ledger-core
+git commit -m "feat(ledger-core): add domain types, integer-cent splitting, and receipt verifier"
 ```
 
 ---
 
-### Task 3: Append-Only Ledger Balances, Cycle Debits & Claim Transitions
+### Task 3: Append-Only Ledger Balances, Cycle Debits & Claim State Machine
 
 **Files:**
-- Create: `packages/ledger-core/src/ledger.ts`
-- Test: `packages/ledger-core/test/ledger.test.ts`
+- Create: `crates/ledger-core/src/ledger.rs`
+- Modify: `crates/ledger-core/src/lib.rs`
+- Test: `crates/ledger-core/tests/ledger_tests.rs`
 
 **Interfaces:**
-- Consumes: `Plan`, `PlanMember`, `LedgerEntry`, `PaymentClaim`, `computeCycleShares`
+- Consumes: `Plan`, `PlanMember`, `LedgerEntry`, `LedgerEntryKind`, `PaymentClaim`, `ClaimStatus`, `compute_cycle_shares`, `LedgerError`
 - Produces:
-  ```ts
-  export function computeMemberBalances(entries: readonly LedgerEntry[]): Map<string, number>;
-  export function buildCycleDebits(params: {
-    plan: Plan;
-    members: readonly PlanMember[];
-    cycleId: string;
-    cycleKey: string;
-    cycleIndex: number;
-    createdAt: string;
-    idFactory: (memberUserId: string) => string;
-  }): LedgerEntry[];
-  export function assertCanCreateClaim(existingClaims: readonly PaymentClaim[], memberUserId: string, amountCents: number): void;
-  export function transitionClaim(params: {
-    claim: PaymentClaim;
-    action: 'confirm' | 'reject' | 'cancel';
-    actorUserId: string;
-    hostUserId: string;
-    nowIso: string;
-    ledgerEntryId: string;
-  }): { updatedClaim: PaymentClaim; ledgerEntry: LedgerEntry | null };
+  ```rust
+  pub fn compute_member_balances(entries: &[LedgerEntry]) -> Result<BTreeMap<String, i64>, LedgerError>;
+  pub struct CycleDebitRequest<'a> {
+      pub plan: &'a Plan,
+      pub members: &'a [PlanMember],
+      pub cycle_id: &'a str,
+      pub cycle_key: &'a str,
+      pub cycle_index: u64,
+      pub created_at: &'a str,
+  }
+  pub fn build_cycle_debits(req: &CycleDebitRequest<'_>, mut id_factory: impl FnMut(&str) -> String) -> Result<Vec<LedgerEntry>, LedgerError>;
+  pub fn validate_new_claim(existing_claims: &[PaymentClaim], member_user_id: &str, amount_cents: u64) -> Result<(), LedgerError>;
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  pub enum ClaimAction { Confirm, Reject, Cancel }
+  pub struct ClaimTransition {
+      pub updated_claim: PaymentClaim,
+      pub ledger_entry: Option<LedgerEntry>,
+  }
+  pub fn transition_claim(
+      claim: &PaymentClaim,
+      action: ClaimAction,
+      actor_user_id: &str,
+      host_user_id: &str,
+      now_iso: &str,
+      ledger_entry_id: String,
+  ) -> Result<ClaimTransition, LedgerError>;
   ```
 
-- [ ] **Step 1: Write the failing test in `packages/ledger-core/test/ledger.test.ts`**
+- [ ] **Step 1: Write failing `crates/ledger-core/tests/ledger_tests.rs`**
 
-```ts
-import { describe, expect, it } from 'vitest';
-import { assertCanCreateClaim, buildCycleDebits, computeMemberBalances, transitionClaim } from '../src/ledger.js';
-import type { LedgerEntry, PaymentClaim, Plan } from '../src/types.js';
-
-const basePlan: Plan = {
-  id: 'p1', chatId: '-1001', name: 'Spotify', hostUserId: 'host', totalCents: 2098,
-  cadence: 'monthly', anchorDay: 1, roundingMode: 'host_safe_ceil', hostParticipates: true,
-  reminderDays: [3, 7, 14], nextBillDate: '2027-01-01', cycleCount: 0, status: 'active',
-};
-
-describe('ledger balances and credits', () => {
-  it('nets debits against confirmed payments, prepayments, and signed adjustments', () => {
-    const entries: LedgerEntry[] = [
-      { id: '1', planId: 'p1', cycleId: null, memberUserId: 'a', kind: 'credit_prepay', amountCents: 2100, note: '6mo', actorUserId: 'host', createdAt: '2027-01-01T00:00:00Z' },
-      { id: '2', planId: 'p1', cycleId: 'c1', memberUserId: 'a', kind: 'debit', amountCents: 350, note: '2027-01', actorUserId: 'host', createdAt: '2027-01-01T01:00:00Z' },
-      { id: '3', planId: 'p1', cycleId: 'c1', memberUserId: 'b', kind: 'debit', amountCents: 350, note: '2027-01', actorUserId: 'host', createdAt: '2027-01-01T01:00:00Z' },
-      { id: '4', planId: 'p1', cycleId: 'c2', memberUserId: 'b', kind: 'debit', amountCents: 350, note: '2027-02', actorUserId: 'host', createdAt: '2027-02-01T01:00:00Z' },
-    ];
-    const balances = computeMemberBalances(entries);
-    expect(balances.get('a')).toBe(-1750); // still in credit
-    expect(balances.get('b')).toBe(700);   // 2 months arrears
-  });
-
-  it('excludes paused/removed members and host when building cycle debits', () => {
-    const debits = buildCycleDebits({
-      plan: basePlan,
-      members: [
-        { planId: 'p1', userId: 'host', status: 'active', snoozedUntilSgt: null },
-        { planId: 'p1', userId: 'a', status: 'active', snoozedUntilSgt: null },
-        { planId: 'p1', userId: 'b', status: 'paused', snoozedUntilSgt: null },
-      ],
-      cycleId: 'c1', cycleKey: '2027-01', cycleIndex: 0, createdAt: '2027-01-01T01:00:00Z',
-      idFactory: (u) => `e_${u}`,
-    });
-    expect(debits.map((d) => d.memberUserId)).toEqual(['a']);
-    expect(debits[0]?.amountCents).toBe(1049); // 2098 / 2 (host + a)
-  });
-});
-
-describe('claim transitions', () => {
-  const pending: PaymentClaim = {
-    id: 'cl1', planId: 'p1', memberUserId: 'a', amountCents: 350,
-    proofFileId: null, status: 'pending', reviewedBy: null,
-    createdAt: '2027-01-02T00:00:00Z', reviewedAt: null,
-  };
-
-  it('blocks duplicate pending claims and blocks non-host confirmation', () => {
-    expect(() => assertCanCreateClaim([pending], 'a', 350)).toThrow();
-    expect(() => transitionClaim({ claim: pending, action: 'confirm', actorUserId: 'a', hostUserId: 'host', nowIso: '2027-01-02T01:00:00Z', ledgerEntryId: 'le1' })).toThrow();
-  });
-
-  it('emits a payment_confirmed ledger entry on host confirm and none on reject/cancel', () => {
-    const ok = transitionClaim({ claim: pending, action: 'confirm', actorUserId: 'host', hostUserId: 'host', nowIso: '2027-01-02T01:00:00Z', ledgerEntryId: 'le1' });
-    expect(ok.updatedClaim.status).toBe('confirmed');
-    expect(ok.ledgerEntry?.kind).toBe('payment_confirmed');
-    expect(ok.ledgerEntry?.amountCents).toBe(350);
-
-    const cancelled = transitionClaim({ claim: pending, action: 'cancel', actorUserId: 'a', hostUserId: 'host', nowIso: '2027-01-02T01:00:00Z', ledgerEntryId: 'le2' });
-    expect(cancelled.updatedClaim.status).toBe('cancelled');
-    expect(cancelled.ledgerEntry).toBeNull();
-  });
-});
-```
+Assert:
+1. `compute_member_balances`: prepayment `2100` minus `350` debit = `-1750` (in credit); two `350` debits = `700` (arrears); signed `Adjustment` adds cleanly; `i64::MAX` overflow returns `Err(LedgerError::ArithmeticOverflow)`.
+2. `build_cycle_debits`: skips host and `Paused`/`Removed` members; produces deterministic member-ordered debits with `Debit` kind.
+3. `validate_new_claim`: rejects `0` cents (`InvalidAmount`) and duplicate `Pending` claim (`DuplicatePendingClaim`); allows new claim after prior claim is `Confirmed`/`Rejected`/`Cancelled`.
+4. `transition_claim`: blocks non-host `Confirm`/`Reject` (`Unauthorized`), blocks third-party `Cancel` (`Unauthorized`), blocks transitioning already-confirmed claim (`ClaimNotPending`), emits `PaymentConfirmed` entry on host `Confirm`, and emits `None` on host `Reject` or member/host `Cancel`.
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `pnpm --filter @cenvy/ledger-core test`
-Expected: FAIL (`Cannot find module '../src/ledger.js'`).
+Run: `cargo test -p ledger-core --test ledger_tests`
+Expected: FAIL.
 
-- [ ] **Step 3: Implement `packages/ledger-core/src/ledger.ts`**
+- [ ] **Step 3: Implement `ledger.rs` and export from `lib.rs`**
 
-Sum `'debit'` and `'one_off_debit'` positively, `'payment_confirmed'` and `'credit_prepay'` negatively, and `'adjustment'` by its signed `amountCents`. Enforce `claim.status === 'pending'`, host-only `'confirm'`/`'reject'`, and member-or-host `'cancel'`.
+Use `checked_add`/`checked_sub` for all balance accumulations; enforce `amount_cents <= i64::MAX as u64` before signed conversion.
 
-- [ ] **Step 4: Run test to verify it passes**
+- [ ] **Step 4: Run tests & clippy to verify pass**
 
-Run: `pnpm --filter @cenvy/ledger-core test`
+Run: `cargo test -p ledger-core && cargo clippy -p ledger-core --all-targets -- -D warnings`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add packages/ledger-core/src/ledger.ts packages/ledger-core/test/ledger.test.ts
-git commit -m "feat(ledger-core): implement append-only balances, cycle debits, and claim transitions"
+git add crates/ledger-core
+git commit -m "feat(ledger-core): implement append-only ledger balances, cycle debits, and claim transitions"
 ```
 
 ---
 
-### Task 4: Polite Escalating Reminder Evaluator & Public Barrel
+### Task 4: Polite Escalating Reminder Evaluator & Crate Polish
 
 **Files:**
-- Create: `packages/ledger-core/src/reminders.ts`
-- Create: `packages/ledger-core/src/index.ts`
-- Test: `packages/ledger-core/test/reminders.test.ts`
+- Create: `crates/ledger-core/src/reminders.rs`
+- Modify: `crates/ledger-core/src/lib.rs`
+- Test: `crates/ledger-core/tests/reminder_tests.rs`
 
 **Interfaces:**
-- Consumes: `Plan`, `PlanMember`, `PaymentClaim`, `ReminderTone`, `diffCivilDays`
+- Consumes: `Plan`, `PlanMember`, `PaymentClaim`, `ClaimStatus`, `ReminderTone`, `CivilDate`
 - Produces:
-  ```ts
-  export interface ReminderEvalInput {
-    plan: Plan;
-    latestCycle: { id: string; cycleKey: string; dueDate: string };
-    members: readonly PlanMember[];
-    balances: ReadonlyMap<string, number>;
-    pendingClaims: readonly PaymentClaim[];
-    sentOffsets: ReadonlySet<string>; // `${cycleId}:${memberUserId}:${offsetDays}`
-    todaySgt: string; // YYYY-MM-DD
+  ```rust
+  pub struct CycleRef<'a> {
+      pub id: &'a str,
+      pub cycle_key: &'a str,
+      pub due_date: CivilDate,
   }
-  export interface ReminderAction {
-    readonly planId: string;
-    readonly cycleId: string;
-    readonly memberUserId: string;
-    readonly offsetDays: number;
-    readonly tone: ReminderTone;
-    readonly amountOwedCents: number;
+  pub struct ReminderEvalInput<'a> {
+      pub plan: &'a Plan,
+      pub latest_cycle: CycleRef<'a>,
+      pub members: &'a [PlanMember],
+      pub balances: &'a BTreeMap<String, i64>,
+      pub pending_claims: &'a [PaymentClaim],
+      pub sent_offsets: &'a BTreeSet<(String, u16)>, // (member_user_id, offset_days) for latest_cycle
+      pub today_sgt: CivilDate,
   }
-  export function evaluateReminders(input: ReminderEvalInput): ReminderAction[];
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct ReminderAction {
+      pub plan_id: String,
+      pub cycle_id: String,
+      pub member_user_id: String,
+      pub offset_days: u16,
+      pub tone: ReminderTone,
+      pub amount_owed_cents: u64,
+  }
+  pub fn evaluate_reminders(input: &ReminderEvalInput<'_>) -> Vec<ReminderAction>;
   ```
 
-- [ ] **Step 1: Write the failing test in `packages/ledger-core/test/reminders.test.ts`**
+- [ ] **Step 1: Write failing `crates/ledger-core/tests/reminder_tests.rs`**
 
-```ts
-import { describe, expect, it } from 'vitest';
-import { evaluateReminders } from '../src/reminders.js';
-import type { Plan } from '../src/types.js';
-
-const plan: Plan = {
-  id: 'p1', chatId: '-1001', name: 'Spotify', hostUserId: 'host', totalCents: 2098,
-  cadence: 'monthly', anchorDay: 1, roundingMode: 'host_safe_ceil', hostParticipates: true,
-  reminderDays: [3, 7, 14], nextBillDate: '2027-02-01', cycleCount: 1, status: 'active',
-};
-
-describe('evaluateReminders', () => {
-  it('skips settled, credited, snoozed, pending-claim, and already-reminded members; escalates tone cleanly', () => {
-    const actions = evaluateReminders({
-      plan,
-      latestCycle: { id: 'c1', cycleKey: '2027-01', dueDate: '2027-01-01' },
-      members: [
-        { planId: 'p1', userId: 'owes_d7', status: 'active', snoozedUntilSgt: null },
-        { planId: 'p1', userId: 'in_credit', status: 'active', snoozedUntilSgt: null },
-        { planId: 'p1', userId: 'pending_claim', status: 'active', snoozedUntilSgt: null },
-        { planId: 'p1', userId: 'snoozed', status: 'active', snoozedUntilSgt: '2027-01-10' },
-        { planId: 'p1', userId: 'removed_owes', status: 'removed', snoozedUntilSgt: null },
-      ],
-      balances: new Map([['owes_d7', 350], ['in_credit', -700], ['pending_claim', 350], ['snoozed', 350], ['removed_owes', 700]]),
-      pendingClaims: [{ id: 'cl1', planId: 'p1', memberUserId: 'pending_claim', amountCents: 350, proofFileId: null, status: 'pending', reviewedBy: null, createdAt: '2027-01-02T00:00:00Z', reviewedAt: null }],
-      sentOffsets: new Set(['c1:owes_d7:3']),
-      todaySgt: '2027-01-08', // Day +7
-    });
-    expect(actions).toEqual([
-      { planId: 'p1', cycleId: 'c1', memberUserId: 'owes_d7', offsetDays: 7, tone: 'firm', amountOwedCents: 350 },
-      { planId: 'p1', cycleId: 'c1', memberUserId: 'removed_owes', offsetDays: 7, tone: 'firm', amountOwedCents: 700 },
-    ]);
-  });
-});
-```
+Assert:
+1. Skips settled (`0`), credited (`-700`), pending-claim, snoozed (`today < snoozed_until`), host, and already-sent-at-offset members.
+2. Includes `Removed` or `Paused` members who still owe arrears (`balance > 0`).
+3. Escalates tone accurately: `offset <= 3` -> `Gentle`, `4..=7` -> `Firm`, `> 7` -> `Final`.
+4. Returns deterministic output sorted by `member_user_id` ascending, and returns empty when `today_sgt < due_date` or `plan.status != PlanStatus::Active` (wait: check paused plans — paused plans still collect existing arrears if explicitly passed, or skip? Spec: skip only `Archived` plans; test both `Active` and `Archived`).
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `pnpm --filter @cenvy/ledger-core test`
-Expected: FAIL (`Cannot find module '../src/reminders.js'`).
+Run: `cargo test -p ledger-core --test reminder_tests`
+Expected: FAIL.
 
-- [ ] **Step 3: Implement `packages/ledger-core/src/reminders.ts` and `packages/ledger-core/src/index.ts`**
+- [ ] **Step 3: Implement `reminders.rs` and finalize `lib.rs` re-exports**
 
-Sort `plan.reminderDays` descending, pick the highest `offset <= elapsedDays`, skip if `sentOffsets.has(`${cycleId}:${userId}:${offset}`)`, skip if `balance <= 0`, skip if pending claim exists, skip if `snoozedUntilSgt && todaySgt < snoozedUntilSgt`. Map `offset <= 3` â†’ `'gentle'`, `<= 7` â†’ `'firm'`, `> 7` â†’ `'final'`. Export all modules from `src/index.ts`.
+Sort `plan.reminder_days` descending to pick the highest due offset `<= elapsed_days`; check `sent_offsets.contains(&(member.user_id, offset))`; skip host, skip `Archived` plan, skip `balance <= 0`, skip pending claim, skip active snooze; sort output by `member_user_id`.
 
-- [ ] **Step 4: Run tests and typecheck to verify pass**
+- [ ] **Step 4: Run full workspace tests, clippy, and fmt**
 
-Run: `pnpm --filter @cenvy/ledger-core test && pnpm --filter @cenvy/ledger-core exec tsc --noEmit`
-Expected: PASS (all tests green, zero TS errors).
+Run: `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && cargo fmt --check`
+Expected: PASS (0 warnings across both `paynow-qr` and `ledger-core`).
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add packages/ledger-core/src/reminders.ts packages/ledger-core/src/index.ts packages/ledger-core/test/reminders.test.ts
-git commit -m "feat(ledger-core): add polite escalating reminder evaluator and exports"
+git add crates/ledger-core
+git commit -m "feat(ledger-core): implement polite escalating reminder evaluator"
 ```
