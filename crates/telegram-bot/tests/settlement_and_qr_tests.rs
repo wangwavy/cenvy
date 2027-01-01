@@ -459,10 +459,9 @@ async fn qr_callback_sends_ephemeral_paynow_png_with_masked_proxy_and_exact_amou
 }
 
 #[tokio::test]
-async fn qr_callback_ephemeral_failure_falls_back_to_dm_when_opted_in() {
+async fn qr_callback_in_group_prefers_saveable_dm_when_opted_in_and_falls_back_to_ephemeral() {
     let repo = setup_repo().await;
     let api = MockTelegramApi::new();
-    api.fail_ephemeral_photo.store(true, Ordering::Relaxed);
     let ids = SeqIdGen::new();
     let ctx = make_ctx(&repo, &api, &ids);
 
@@ -483,7 +482,7 @@ async fn qr_callback_ephemeral_failure_falls_back_to_dm_when_opted_in() {
     let update = callback_update(
         2,
         "cq-qr-dm",
-        alice,
+        alice.clone(),
         GROUP_CHAT_ID,
         51,
         &CallbackAction::Qr {
@@ -493,30 +492,69 @@ async fn qr_callback_ephemeral_failure_falls_back_to_dm_when_opted_in() {
 
     handle_telegram_update(&update, &ctx)
         .await
-        .expect("handle qr dm fallback");
+        .expect("handle qr dm-first");
 
-    // First call was failed ephemeral, second call was direct DM photo.
-    let photos = api.sent_photos.lock().expect("lock");
-    assert_eq!(photos.len(), 2);
-    assert!(photos[0].ephemeral.is_some());
-    assert_eq!(photos[1].ephemeral, None);
-    assert_eq!(photos[1].chat_id.as_deref(), Some("20"));
-    assert!(photos[1].photo_png.starts_with(PNG_MAGIC));
-    let dm_caption = photos[1].caption.as_deref().expect("dm caption");
-    assert!(dm_caption.contains("S$3.50"));
-    assert!(dm_caption.contains(MASKED_MOBILE));
-    drop(photos);
+    // DM-opted-in caller gets a normal (non-ephemeral, saveable) DM photo on the first attempt!
+    {
+        let photos = api.sent_photos.lock().expect("lock");
+        assert_eq!(photos.len(), 1);
+        assert_eq!(photos[0].ephemeral, None);
+        assert_eq!(photos[0].chat_id.as_deref(), Some("20"));
+        assert!(photos[0].photo_png.starts_with(PNG_MAGIC));
+        let dm_caption = photos[0].caption.as_deref().expect("dm caption");
+        assert!(dm_caption.contains("S$3.50"));
+        assert!(dm_caption.contains(MASKED_MOBILE));
+    }
 
     // No public group message sent.
     assert!(api.sent_messages.lock().expect("lock").is_empty());
 
-    let answers = api.answered_callbacks.lock().expect("lock");
-    assert_eq!(answers.len(), 1);
-    assert_eq!(
-        answers[0].text.as_deref(),
-        Some("Sent your PayNow QR in DM!")
+    {
+        let answers = api.answered_callbacks.lock().expect("lock");
+        assert_eq!(answers.len(), 1);
+        assert_eq!(
+            answers[0].text.as_deref(),
+            Some("Sent PayNow QR to your DM (tap Save to Gallery)!")
+        );
+    }
+
+    // If DM photo fails (403 blocked), auto-disable DM and fall back to ephemeral in-group photo.
+    api.clear_records();
+    api.fail_dm_photo.store(true, Ordering::Relaxed);
+    let fallback_upd = callback_update(
+        21,
+        "cq-qr-dm-fallback-eph",
+        alice,
+        GROUP_CHAT_ID,
+        52,
+        &CallbackAction::Qr {
+            plan_id: "pln-1".to_string(),
+        },
     );
-    drop(answers);
+    handle_telegram_update(&fallback_upd, &ctx)
+        .await
+        .expect("dm fail -> ephemeral fallback");
+
+    {
+        let photos = api.sent_photos.lock().expect("lock");
+        assert_eq!(photos.len(), 2);
+        assert_eq!(photos[0].ephemeral, None);
+        assert!(photos[1].ephemeral.is_some());
+    }
+    assert!(
+        !repo
+            .get_user("20")
+            .await
+            .expect("get alice")
+            .expect("exists")
+            .dm_enabled
+    );
+    assert_eq!(
+        api.answered_callbacks.lock().expect("lock")[0]
+            .text
+            .as_deref(),
+        Some("PayNow QR sent!")
+    );
 
     let all_text = api.all_outbound_text();
     assert!(!all_text.contains(RAW_MOBILE_DIGITS));
@@ -580,14 +618,14 @@ async fn qr_callback_ephemeral_failure_falls_back_to_deeplink_without_leaking_ba
 }
 
 #[tokio::test]
-async fn qr_callback_settled_and_credited_members_receive_alert_and_no_photo() {
+async fn qr_callback_settled_credited_and_host_preview_send_editable_paynow_qr() {
     let repo = setup_repo().await;
     let api = MockTelegramApi::new();
     let ids = SeqIdGen::new();
     let ctx = make_ctx(&repo, &api, &ids);
 
     seed_plan(&repo, "pln-1", 10).await;
-    // Member 20 has 0 balance (no entries). Member 21 has -500 credit.
+    // Member 20 has 0 balance (no entries). Member 21 has -500 credit. Host is 10.
     repo.append_ledger_entry(&LedgerEntry {
         id: "led-c1".to_string(),
         plan_id: "pln-1".to_string(),
@@ -630,15 +668,54 @@ async fn qr_callback_settled_and_credited_members_receive_alert_and_no_photo() {
         .await
         .expect("credited qr");
 
-    assert!(api.sent_photos.lock().expect("lock").is_empty());
+    let host_preview = callback_update(
+        6,
+        "cq-host-preview",
+        user(10, "Host", None),
+        GROUP_CHAT_ID,
+        55,
+        &CallbackAction::Qr {
+            plan_id: "pln-1".to_string(),
+        },
+    );
+    handle_telegram_update(&host_preview, &ctx)
+        .await
+        .expect("host preview qr");
+
+    let photos = api.sent_photos.lock().expect("lock");
+    assert_eq!(photos.len(), 3);
+    for p in photos.iter() {
+        assert!(p.photo_png.starts_with(PNG_MAGIC));
+        assert_eq!(
+            p.reply_markup, None,
+            "editable QR must not attach an I Paid button"
+        );
+    }
+
+    let cap_settled = photos[0].caption.as_deref().expect("settled caption");
+    assert!(cap_settled.contains("Balance: <b>S$0.00</b>"));
+    assert!(cap_settled.contains("(editable amount)"));
+    assert!(cap_settled.contains(MASKED_MOBILE));
+
+    let cap_credit = photos[1].caption.as_deref().expect("credit caption");
+    assert!(cap_credit.contains("Credit: <b>S$5.00</b>"));
+    assert!(cap_credit.contains("(editable amount)"));
+
+    let cap_host = photos[2].caption.as_deref().expect("host caption");
+    assert!(cap_host.contains("Host Preview QR"));
+    assert!(cap_host.contains("(editable amount)"));
+    drop(photos);
+
     let answers = api.answered_callbacks.lock().expect("lock");
-    assert_eq!(answers.len(), 2);
-    assert_eq!(answers[0].show_alert, Some(true));
-    assert_eq!(answers[0].text.as_deref(), Some("You're all settled!"));
-    assert_eq!(answers[1].show_alert, Some(true));
-    let credit_text = answers[1].text.as_deref().expect("credit alert text");
-    assert!(credit_text.contains("S$5.00"));
-    assert!(credit_text.contains("credit"));
+    assert_eq!(answers.len(), 3);
+    for ans in answers.iter() {
+        assert_eq!(ans.show_alert, Some(false));
+        assert_eq!(ans.text.as_deref(), Some("PayNow QR sent!"));
+    }
+    drop(answers);
+
+    let all_text = api.all_outbound_text();
+    assert!(!all_text.contains(RAW_MOBILE_DIGITS));
 }
 
 #[tokio::test]
@@ -1827,4 +1904,242 @@ async fn direct_dm_403_in_qr_and_paid_auto_disables_dm_enabled() {
             .expect("exists")
             .dm_enabled
     );
+}
+
+#[tokio::test]
+async fn dm_qr_paid_toast_and_dm_settlement_confirm_reject_bulk_notify_members() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    // Seed a DM-hosted plan (chat_id == host_user_id == "10").
+    repo.upsert_user(
+        "10",
+        "Host",
+        Some("host"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("host");
+    repo.upsert_user(
+        "20",
+        "Alice",
+        Some("alice"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("alice");
+    repo.upsert_user("21", "Bob", Some("bob"), Some(true), Some(NOW_ISO), NOW_ISO)
+        .await
+        .expect("bob");
+    let proxy = PayNowProxy::parse(RAW_MOBILE).expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-dm-settle".to_string(),
+        chat_id: "10".to_string(),
+        name: "iCloud+".to_string(),
+        host_user_id: "10".to_string(),
+        proxy,
+        total_cents: 1200,
+        cadence: Cadence::Monthly,
+        anchor_day: 1,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        reminder_days: vec![3, 7, 14],
+        next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create dm plan");
+
+    let host = user(10, "Host", Some("host"));
+    let alice = user(20, "Alice", Some("alice"));
+    let bob = user(21, "Bob", Some("bob"));
+
+    let dm_cb_update =
+        |update_id: i64, cq_id: &str, from: TelegramUser, action: &CallbackAction| TelegramUpdate {
+            update_id,
+            message: None,
+            callback_query: Some(TelegramCallbackQuery {
+                id: cq_id.to_string(),
+                from: from.clone(),
+                message: Some(TelegramMessage {
+                    message_id: update_id,
+                    from: None,
+                    chat: TelegramChat {
+                        id: from.id,
+                        chat_type: "private".to_string(),
+                        title: None,
+                        username: from.username.clone(),
+                    },
+                    text: Some("dm card".to_string()),
+                    caption: None,
+                    photo: Vec::new(),
+                    reply_to_message: None,
+                }),
+                data: Some(encode_callback(action).expect("encode")),
+            }),
+        };
+
+    // 1. Tapping Paid at S$0.00 returns helpful /billnow or /credit toast.
+    handle_telegram_update(
+        &dm_cb_update(
+            300,
+            "cq-paid-zero",
+            alice.clone(),
+            &CallbackAction::Paid {
+                plan_id: "pln-dm-settle".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("paid zero");
+    assert_eq!(
+        api.answered_callbacks.lock().expect("lock")[0]
+            .text
+            .as_deref(),
+        Some("No bill due yet. Ask the host to run /billnow or /credit.")
+    );
+
+    // 2. Host taps Preview QR in private DM -> non-ephemeral saveable photo straight to DM.
+    api.clear_records();
+    handle_telegram_update(
+        &dm_cb_update(
+            301,
+            "cq-dm-host-qr",
+            host.clone(),
+            &CallbackAction::Qr {
+                plan_id: "pln-dm-settle".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("dm host qr");
+    {
+        let photos = api.sent_photos.lock().expect("lock");
+        assert_eq!(photos.len(), 1);
+        assert_eq!(photos[0].chat_id.as_deref(), Some("10"));
+        assert_eq!(photos[0].ephemeral, None);
+        assert!(
+            photos[0]
+                .caption
+                .as_deref()
+                .unwrap_or("")
+                .contains("Host Preview QR")
+        );
+    }
+
+    // 3. Debit Alice and Bob; Alice taps Paid in DM -> confirmation card goes directly to host DM ("10").
+    add_debit(&repo, "led-dm-a", "pln-dm-settle", 20, 400).await;
+    add_debit(&repo, "led-dm-b", "pln-dm-settle", 21, 400).await;
+
+    api.clear_records();
+    handle_telegram_update(
+        &dm_cb_update(
+            302,
+            "cq-alice-paid-dm",
+            alice.clone(),
+            &CallbackAction::Paid {
+                plan_id: "pln-dm-settle".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("alice paid in dm");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].chat_id.as_deref(), Some("10"));
+        assert!(msgs[0].text.contains("S$4.00"));
+    }
+    let alice_claim_id = repo
+        .list_pending_claims("pln-dm-settle")
+        .await
+        .expect("claims")[0]
+        .id
+        .clone();
+
+    // 4. Host rejects Alice's claim in DM -> Alice gets rejection DM.
+    api.clear_records();
+    handle_telegram_update(
+        &dm_cb_update(
+            303,
+            "cq-host-reject-dm",
+            host.clone(),
+            &CallbackAction::RejectClaim {
+                claim_id: alice_claim_id,
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("host reject in dm");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].chat_id.as_deref(), Some("20"));
+        assert!(msgs[0].text.contains("not received"));
+        assert!(msgs[0].text.contains("S$4.00"));
+    }
+
+    // 5. Alice retries Paid and Bob taps Paid; host uses BulkConfirm in DM -> both get confirmation DMs!
+    api.clear_records();
+    handle_telegram_update(
+        &dm_cb_update(
+            304,
+            "cq-alice-paid-2",
+            alice,
+            &CallbackAction::Paid {
+                plan_id: "pln-dm-settle".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("alice retry paid");
+    handle_telegram_update(
+        &dm_cb_update(
+            305,
+            "cq-bob-paid",
+            bob,
+            &CallbackAction::Paid {
+                plan_id: "pln-dm-settle".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("bob paid");
+
+    api.clear_records();
+    handle_telegram_update(
+        &dm_cb_update(
+            306,
+            "cq-host-bulk-dm",
+            host,
+            &CallbackAction::BulkConfirm {
+                plan_id: "pln-dm-settle".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("host bulk confirm in dm");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert_eq!(msgs.len(), 2);
+        let recipients: Vec<Option<&str>> = msgs.iter().map(|m| m.chat_id.as_deref()).collect();
+        assert!(recipients.contains(&Some("20")));
+        assert!(recipients.contains(&Some("21")));
+        for msg in msgs.iter() {
+            assert!(msg.text.contains("✅ Confirmed: <b>S$4.00</b>"));
+        }
+    }
 }

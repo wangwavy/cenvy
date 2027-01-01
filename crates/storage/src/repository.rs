@@ -495,6 +495,34 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         rows.iter().map(parse_plan_row).collect()
     }
 
+    /// Lists all non-archived plans where `user_id` is the host or a non-removed member.
+    pub async fn list_plans_for_user(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<PlanRecord>, StorageError> {
+        let sql = format!(
+            "{SELECT_PLAN_COLUMNS} \
+             WHERE status != 'archived' \
+               AND (host_user_id = ? \
+                    OR EXISTS (SELECT 1 FROM plan_members \
+                               WHERE plan_members.plan_id = plans.id \
+                                 AND plan_members.user_id = ? \
+                                 AND plan_members.status != 'removed')) \
+             ORDER BY created_at ASC, id ASC"
+        );
+        let rows = self
+            .exec
+            .query_all(
+                &sql,
+                &[
+                    SqlValue::Text(user_id.to_owned()),
+                    SqlValue::Text(user_id.to_owned()),
+                ],
+            )
+            .await?;
+        rows.iter().map(parse_plan_row).collect()
+    }
+
     /// Lists all active plans across all chats ordered by next bill date.
     pub async fn list_active_plans_all(&self) -> Result<Vec<PlanRecord>, StorageError> {
         let sql = format!(

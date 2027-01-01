@@ -37,79 +37,125 @@ pub(crate) enum MemberQrOutcome {
     Message(String),
 }
 
-/// Builds a PayNow QR PNG, standardized caption, and `✅ I Paid` keyboard with a 14-day expiry.
+/// Builds a PayNow QR PNG, standardized caption, and optional `✅ I Paid` keyboard.
+///
+/// - When `balance_cents > 0`: locked-amount QR with 14-day expiry and `[ ✅ I Paid {amt} ]`.
+/// - When `balance_cents <= 0`: editable-amount QR (host preview, credit, or settled) without expiry or `I Paid`.
 pub(crate) fn build_member_qr_artifact(
     plan_record: &PlanRecord,
     proxy: &PayNowProxy,
     balance_cents: i64,
+    caller_user_id: &str,
     today_sgt: CivilDate,
+    cycle_key: Option<&str>,
 ) -> Result<MemberQrArtifact, BotError> {
-    let amount_cents = u64::try_from(balance_cents).map_err(|_| LedgerError::InvalidAmount)?;
-    let reference = build_paynow_reference(&plan_record.plan.name, today_sgt);
-    let expiry_date = today_sgt.add_days(QR_EXPIRY_DAYS)?;
-    let expiry_sgt = format!(
-        "{:04}{:02}{:02}",
-        expiry_date.year(),
-        expiry_date.month(),
-        expiry_date.day()
-    );
+    let escaped_name = escape_html(&plan_record.plan.name);
+    let escaped_mask = escape_html(&plan_record.paynow_proxy_mask);
 
-    let qr = generate_paynow_qr_png(
-        &PayNowPayloadOptions {
-            proxy,
-            amount_cents: Some(amount_cents),
-            editable: false,
-            expiry_sgt: Some(&expiry_sgt),
-            merchant_name: Some(&plan_record.plan.name),
-            reference: Some(&reference),
-        },
-        PngOptions::default(),
-    )?;
+    if balance_cents > 0 {
+        let amount_cents = u64::try_from(balance_cents).map_err(|_| LedgerError::InvalidAmount)?;
+        let reference = build_paynow_reference(&plan_record.plan.name, today_sgt);
+        let expiry_date = today_sgt.add_days(QR_EXPIRY_DAYS)?;
+        let expiry_sgt = format!(
+            "{:04}{:02}{:02}",
+            expiry_date.year(),
+            expiry_date.month(),
+            expiry_date.day()
+        );
 
-    let amount_str = format_sgd(balance_cents);
-    let caption = format!(
-        "<b>{}</b> — <b>{}</b>\nPayNow: <code>{}</code> • Ref: <code>{}</code>\nScan to pay, then tap <b>I Paid</b>.",
-        escape_html(&plan_record.plan.name),
-        amount_str,
-        escape_html(&plan_record.paynow_proxy_mask),
-        escape_html(&reference),
-    );
-    let reply_markup = callback_button(
-        format!("✅ I Paid {amount_str}"),
-        &CallbackAction::Paid {
-            plan_id: plan_record.plan.id.clone(),
-        },
-    )
-    .map(|btn| {
-        ReplyMarkup::InlineKeyboard(InlineKeyboardMarkup {
-            inline_keyboard: vec![vec![btn]],
+        let qr = generate_paynow_qr_png(
+            &PayNowPayloadOptions {
+                proxy,
+                amount_cents: Some(amount_cents),
+                editable: false,
+                expiry_sgt: Some(&expiry_sgt),
+                merchant_name: Some(&plan_record.plan.name),
+                reference: Some(&reference),
+            },
+            PngOptions::default(),
+        )?;
+
+        let amount_str = format_sgd(balance_cents);
+        let header = match cycle_key {
+            Some(ck) => format!(
+                "<b>{escaped_name}</b> (<code>{}</code>) — <b>{amount_str}</b>",
+                escape_html(ck)
+            ),
+            None => format!("<b>{escaped_name}</b> — <b>{amount_str}</b>"),
+        };
+        let caption = format!(
+            "{header}\nPayNow: <code>{escaped_mask}</code> • Ref: <code>{}</code>\nSave to gallery or scan, then tap <b>I Paid</b>.",
+            escape_html(&reference),
+        );
+        let reply_markup = callback_button(
+            format!("✅ I Paid {amount_str}"),
+            &CallbackAction::Paid {
+                plan_id: plan_record.plan.id.clone(),
+            },
+        )
+        .map(|btn| {
+            ReplyMarkup::InlineKeyboard(InlineKeyboardMarkup {
+                inline_keyboard: vec![vec![btn]],
+            })
+        });
+
+        Ok(MemberQrArtifact {
+            photo_png: qr.png,
+            filename: format!("paynow-{}.png", plan_record.plan.id),
+            caption,
+            reply_markup,
         })
-    });
+    } else {
+        let reference = build_editable_paynow_reference(&plan_record.plan.name);
+        let qr = generate_paynow_qr_png(
+            &PayNowPayloadOptions {
+                proxy,
+                amount_cents: None,
+                editable: true,
+                expiry_sgt: None,
+                merchant_name: Some(&plan_record.plan.name),
+                reference: Some(&reference),
+            },
+            PngOptions::default(),
+        )?;
 
-    Ok(MemberQrArtifact {
-        photo_png: qr.png,
-        filename: format!("paynow-{}.png", plan_record.plan.id),
-        caption,
-        reply_markup,
-    })
+        let caption = if caller_user_id == plan_record.plan.host_user_id {
+            format!(
+                "<b>{escaped_name}</b> — Host Preview QR\n\
+                 PayNow: <code>{escaped_mask}</code> (editable amount)\n\
+                 Save to gallery or forward to friends."
+            )
+        } else if balance_cents < 0 {
+            let credit = format_sgd_abs(balance_cents);
+            format!(
+                "<b>{escaped_name}</b> — Credit: <b>{credit}</b>\n\
+                 PayNow: <code>{escaped_mask}</code> (editable amount)\n\
+                 You're paid ahead. Save this QR if topping up early."
+            )
+        } else {
+            format!(
+                "<b>{escaped_name}</b> — Balance: <b>S$0.00</b>\n\
+                 PayNow: <code>{escaped_mask}</code> (editable amount)\n\
+                 No bill due yet — save this QR to pay early, or wait for billing day."
+            )
+        };
+
+        Ok(MemberQrArtifact {
+            photo_png: qr.png,
+            filename: format!("paynow-{}.png", plan_record.plan.id),
+            caption,
+            reply_markup: None,
+        })
+    }
 }
 
-/// Validates balance/redaction state, loads the plan's PayNow proxy, and builds a QR artifact.
+/// Validates redaction state, loads the plan's PayNow proxy, and builds a QR artifact.
 pub(crate) async fn prepare_member_qr<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     plan_record: &PlanRecord,
     balance_cents: i64,
+    caller_user_id: &str,
 ) -> Result<MemberQrOutcome, BotError> {
-    if balance_cents == 0 {
-        return Ok(MemberQrOutcome::Message("You're all settled!".to_string()));
-    }
-    if balance_cents < 0 {
-        let credit = format_sgd_abs(balance_cents);
-        return Ok(MemberQrOutcome::Message(format!(
-            "You're in credit ({credit}) — nothing to pay!"
-        )));
-    }
-
     if plan_record.paynow_proxy_mask == "REDACTED" {
         return Ok(MemberQrOutcome::Message(
             "This plan's PayNow details have been redacted.".to_string(),
@@ -126,7 +172,14 @@ pub(crate) async fn prepare_member_qr<E: SqlExecutor, A: TelegramApi, I: IdGener
         ));
     };
 
-    let artifact = build_member_qr_artifact(plan_record, &proxy, balance_cents, ctx.today_sgt())?;
+    let artifact = build_member_qr_artifact(
+        plan_record,
+        &proxy,
+        balance_cents,
+        caller_user_id,
+        ctx.today_sgt(),
+        None,
+    )?;
     Ok(MemberQrOutcome::Ready(artifact))
 }
 
@@ -287,7 +340,7 @@ async fn handle_qr<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     let user_id = cq.from.id.to_string();
     let bal = balances.get(&user_id).copied().unwrap_or(0);
 
-    let artifact = match prepare_member_qr(ctx, &plan_record, bal).await {
+    let artifact = match prepare_member_qr(ctx, &plan_record, bal, &user_id).await {
         Ok(MemberQrOutcome::Ready(artifact)) => artifact,
         Ok(MemberQrOutcome::Message(message)) => {
             answer_callback(ctx, &cq.id, &message, true, answered).await?;
@@ -300,16 +353,76 @@ async fn handle_qr<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         }
     };
 
-    // Primary: Bot API 10.3 ephemeral private photo bound to this callback query.
+    let tapped_in_dm = cq
+        .message
+        .as_ref()
+        .is_some_and(|m| m.chat.chat_type == "private");
+
+    // In private DM: always send a normal (non-ephemeral) photo so the user can Save to Gallery.
+    if tapped_in_dm {
+        ctx.api
+            .send_photo(SendPhotoRequest {
+                chat_id: Some(user_id),
+                photo_png: artifact.photo_png,
+                filename: artifact.filename,
+                caption: Some(artifact.caption),
+                parse_mode: Some("HTML"),
+                reply_markup: artifact.reply_markup,
+                ephemeral: None,
+            })
+            .await?;
+        answer_callback(ctx, &cq.id, "PayNow QR sent!", false, answered).await?;
+        return Ok(());
+    }
+
+    // In a group chat: prefer saveable private DM photo first when the caller has dm_enabled == true.
+    let dm_enabled = matches!(ctx.repo.get_user(&user_id).await, Ok(Some(u)) if u.dm_enabled);
+    if dm_enabled {
+        let dm_res = ctx
+            .api
+            .send_photo(SendPhotoRequest {
+                chat_id: Some(user_id.clone()),
+                photo_png: artifact.photo_png.clone(),
+                filename: artifact.filename.clone(),
+                caption: Some(artifact.caption.clone()),
+                parse_mode: Some("HTML"),
+                reply_markup: artifact.reply_markup.clone(),
+                ephemeral: None,
+            })
+            .await;
+
+        match dm_res {
+            Ok(_) => {
+                answer_callback(
+                    ctx,
+                    &cq.id,
+                    "Sent PayNow QR to your DM (tap Save to Gallery)!",
+                    false,
+                    answered,
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(err) if err.is_forbidden() => {
+                let _ = ctx
+                    .repo
+                    .set_user_dm_enabled(&user_id, false, ctx.now_iso)
+                    .await;
+            }
+            Err(_) => {}
+        }
+    }
+
+    // Group primary (when DM not enabled) / fallback (when DM failed): Bot API 10.3 ephemeral private photo.
     let ephemeral_res = ctx
         .api
         .send_photo(SendPhotoRequest {
             chat_id: None,
-            photo_png: artifact.photo_png.clone(),
-            filename: artifact.filename.clone(),
-            caption: Some(artifact.caption.clone()),
+            photo_png: artifact.photo_png,
+            filename: artifact.filename,
+            caption: Some(artifact.caption),
             parse_mode: Some("HTML"),
-            reply_markup: artifact.reply_markup.clone(),
+            reply_markup: artifact.reply_markup,
             ephemeral: Some(EphemeralMessageParameters {
                 callback_query_id: Some(cq.id.clone()),
                 receiver_user_id: None,
@@ -323,39 +436,7 @@ async fn handle_qr<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         return Ok(());
     }
 
-    // Fallback 1: Direct DM photo when caller previously opted in via `/start`.
-    let dm_enabled = matches!(ctx.repo.get_user(&user_id).await, Ok(Some(u)) if u.dm_enabled);
-
-    if dm_enabled {
-        let dm_res = ctx
-            .api
-            .send_photo(SendPhotoRequest {
-                chat_id: Some(user_id.clone()),
-                photo_png: artifact.photo_png,
-                filename: artifact.filename,
-                caption: Some(artifact.caption),
-                parse_mode: Some("HTML"),
-                reply_markup: artifact.reply_markup,
-                ephemeral: None,
-            })
-            .await;
-
-        match dm_res {
-            Ok(_) => {
-                answer_callback(ctx, &cq.id, "Sent your PayNow QR in DM!", false, answered).await?;
-                return Ok(());
-            }
-            Err(err) if err.is_forbidden() => {
-                let _ = ctx
-                    .repo
-                    .set_user_dm_enabled(&user_id, false, ctx.now_iso)
-                    .await;
-            }
-            Err(_) => {}
-        }
-    }
-
-    // Fallback 2: Deep-link prompt in group (never leaking the member's balance publicly).
+    // Final fallback: Deep-link prompt in group (never leaking the member's balance publicly).
     answer_callback(
         ctx,
         &cq.id,
@@ -426,7 +507,14 @@ async fn handle_paid<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     let user_id = cq.from.id.to_string();
     let bal = balances.get(&user_id).copied().unwrap_or(0);
     if bal <= 0 {
-        answer_callback(ctx, &cq.id, "You're already settled!", true, answered).await?;
+        answer_callback(
+            ctx,
+            &cq.id,
+            "No bill due yet. Ask the host to run /billnow or /credit.",
+            true,
+            answered,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -503,10 +591,22 @@ async fn handle_paid<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     );
     let card_kb = host_confirm_keyboard(&claim_id, plan_id);
 
+    let is_dm_plan = !plan_record.plan.chat_id.starts_with('-');
+    let tapped_in_dm = cq
+        .message
+        .as_ref()
+        .is_some_and(|m| m.chat.chat_type == "private");
+    let send_directly_to_host_dm = is_dm_plan || tapped_in_dm;
+    let primary_chat_id = if send_directly_to_host_dm {
+        plan_record.plan.host_user_id.clone()
+    } else {
+        plan_record.plan.chat_id.clone()
+    };
+
     if let Err(err) = ctx
         .api
         .send_message(SendMessageRequest {
-            chat_id: Some(plan_record.plan.chat_id.clone()),
+            chat_id: Some(primary_chat_id),
             text: card_text.clone(),
             parse_mode: Some("HTML"),
             reply_to_message_id: None,
@@ -515,6 +615,12 @@ async fn handle_paid<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         })
         .await
     {
+        if send_directly_to_host_dm && err.is_forbidden() {
+            let _ = ctx
+                .repo
+                .set_user_dm_enabled(&plan_record.plan.host_user_id, false, ctx.now_iso)
+                .await;
+        }
         if let Ok(cancel) = transition_claim(
             &claim,
             ClaimAction::Cancel,
@@ -531,8 +637,9 @@ async fn handle_paid<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         return Err(err.into());
     }
 
-    // Best-effort host DM copy when the host has opted into DM notifications.
-    if plan_record.plan.host_user_id != plan_record.plan.chat_id
+    // Best-effort host DM copy when tapped in a group chat and the host has opted into DMs.
+    if !send_directly_to_host_dm
+        && plan_record.plan.host_user_id != plan_record.plan.chat_id
         && let Ok(Some(host_user)) = ctx.repo.get_user(&plan_record.plan.host_user_id).await
         && host_user.dm_enabled
         && let Err(err) = ctx
@@ -646,29 +753,45 @@ async fn handle_review_claim<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         return Ok(());
     }
 
-    let member_name = if let Ok(Some(u)) = ctx.repo.get_user(&claim.member_user_id).await {
-        u.display_name
-    } else {
-        format!("User {}", claim.member_user_id)
-    };
+    let member_user = ctx
+        .repo
+        .get_user(&claim.member_user_id)
+        .await
+        .ok()
+        .flatten();
+    let member_name = member_user
+        .as_ref()
+        .map(|u| u.display_name.clone())
+        .unwrap_or_else(|| format!("User {}", claim.member_user_id));
+    let member_dm_enabled = member_user.as_ref().is_some_and(|u| u.dm_enabled);
     let member_mention = format_user_mention(&claim.member_user_id, &member_name);
     let amount_str = format_sgd_u64(claim.amount_cents);
     let escaped_plan = escape_html(&plan_record.plan.name);
 
-    let (toast, updated_html) = match action {
+    let (toast, updated_html, member_dm_text) = match action {
         ClaimAction::Confirm => (
             format!("Confirmed {amount_str}!"),
             format!("✓ Confirmed <b>{amount_str}</b> from {member_mention} ({escaped_plan})."),
+            format!("✅ Confirmed: <b>{amount_str}</b> for <b>{escaped_plan}</b>."),
         ),
         ClaimAction::Reject | ClaimAction::Cancel => (
             "Marked not received.".to_string(),
             format!(
                 "✗ Marked not received — <b>{amount_str}</b> from {member_mention} ({escaped_plan})."
             ),
+            format!(
+                "❌ Host marked <b>{amount_str}</b> for <b>{escaped_plan}</b> as not received. Please check with them."
+            ),
         ),
     };
 
     answer_callback(ctx, &cq.id, &toast, false, answered).await?;
+
+    let is_dm_plan = !plan_record.plan.chat_id.starts_with('-');
+    let reviewed_in_dm = cq
+        .message
+        .as_ref()
+        .is_some_and(|m| m.chat.chat_type == "private");
 
     if let Some(msg) = &cq.message {
         edit_or_send(
@@ -690,6 +813,13 @@ async fn handle_review_claim<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 ephemeral: None,
             })
             .await?;
+    }
+
+    if (is_dm_plan || reviewed_in_dm)
+        && member_dm_enabled
+        && claim.member_user_id != plan_record.plan.host_user_id
+    {
+        notify_member_dm_best_effort(ctx, &claim.member_user_id, member_dm_text).await;
     }
 
     Ok(())
@@ -722,6 +852,7 @@ async fn handle_bulk_confirm<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     let pending = ctx.repo.list_pending_claims(plan_id).await?;
     let mut confirmed_count = 0usize;
     let mut total_confirmed_cents = 0u64;
+    let mut confirmed_claims: Vec<(String, u64)> = Vec::new();
 
     for claim in pending {
         let ledger_entry_id = ctx.ids.next_id("led");
@@ -755,6 +886,7 @@ async fn handle_bulk_confirm<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         {
             confirmed_count += 1;
             total_confirmed_cents = total_confirmed_cents.saturating_add(claim.amount_cents);
+            confirmed_claims.push((claim.member_user_id, claim.amount_cents));
         }
     }
 
@@ -768,14 +900,20 @@ async fn handle_bulk_confirm<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     } else {
         "payments"
     };
+    let escaped_plan = escape_html(&plan_record.plan.name);
     let toast = format!("Confirmed {confirmed_count} {noun}.");
     let summary_html = format!(
-        "✓ Confirmed {confirmed_count} pending {noun} (<b>{}</b>) for <b>{}</b>.",
+        "✓ Confirmed {confirmed_count} pending {noun} (<b>{}</b>) for <b>{escaped_plan}</b>.",
         format_sgd_u64(total_confirmed_cents),
-        escape_html(&plan_record.plan.name)
     );
 
     answer_callback(ctx, &cq.id, &toast, false, answered).await?;
+
+    let is_dm_plan = !plan_record.plan.chat_id.starts_with('-');
+    let reviewed_in_dm = cq
+        .message
+        .as_ref()
+        .is_some_and(|m| m.chat.chat_type == "private");
 
     if let Some(msg) = &cq.message {
         edit_or_send(
@@ -797,6 +935,20 @@ async fn handle_bulk_confirm<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 ephemeral: None,
             })
             .await?;
+    }
+
+    if is_dm_plan || reviewed_in_dm {
+        for (member_user_id, amount_cents) in confirmed_claims {
+            if member_user_id != plan_record.plan.host_user_id
+                && matches!(ctx.repo.get_user(&member_user_id).await, Ok(Some(u)) if u.dm_enabled)
+            {
+                let text = format!(
+                    "✅ Confirmed: <b>{}</b> for <b>{escaped_plan}</b>.",
+                    format_sgd_u64(amount_cents)
+                );
+                notify_member_dm_best_effort(ctx, &member_user_id, text).await;
+            }
+        }
     }
 
     Ok(())
@@ -892,6 +1044,45 @@ fn build_paynow_reference(plan_name: &str, today_sgt: CivilDate) -> String {
         short_plan.push_str("CENVY");
     }
     format!("{short_plan}-{cycle_compact}")
+}
+
+/// Builds a `<= 25`-byte ASCII PayNow reference string `"{short_plan}"` for editable-amount QRs.
+fn build_editable_paynow_reference(plan_name: &str) -> String {
+    let mut short_plan: String = plan_name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(MAX_PAYNOW_REF_LEN)
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if short_plan.is_empty() {
+        short_plan.push_str("CENVY");
+    }
+    short_plan
+}
+
+async fn notify_member_dm_best_effort<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    member_user_id: &str,
+    text: String,
+) {
+    if let Err(err) = ctx
+        .api
+        .send_message(SendMessageRequest {
+            chat_id: Some(member_user_id.to_owned()),
+            text,
+            parse_mode: Some("HTML"),
+            reply_to_message_id: None,
+            reply_markup: None,
+            ephemeral: None,
+        })
+        .await
+        && err.is_forbidden()
+    {
+        let _ = ctx
+            .repo
+            .set_user_dm_enabled(member_user_id, false, ctx.now_iso)
+            .await;
+    }
 }
 
 async fn answer_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(

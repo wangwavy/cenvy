@@ -23,11 +23,12 @@ pub struct PollBatchStats {
     pub next_offset: i64,
 }
 
-/// Returns the 10 Telegram slash commands registered via `setMyCommands`.
+/// Returns the 11 Telegram slash commands registered via `setMyCommands`.
 pub fn default_bot_commands() -> Value {
     json!([
         { "command": "start", "description": "Start Cenvy" },
         { "command": "newplan", "description": "Create a shared plan" },
+        { "command": "billnow", "description": "Bill this cycle now (host)" },
         { "command": "status", "description": "View plans and balances" },
         { "command": "credit", "description": "Log advance payment (host)" },
         { "command": "editplan", "description": "Edit, pause, or archive a plan" },
@@ -39,7 +40,7 @@ pub fn default_bot_commands() -> Value {
     ])
 }
 
-/// Registers Cenvy's 10 bot commands with Telegram's `setMyCommands` endpoint.
+/// Registers Cenvy's 11 bot commands with Telegram's `setMyCommands` endpoint.
 pub async fn register_bot_commands<A: TelegramApi>(api: &A) -> Result<(), RuntimeError> {
     api.raw_call(
         "setMyCommands",

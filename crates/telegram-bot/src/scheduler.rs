@@ -10,7 +10,8 @@ use storage::{OutboxOutcome, PlanPatch, PlanRecord, RecordCycleInput, SqlExecuto
 use crate::callbacks::CallbackAction;
 use crate::context::{BotContext, BotError, IdGenerator};
 use crate::formatting::{
-    MemberBalanceDisplay, ReminderMember, format_billing_card, format_reminder_text,
+    MemberBalanceDisplay, ReminderMember, escape_html, format_billing_card, format_reminder_text,
+    format_sgd,
 };
 use crate::setup_flow::callback_button;
 use crate::telegram_api::{
@@ -137,6 +138,9 @@ async fn enqueue_due_cycles<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
             continue;
         }
 
+        let billed_member_ids: Vec<String> =
+            debits.iter().map(|d| d.member_user_id.clone()).collect();
+
         let created = ctx
             .repo
             .record_cycle_with_debits(&RecordCycleInput {
@@ -199,6 +203,53 @@ async fn enqueue_due_cycles<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 ctx.now_iso,
             )
             .await?;
+
+        // Enqueue individual DM billing cards for DM-enabled non-host members with balance > 0.
+        populate_user_cache(ctx, user_cache, &billed_member_ids).await?;
+        let dm_kb = dm_billing_keyboard(&plan_rec.plan.id);
+        let escaped_plan_name = escape_html(&plan_rec.plan.name);
+        let escaped_cycle_key = escape_html(&cycle_key);
+        let escaped_mask = escape_html(&plan_rec.paynow_proxy_mask);
+
+        for member_user_id in &billed_member_ids {
+            if member_user_id == &plan_rec.plan.host_user_id
+                || member_user_id == &plan_rec.plan.chat_id
+            {
+                continue;
+            }
+            let balance_cents = balances.get(member_user_id).copied().unwrap_or(0);
+            if balance_cents <= 0 {
+                continue;
+            }
+            let dm_enabled = user_cache
+                .get(member_user_id)
+                .and_then(|u| u.as_ref())
+                .is_some_and(|u| u.dm_enabled);
+            if !dm_enabled {
+                continue;
+            }
+
+            let dm_text = format!(
+                "💳 <b>{escaped_plan_name}</b> (<code>{escaped_cycle_key}</code>)\n\
+                 Your share: <b>{}</b> • PayNow: <code>{escaped_mask}</code>\n\
+                 Tap below for your saveable PayNow QR.",
+                format_sgd(balance_cents),
+            );
+            let dm_payload = serialize_send_message(member_user_id, dm_text, dm_kb.clone())?;
+            let dm_dedupe_key =
+                format!("bill_dm:{}:{cycle_key}:{member_user_id}", plan_rec.plan.id);
+            let dm_outbox_id = ctx.ids.next_id("obx");
+            ctx.repo
+                .enqueue_outbox(
+                    &dm_outbox_id,
+                    &dm_dedupe_key,
+                    member_user_id,
+                    "sendMessage",
+                    &dm_payload,
+                    ctx.now_iso,
+                )
+                .await?;
+        }
     }
 
     Ok(())
@@ -213,9 +264,24 @@ async fn enqueue_due_reminders<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     let plans: Vec<PlanRecord> = ctx.repo.list_non_archived_plans_all().await?;
 
     for plan_rec in &plans {
+        if plan_rec.plan.reminder_days.is_empty() {
+            continue;
+        }
         let Some(latest_cycle) = ctx.repo.get_latest_cycle(&plan_rec.plan.id).await? else {
             continue;
         };
+        if today_sgt < latest_cycle.due_date {
+            continue;
+        }
+        let elapsed_days = latest_cycle.due_date.diff_days(today_sgt);
+        if !plan_rec
+            .plan
+            .reminder_days
+            .iter()
+            .any(|&days| i64::from(days) <= elapsed_days)
+        {
+            continue;
+        }
 
         let members = ctx.repo.list_plan_members(&plan_rec.plan.id).await?;
         let entries = ctx.repo.list_ledger_entries(&plan_rec.plan.id).await?;
@@ -512,6 +578,21 @@ async fn populate_user_cache<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
 }
 
 fn billing_card_keyboard(plan_id: &str, chat_id: &str, bot_username: &str) -> InlineKeyboardMarkup {
+    let mut rows = dm_billing_keyboard(plan_id).inline_keyboard;
+
+    if chat_id.starts_with('-') {
+        rows.push(vec![InlineKeyboardButton::url(
+            "🔔 DM Reminders",
+            format!("https://t.me/{bot_username}?start=dm_{chat_id}"),
+        )]);
+    }
+
+    InlineKeyboardMarkup {
+        inline_keyboard: rows,
+    }
+}
+
+fn dm_billing_keyboard(plan_id: &str) -> InlineKeyboardMarkup {
     let mut rows = Vec::new();
     let mut action_row = Vec::new();
     if let Some(btn) = callback_button(
@@ -533,11 +614,6 @@ fn billing_card_keyboard(plan_id: &str, chat_id: &str, bot_username: &str) -> In
     if !action_row.is_empty() {
         rows.push(action_row);
     }
-
-    rows.push(vec![InlineKeyboardButton::url(
-        "🔔 DM Reminders",
-        format!("https://t.me/{bot_username}?start=dm_{chat_id}"),
-    )]);
 
     InlineKeyboardMarkup {
         inline_keyboard: rows,

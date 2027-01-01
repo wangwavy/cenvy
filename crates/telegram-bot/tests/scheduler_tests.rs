@@ -368,7 +368,7 @@ async fn billing_skips_before_0900_sgt_and_bills_at_0900_sgt() {
     );
     assert_eq!(plan_before.plan.cycle_count, 0);
 
-    // 09:00 SGT -> bills due plan, advances next_bill_date, drains 1 group card.
+    // 09:00 SGT -> bills due plan, advances next_bill_date, drains 1 group card + 1 DM card (Alice only).
     let ctx_due = make_ctx(&repo, &api, &ids, T_0900_SGT_UNIX, T_0900_SGT_ISO);
     let stats_due = run_scheduled_tick(&ctx_due, ScheduledTickOptions::default())
         .await
@@ -378,7 +378,7 @@ async fn billing_skips_before_0900_sgt_and_bills_at_0900_sgt() {
         TickStats {
             cycles_created: 1,
             reminders_enqueued: 0,
-            outbox_sent: 1,
+            outbox_sent: 2,
             outbox_retried: 0,
             outbox_failed: 0,
         }
@@ -392,13 +392,13 @@ async fn billing_skips_before_0900_sgt_and_bills_at_0900_sgt() {
     assert_eq!(plan_after.plan.cycle_count, 1);
 
     let calls = api.take_calls();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].0, "sendMessage");
-    let payload = &calls[0].1;
-    assert_eq!(
-        payload.get("chat_id").and_then(|v| v.as_str()),
-        Some(GROUP_CHAT_ID)
-    );
+    assert_eq!(calls.len(), 2);
+    let group_call = calls
+        .iter()
+        .find(|(_, p)| p.get("chat_id").and_then(|v| v.as_str()) == Some(GROUP_CHAT_ID))
+        .expect("group billing card");
+    assert_eq!(group_call.0, "sendMessage");
+    let payload = &group_call.1;
     let text = payload.get("text").and_then(|v| v.as_str()).expect("text");
     assert!(text.contains("Spotify Family"));
     assert!(text.contains("2026-04"));
@@ -428,6 +428,27 @@ async fn billing_skips_before_0900_sgt_and_bills_at_0900_sgt() {
         urls,
         vec![format!("https://t.me/CenvyBot?start=dm_{GROUP_CHAT_ID}")]
     );
+
+    // Alice (dm_enabled=true) also received her individual DM billing card; Bob (dm_enabled=false) did not.
+    let dm_call = calls
+        .iter()
+        .find(|(_, p)| p.get("chat_id").and_then(|v| v.as_str()) == Some("2001"))
+        .expect("alice dm billing card");
+    let dm_text = dm_call
+        .1
+        .get("text")
+        .and_then(|v| v.as_str())
+        .expect("dm text");
+    assert!(dm_text.contains("Spotify Family"));
+    assert!(dm_text.contains("2026-04"));
+    assert!(dm_text.contains("S$8.00"));
+    assert!(dm_text.contains(MASKED_MOBILE));
+    assert!(!dm_text.contains(RAW_MOBILE_DIGITS));
+    assert!(
+        !calls
+            .iter()
+            .any(|(_, p)| p.get("chat_id").and_then(|v| v.as_str()) == Some("2002"))
+    );
 }
 
 #[tokio::test]
@@ -443,8 +464,8 @@ async fn second_tick_15_min_later_is_total_noop() {
         .await
         .expect("tick 1");
     assert_eq!(stats1.cycles_created, 1);
-    assert_eq!(stats1.outbox_sent, 1);
-    assert_eq!(api.take_calls().len(), 1);
+    assert_eq!(stats1.outbox_sent, 2);
+    assert_eq!(api.take_calls().len(), 2);
 
     let ctx2 = make_ctx(&repo, &api, &ids, T_0915_SGT_UNIX, T_0915_SGT_ISO);
     let stats2 = run_scheduled_tick(&ctx2, ScheduledTickOptions::default())
@@ -477,12 +498,13 @@ async fn day_plus_3_reminder_pings_only_eligible_members_with_opt_in_dm() {
     .await;
 
     // Bill on 2026-04-01. Total 2400 across 6 slots (Host + 5 members) = 400 cents each.
+    // 1 group card + 4 DM cards (Alice, Carol, Dave, Eve; Bob has dm_enabled=false).
     let ctx_bill = make_ctx(&repo, &api, &ids, T_0900_SGT_UNIX, T_0900_SGT_ISO);
     let stats_bill = run_scheduled_tick(&ctx_bill, ScheduledTickOptions::default())
         .await
         .expect("bill tick");
     assert_eq!(stats_bill.cycles_created, 1);
-    assert_eq!(stats_bill.outbox_sent, 1);
+    assert_eq!(stats_bill.outbox_sent, 5);
     api.take_calls();
 
     // Carol (2003) has a pending payment claim.
@@ -1272,4 +1294,147 @@ async fn rate_limit_429_gets_3x_attempt_headroom_before_permanent_failure() {
         }
         ts += 10;
     }
+}
+
+#[tokio::test]
+async fn scheduled_billing_enqueues_individual_dm_notices_for_dm_hosted_plan_and_skips_prepaid() {
+    let repo = setup_repo().await;
+    let api = MockRawApi::new();
+    let ids = SeqIdGen::new();
+
+    // Create a DM-hosted plan (chat_id == host_user_id == "1001").
+    repo.upsert_user(
+        "1001",
+        "Host",
+        Some("host"),
+        Some(true),
+        Some(T_0845_SGT_ISO),
+        T_0845_SGT_ISO,
+    )
+    .await
+    .expect("seed host");
+    let proxy = PayNowProxy::parse(RAW_MOBILE).expect("valid proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-dm-sched".to_string(),
+        chat_id: "1001".to_string(),
+        name: "YouTube & Music".to_string(),
+        host_user_id: "1001".to_string(),
+        proxy,
+        total_cents: 3000,
+        cadence: Cadence::Monthly,
+        anchor_day: 1,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        reminder_days: vec![3, 7, 14],
+        next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
+        now_iso: "2026-03-01T01:00:00Z".to_string(),
+    })
+    .await
+    .expect("create dm plan");
+    repo.upsert_plan_member("pln-dm-sched", "1001", MemberStatus::Active, T_0845_SGT_ISO)
+        .await
+        .expect("host member");
+
+    // 3 friends: Alice (dm=true, owes S$7.50), Bob (dm=false), Carol (dm=true, prepaid S$20 -> credit, no DM bill).
+    for (uid, name, dm) in [
+        ("2001", "Alice", true),
+        ("2002", "Bob", false),
+        ("2003", "Carol", true),
+    ] {
+        repo.upsert_user(
+            uid,
+            name,
+            None,
+            Some(dm),
+            Some(T_0845_SGT_ISO),
+            T_0845_SGT_ISO,
+        )
+        .await
+        .expect("seed user");
+        repo.upsert_plan_member("pln-dm-sched", uid, MemberStatus::Active, T_0845_SGT_ISO)
+            .await
+            .expect("add member");
+    }
+    repo.append_ledger_entry(&LedgerEntry {
+        id: "led-carol-prepay".to_string(),
+        plan_id: "pln-dm-sched".to_string(),
+        cycle_id: None,
+        member_user_id: "2003".to_string(),
+        kind: LedgerEntryKind::CreditPrepay,
+        amount_cents: 2000,
+        note: Some("prepay".to_string()),
+        actor_user_id: "1001".to_string(),
+        created_at: T_0845_SGT_ISO.to_string(),
+    })
+    .await
+    .expect("carol prepay");
+
+    let ctx = make_ctx(&repo, &api, &ids, T_0900_SGT_UNIX, T_0900_SGT_ISO);
+    let stats = run_scheduled_tick(&ctx, ScheduledTickOptions::default())
+        .await
+        .expect("dm plan billing tick");
+    // Host summary card (1001) + Alice's individual DM billing card (2001) = 2 outbox messages.
+    assert_eq!(stats.cycles_created, 1);
+    assert_eq!(stats.outbox_sent, 2);
+
+    let calls = api.take_calls();
+    assert_eq!(calls.len(), 2);
+
+    let host_call = calls
+        .iter()
+        .find(|(_, p)| p.get("chat_id").and_then(|v| v.as_str()) == Some("1001"))
+        .expect("host summary card");
+    let (_, host_urls) = button_data_and_urls(&host_call.1);
+    assert!(
+        host_urls.is_empty(),
+        "DM-hosted summary card should omit group DM Reminders button"
+    );
+
+    let alice_call = calls
+        .iter()
+        .find(|(_, p)| p.get("chat_id").and_then(|v| v.as_str()) == Some("2001"))
+        .expect("alice dm billing notice");
+    let alice_text = alice_call
+        .1
+        .get("text")
+        .and_then(|v| v.as_str())
+        .expect("text");
+    assert!(alice_text.contains("YouTube &amp; Music"));
+    assert!(alice_text.contains("2026-04"));
+    assert!(alice_text.contains("S$7.50"));
+    assert!(alice_text.contains(MASKED_MOBILE));
+    assert!(!alice_text.contains(RAW_MOBILE_DIGITS));
+    let (alice_cbs, alice_urls) = button_data_and_urls(&alice_call.1);
+    assert!(alice_urls.is_empty());
+    assert!(
+        alice_cbs.contains(
+            &encode_callback(&CallbackAction::Qr {
+                plan_id: "pln-dm-sched".to_string()
+            })
+            .expect("qr")
+        )
+    );
+    assert!(
+        alice_cbs.contains(
+            &encode_callback(&CallbackAction::Paid {
+                plan_id: "pln-dm-sched".to_string()
+            })
+            .expect("paid")
+        )
+    );
+
+    // Verify dedupe_key format `bill_dm:<plan_id>:<cycle_key>:<user_id>`.
+    let dedupe_row = repo
+        .executor()
+        .query_one(
+            "SELECT dedupe_key FROM outbox_messages WHERE chat_id = ?",
+            &[SqlValue::Text("2001".to_string())],
+        )
+        .await
+        .expect("query dedupe")
+        .expect("alice outbox row");
+    assert_eq!(
+        dedupe_row.get_str(0).expect("dedupe_key"),
+        "bill_dm:pln-dm-sched:2026-04:2001"
+    );
 }

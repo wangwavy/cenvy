@@ -1,16 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ledger_core::{
-    LedgerEntry, LedgerEntryKind, MemberStatus, PlanStatus, compute_member_balances,
+    CycleDebitRequest, LedgerEntry, LedgerEntryKind, MemberStatus, PlanStatus, advance_cycle_date,
+    build_cycle_debits, compute_member_balances,
 };
-use storage::{ForgetResult, PlanRecord, SqlExecutor};
+use storage::{ForgetResult, PlanRecord, RecordCycleInput, SqlExecutor};
 
 use crate::callbacks::CallbackAction;
-use crate::callbacks_handler::{MemberQrOutcome, prepare_member_qr};
+use crate::callbacks_handler::{MemberQrOutcome, build_member_qr_artifact, prepare_member_qr};
 use crate::context::{BotContext, BotError, IdGenerator};
 use crate::formatting::{
-    MemberBalanceDisplay, PlanStatusSummary, escape_html, format_sgd, format_sgd_abs,
-    format_sgd_u64, format_status_text, format_user_mention, parse_sgd_to_cents, truncate_label,
+    MemberBalanceDisplay, PlanStatusSummary, cadence_label, escape_html, format_billing_card,
+    format_sgd, format_sgd_abs, format_sgd_u64, format_status_text, format_user_mention,
+    parse_sgd_to_cents, truncate_label,
 };
 use crate::router::upsert_sender;
 use crate::setup_flow::{
@@ -18,7 +20,7 @@ use crate::setup_flow::{
 };
 use crate::telegram_api::{
     InlineKeyboardButton, InlineKeyboardMarkup, ReplyMarkup, SendDocumentRequest,
-    SendMessageRequest, SendPhotoRequest, TelegramApi, TelegramMessage,
+    SendMessageRequest, SendPhotoRequest, TelegramApi, TelegramMessage, TelegramUser,
 };
 
 /// Parses a Telegram slash command, stripping an optional `@bot_username` suffix.
@@ -72,6 +74,7 @@ pub async fn handle_command<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         cmd.as_str(),
         "/start"
             | "/newplan"
+            | "/billnow"
             | "/status"
             | "/credit"
             | "/editplan"
@@ -96,6 +99,7 @@ pub async fn handle_command<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     match cmd.as_str() {
         "/start" => handle_start(ctx, msg, args).await?,
         "/newplan" => handle_newplan(ctx, msg).await?,
+        "/billnow" => handle_billnow(ctx, msg, args).await?,
         "/status" => handle_status(ctx, msg).await?,
         "/credit" => handle_credit(ctx, msg, args).await?,
         "/editplan" => handle_editplan(ctx, msg).await?,
@@ -144,6 +148,10 @@ async fn handle_start<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         )
         .await?;
 
+    if let Some(plan_id) = payload.strip_prefix("join_") {
+        return handle_start_join_deeplink(ctx, &chat_id_str, from, &user_id_str, plan_id).await;
+    }
+
     if let Some(plan_id) = payload.strip_prefix("qr_") {
         return handle_start_qr_deeplink(ctx, &chat_id_str, &user_id_str, plan_id).await;
     }
@@ -163,11 +171,133 @@ async fn handle_start<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     send_html(
         ctx,
         &chat_id_str,
-        "👋 <b>Cenvy</b>\nAdd me to a group and run /newplan to split recurring bills with PayNow.\n\nDM reminders: ON. (/forget to erase data)",
+        "👋 <b>Cenvy</b>\nRun /newplan here (for DM-only splits) or in a group.\n\nDM reminders: ON. (/help · /forget)",
         None,
         None,
     )
     .await?;
+
+    Ok(())
+}
+
+async fn handle_start_join_deeplink<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    dm_chat_id: &str,
+    from: &TelegramUser,
+    user_id_str: &str,
+    plan_id: &str,
+) -> Result<(), BotError> {
+    if plan_id.is_empty() {
+        send_html(ctx, dm_chat_id, "Plan not found.", None, None).await?;
+        return Ok(());
+    }
+
+    let Some(plan_record) = ctx.repo.get_plan(plan_id).await? else {
+        send_html(ctx, dm_chat_id, "Plan not found.", None, None).await?;
+        return Ok(());
+    };
+
+    if plan_record.plan.status == PlanStatus::Archived {
+        send_html(ctx, dm_chat_id, "This plan is archived.", None, None).await?;
+        return Ok(());
+    }
+
+    let escaped_name = escape_html(&plan_record.plan.name);
+    if user_id_str == plan_record.plan.host_user_id {
+        send_html(
+            ctx,
+            dm_chat_id,
+            &format!(
+                "You're the host of <b>{escaped_name}</b>. Forward this link to your friends:\n\
+                 <code>https://t.me/{}?start=join_{}</code>",
+                escape_html(ctx.bot_username),
+                escape_html(&plan_record.plan.id),
+            ),
+            None,
+            None,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    ctx.repo
+        .upsert_plan_member(plan_id, user_id_str, MemberStatus::Active, ctx.now_iso)
+        .await?;
+
+    let entries = ctx.repo.list_ledger_entries(plan_id).await?;
+    let balances = compute_member_balances(&entries)?;
+    let balance_cents = balances.get(user_id_str).copied().unwrap_or(0);
+
+    let balance_note = if balance_cents > 0 {
+        format!(
+            "\nCurrent balance: owes <b>{}</b>.",
+            format_sgd(balance_cents)
+        )
+    } else if balance_cents < 0 {
+        format!(
+            "\nCurrent balance: credit <b>{}</b>.",
+            format_sgd_abs(balance_cents)
+        )
+    } else {
+        String::new()
+    };
+
+    let text = format!(
+        "✅ Joined <b>{escaped_name}</b> (<b>{}</b> · {}, next bill <code>{}</code>).{balance_note}\n\
+         DM reminders are ON. Tap below anytime for your PayNow QR.",
+        format_sgd_u64(plan_record.plan.total_cents),
+        cadence_label(plan_record.plan.cadence),
+        plan_record.plan.next_bill_date,
+    );
+
+    let mut action_row = Vec::new();
+    if let Some(btn) = callback_button(
+        "💳 My PayNow QR",
+        &CallbackAction::Qr {
+            plan_id: plan_record.plan.id.clone(),
+        },
+    ) {
+        action_row.push(btn);
+    }
+    if let Some(btn) = callback_button(
+        "✅ I Paid",
+        &CallbackAction::Paid {
+            plan_id: plan_record.plan.id.clone(),
+        },
+    ) {
+        action_row.push(btn);
+    }
+    let reply_markup = (!action_row.is_empty()).then(|| {
+        ReplyMarkup::InlineKeyboard(InlineKeyboardMarkup {
+            inline_keyboard: vec![action_row],
+        })
+    });
+
+    send_html(ctx, dm_chat_id, &text, None, reply_markup).await?;
+
+    // Best-effort private DM notification to the host.
+    let host_notify_text = format!(
+        "🙋 <b>{}</b> joined <b>{escaped_name}</b>.",
+        escape_html(&from.display_name()),
+    );
+    if let Err(err) = ctx
+        .api
+        .send_message(SendMessageRequest {
+            chat_id: Some(plan_record.plan.host_user_id.clone()),
+            text: host_notify_text,
+            parse_mode: Some("HTML"),
+            reply_to_message_id: None,
+            reply_markup: None,
+            ephemeral: None,
+        })
+        .await
+        && err.is_forbidden()
+    {
+        let _ = ctx
+            .repo
+            .set_user_dm_enabled(&plan_record.plan.host_user_id, false, ctx.now_iso)
+            .await;
+    }
 
     Ok(())
 }
@@ -192,9 +322,10 @@ async fn handle_start_qr_deeplink<E: SqlExecutor, A: TelegramApi, I: IdGenerator
     let entries = ctx.repo.list_ledger_entries(plan_id).await?;
     let balances = compute_member_balances(&entries)?;
 
-    let is_authorized = members
-        .iter()
-        .any(|m| m.user_id == user_id_str && m.status != MemberStatus::Removed)
+    let is_authorized = user_id_str == plan_record.plan.host_user_id
+        || members
+            .iter()
+            .any(|m| m.user_id == user_id_str && m.status != MemberStatus::Removed)
         || balances.contains_key(user_id_str);
     if !is_authorized {
         send_html(ctx, dm_chat_id, "Plan not found.", None, None).await?;
@@ -202,7 +333,7 @@ async fn handle_start_qr_deeplink<E: SqlExecutor, A: TelegramApi, I: IdGenerator
     }
 
     let balance_cents = balances.get(user_id_str).copied().unwrap_or(0);
-    match prepare_member_qr(ctx, &plan_record, balance_cents).await? {
+    match prepare_member_qr(ctx, &plan_record, balance_cents, user_id_str).await? {
         MemberQrOutcome::Message(message) => {
             send_html(ctx, dm_chat_id, &escape_html(&message), None, None).await?;
         }
@@ -228,11 +359,31 @@ async fn handle_newplan<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     msg: &TelegramMessage,
 ) -> Result<(), BotError> {
-    if msg.chat.chat_type == "private" {
+    start_new_plan_flow(ctx, msg).await
+}
+
+async fn handle_billnow<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    msg: &TelegramMessage,
+    args: &str,
+) -> Result<(), BotError> {
+    let chat_id_str = msg.chat.id.to_string();
+    let Some(caller) = &msg.from else {
+        return Ok(());
+    };
+    let caller_id_str = caller.id.to_string();
+
+    let chat_plans = ctx.repo.list_plans_by_chat(&chat_id_str, false).await?;
+    let active_hosted: Vec<PlanRecord> = chat_plans
+        .into_iter()
+        .filter(|p| p.plan.status == PlanStatus::Active && p.plan.host_user_id == caller_id_str)
+        .collect();
+
+    if active_hosted.is_empty() {
         send_html(
             ctx,
-            &msg.chat.id.to_string(),
-            "Run /newplan inside a group chat.",
+            &chat_id_str,
+            "No active plans you host here. Run /newplan first.",
             Some(msg.message_id),
             None,
         )
@@ -240,7 +391,290 @@ async fn handle_newplan<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         return Ok(());
     }
 
-    start_new_plan_flow(ctx, msg).await
+    let plan_filter = args.trim();
+    let selected = if !plan_filter.is_empty() {
+        let matched = active_hosted
+            .iter()
+            .find(|p| p.plan.name.eq_ignore_ascii_case(plan_filter));
+        let Some(plan_rec) = matched else {
+            send_html(
+                ctx,
+                &chat_id_str,
+                &format!(
+                    "No active plan named <b>{}</b> that you host here.",
+                    escape_html(plan_filter)
+                ),
+                Some(msg.message_id),
+                None,
+            )
+            .await?;
+            return Ok(());
+        };
+        plan_rec
+    } else if active_hosted.len() == 1 {
+        &active_hosted[0]
+    } else {
+        let names: Vec<String> = active_hosted
+            .iter()
+            .map(|p| format!("• <b>{}</b>", escape_html(&p.plan.name)))
+            .collect();
+        send_html(
+            ctx,
+            &chat_id_str,
+            &format!(
+                "Specify a plan: <code>/billnow &lt;name&gt;</code>\n{}",
+                names.join("\n")
+            ),
+            Some(msg.message_id),
+            None,
+        )
+        .await?;
+        return Ok(());
+    };
+
+    let today_sgt = ctx.today_sgt();
+    let cycle_key = today_sgt.cycle_key();
+    let cycle_id = ctx.ids.next_id("cyc");
+    let cycle_index = selected.plan.cycle_count;
+
+    let members = ctx.repo.list_plan_members(&selected.plan.id).await?;
+    let debits = build_cycle_debits(
+        &CycleDebitRequest {
+            plan: &selected.plan,
+            members: &members,
+            cycle_id: &cycle_id,
+            cycle_key: &cycle_key,
+            cycle_index,
+            created_at: ctx.now_iso,
+        },
+        |_| ctx.ids.next_id("led"),
+    )?;
+
+    if debits.is_empty() {
+        send_html(
+            ctx,
+            &chat_id_str,
+            &format!(
+                "No members joined <b>{}</b> yet.\nShare invite link: <code>https://t.me/{}?start=join_{}</code>",
+                escape_html(&selected.plan.name),
+                escape_html(ctx.bot_username),
+                escape_html(&selected.plan.id),
+            ),
+            Some(msg.message_id),
+            None,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let mut next_bill_date = selected.plan.next_bill_date;
+    if next_bill_date >= today_sgt {
+        next_bill_date = advance_cycle_date(
+            selected.plan.anchor_day,
+            next_bill_date,
+            selected.plan.cadence,
+        )?;
+    } else {
+        while next_bill_date <= today_sgt {
+            next_bill_date = advance_cycle_date(
+                selected.plan.anchor_day,
+                next_bill_date,
+                selected.plan.cadence,
+            )?;
+        }
+    }
+
+    let billed_member_ids: Vec<String> = debits.iter().map(|d| d.member_user_id.clone()).collect();
+
+    let created = ctx
+        .repo
+        .record_cycle_with_debits(&RecordCycleInput {
+            cycle_id,
+            plan_id: selected.plan.id.clone(),
+            cycle_key: cycle_key.clone(),
+            due_date: today_sgt,
+            total_cents: selected.plan.total_cents,
+            cycle_index,
+            next_bill_date,
+            debits,
+            now_iso: ctx.now_iso.to_owned(),
+        })
+        .await?;
+
+    if !created {
+        send_html(
+            ctx,
+            &chat_id_str,
+            &format!(
+                "<b>{}</b> is already billed for <code>{}</code>. Use /status.",
+                escape_html(&selected.plan.name),
+                escape_html(&cycle_key),
+            ),
+            Some(msg.message_id),
+            None,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let entries = ctx.repo.list_ledger_entries(&selected.plan.id).await?;
+    let balances = compute_member_balances(&entries)?;
+    let pending_claims = ctx.repo.list_pending_claims(&selected.plan.id).await?;
+    let pending_users: BTreeSet<&str> = pending_claims
+        .iter()
+        .map(|c| c.member_user_id.as_str())
+        .collect();
+
+    let mut seen = BTreeSet::new();
+    let mut user_ids = Vec::new();
+    for member in &members {
+        if member.status != MemberStatus::Removed && seen.insert(member.user_id.clone()) {
+            user_ids.push(member.user_id.clone());
+        }
+    }
+    for (uid, &bal) in &balances {
+        if bal != 0 && seen.insert(uid.clone()) {
+            user_ids.push(uid.clone());
+        }
+    }
+    let uid_refs: Vec<&str> = user_ids.iter().map(String::as_str).collect();
+    let users_by_id = ctx.repo.get_users_by_ids(&uid_refs).await?;
+
+    // Send saveable PayNow QR PNG directly to each billed DM-enabled member with positive balance.
+    let mut dm_sent = 0usize;
+    let decrypted_proxy = if selected.paynow_proxy_mask != "REDACTED" {
+        ctx.repo.get_decrypted_plan_proxy(&selected.plan.id).await?
+    } else {
+        None
+    };
+
+    if let Some(proxy) = decrypted_proxy.as_ref() {
+        for member_uid in &billed_member_ids {
+            if member_uid == &selected.plan.host_user_id {
+                continue;
+            }
+            let bal = balances.get(member_uid).copied().unwrap_or(0);
+            if bal <= 0 {
+                continue;
+            }
+            let dm_enabled = users_by_id.get(member_uid).is_some_and(|u| u.dm_enabled);
+            if !dm_enabled {
+                continue;
+            }
+
+            if let Ok(artifact) = build_member_qr_artifact(
+                selected,
+                proxy,
+                bal,
+                member_uid,
+                today_sgt,
+                Some(&cycle_key),
+            ) {
+                match ctx
+                    .api
+                    .send_photo(SendPhotoRequest {
+                        chat_id: Some(member_uid.clone()),
+                        photo_png: artifact.photo_png,
+                        filename: artifact.filename,
+                        caption: Some(artifact.caption),
+                        parse_mode: Some("HTML"),
+                        reply_markup: artifact.reply_markup,
+                        ephemeral: None,
+                    })
+                    .await
+                {
+                    Ok(_) => dm_sent += 1,
+                    Err(err) if err.is_forbidden() => {
+                        let _ = ctx
+                            .repo
+                            .set_user_dm_enabled(member_uid, false, ctx.now_iso)
+                            .await;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    let owned_rows: Vec<OwnedMemberDisplay> = user_ids
+        .into_iter()
+        .map(|uid| {
+            let display_name = users_by_id
+                .get(&uid)
+                .map(|u| u.display_name.clone())
+                .unwrap_or_else(|| format!("User {uid}"));
+            let balance_cents = balances.get(&uid).copied().unwrap_or(0);
+            let has_pending_claim = pending_users.contains(uid.as_str());
+            OwnedMemberDisplay {
+                user_id: uid,
+                display_name,
+                balance_cents,
+                has_pending_claim,
+            }
+        })
+        .collect();
+    let display_rows: Vec<MemberBalanceDisplay<'_>> = owned_rows
+        .iter()
+        .map(|row| MemberBalanceDisplay {
+            user_id: &row.user_id,
+            display_name: &row.display_name,
+            balance_cents: row.balance_cents,
+            has_pending_claim: row.has_pending_claim,
+        })
+        .collect();
+
+    let mut summary_text = format_billing_card(
+        &selected.plan.name,
+        &cycle_key,
+        selected.plan.total_cents,
+        &selected.paynow_proxy_mask,
+        &display_rows,
+    );
+    if dm_sent > 0 {
+        summary_text.push_str(&format!(
+            "\n\n📩 Sent PayNow QR to {dm_sent} member(s) in DM."
+        ));
+    }
+
+    let is_group = msg.chat.chat_type != "private";
+    let mut rows = Vec::new();
+    let mut action_row = Vec::new();
+    if let Some(btn) = callback_button(
+        "💳 My PayNow QR",
+        &CallbackAction::Qr {
+            plan_id: selected.plan.id.clone(),
+        },
+    ) {
+        action_row.push(btn);
+    }
+    if let Some(btn) = callback_button(
+        "✅ I Paid",
+        &CallbackAction::Paid {
+            plan_id: selected.plan.id.clone(),
+        },
+    ) {
+        action_row.push(btn);
+    }
+    if !action_row.is_empty() {
+        rows.push(action_row);
+    }
+    if is_group {
+        rows.push(vec![InlineKeyboardButton::url(
+            "🔔 DM Reminders",
+            format!("https://t.me/{}?start=dm_{}", ctx.bot_username, msg.chat.id),
+        )]);
+    }
+
+    send_html(
+        ctx,
+        &chat_id_str,
+        &summary_text,
+        Some(msg.message_id),
+        Some(ReplyMarkup::InlineKeyboard(InlineKeyboardMarkup {
+            inline_keyboard: rows,
+        })),
+    )
+    .await
 }
 
 struct OwnedMemberDisplay {
@@ -261,7 +695,17 @@ async fn handle_status<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     msg: &TelegramMessage,
 ) -> Result<(), BotError> {
     let chat_id_str = msg.chat.id.to_string();
-    let plans = ctx.repo.list_plans_by_chat(&chat_id_str, false).await?;
+    let is_private = msg.chat.chat_type == "private";
+    let caller_id_str = msg.from.as_ref().map(|u| u.id.to_string());
+
+    let plans = if is_private {
+        let Some(ref caller_id) = caller_id_str else {
+            return Ok(());
+        };
+        ctx.repo.list_plans_for_user(caller_id).await?
+    } else {
+        ctx.repo.list_plans_by_chat(&chat_id_str, false).await?
+    };
 
     if plans.is_empty() {
         send_html(
@@ -365,8 +809,27 @@ async fn handle_status<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         })
         .collect();
 
-    let text = format_status_text(&summaries);
-    let keyboard = status_keyboard(&plans, msg.chat.id, ctx.bot_username);
+    let text = if is_private {
+        let escaped_bot = escape_html(ctx.bot_username);
+        let blocks: Vec<String> = plans
+            .iter()
+            .zip(summaries.iter())
+            .map(|(rec, summary)| {
+                let mut block = format_status_text(std::slice::from_ref(summary));
+                if caller_id_str.as_deref() == Some(rec.plan.host_user_id.as_str()) {
+                    block.push_str(&format!(
+                        "\nInvite: <code>https://t.me/{escaped_bot}?start=join_{}</code>",
+                        escape_html(&rec.plan.id),
+                    ));
+                }
+                block
+            })
+            .collect();
+        blocks.join("\n\n")
+    } else {
+        format_status_text(&summaries)
+    };
+    let keyboard = status_keyboard(&plans, msg.chat.id, is_private, ctx.bot_username);
 
     send_html(
         ctx,
@@ -378,7 +841,12 @@ async fn handle_status<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     .await
 }
 
-fn status_keyboard(plans: &[PlanRecord], chat_id: i64, bot_username: &str) -> InlineKeyboardMarkup {
+fn status_keyboard(
+    plans: &[PlanRecord],
+    chat_id: i64,
+    is_private: bool,
+    bot_username: &str,
+) -> InlineKeyboardMarkup {
     let multi = plans.len() > 1;
     let mut rows = Vec::new();
 
@@ -412,10 +880,12 @@ fn status_keyboard(plans: &[PlanRecord], chat_id: i64, bot_username: &str) -> In
         }
     }
 
-    rows.push(vec![InlineKeyboardButton::url(
-        "🔔 DM Reminders",
-        format!("https://t.me/{bot_username}?start=dm_{chat_id}"),
-    )]);
+    if !is_private {
+        rows.push(vec![InlineKeyboardButton::url(
+            "🔔 DM Reminders",
+            format!("https://t.me/{bot_username}?start=dm_{chat_id}"),
+        )]);
+    }
 
     InlineKeyboardMarkup {
         inline_keyboard: rows,
@@ -691,8 +1161,13 @@ async fn handle_snooze<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     };
     let caller_id_str = caller.id.to_string();
     let snoozed_until = ctx.today_sgt().add_days(2)?;
+    let is_private = msg.chat.chat_type == "private";
 
-    let plans = ctx.repo.list_plans_by_chat(&chat_id_str, false).await?;
+    let plans = if is_private {
+        ctx.repo.list_plans_for_user(&caller_id_str).await?
+    } else {
+        ctx.repo.list_plans_by_chat(&chat_id_str, false).await?
+    };
     let mut snoozed_count = 0usize;
 
     for rec in plans
@@ -709,14 +1184,12 @@ async fn handle_snooze<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     }
 
     if snoozed_count == 0 {
-        send_html(
-            ctx,
-            &chat_id_str,
-            "You haven't joined any plans in this chat.",
-            Some(msg.message_id),
-            None,
-        )
-        .await?;
+        let empty_msg = if is_private {
+            "You haven't joined any plans yet."
+        } else {
+            "You haven't joined any plans in this chat."
+        };
+        send_html(ctx, &chat_id_str, empty_msg, Some(msg.message_id), None).await?;
     } else {
         send_html(
             ctx,
@@ -847,7 +1320,8 @@ async fn handle_help<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         ctx,
         &msg.chat.id.to_string(),
         "<b>Commands</b>\n\
-         /newplan — create a plan (group)\n\
+         /newplan — create a plan (DM or group)\n\
+         /billnow — bill this cycle now (host)\n\
          /status — balances &amp; PayNow QR\n\
          /snooze — pause reminders 48h\n\
          /editplan — edit price, pause, archive (host)\n\

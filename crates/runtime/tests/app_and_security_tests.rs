@@ -739,10 +739,10 @@ async fn multi_plan_tick_with_dm_disables_stays_within_45_subrequests() {
     println!("multi-plan subrequests: sql_calls={sql_calls}, api_calls={api_calls}, total={total}");
 
     assert_eq!(stats.cycles_created, 2);
-    assert_eq!(stats.outbox_sent, 12);
+    assert_eq!(stats.outbox_sent, 14);
     assert_eq!(stats.outbox_retried, 0);
     assert_eq!(stats.outbox_failed, 5);
-    assert_eq!(api_calls, 17);
+    assert_eq!(api_calls, 19);
     assert!(
         total <= 45,
         "multi-plan subrequest budget exceeded: sql_calls={sql_calls}, api_calls={api_calls}, total={total}"

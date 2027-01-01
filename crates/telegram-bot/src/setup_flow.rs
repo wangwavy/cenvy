@@ -392,8 +392,12 @@ async fn handle_newplan_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerator
 
             ctx.repo.delete_setup_session(session_key).await?;
 
-            let card_text = format!("{}{manual_delete_note}", format_new_plan_card(&created));
-            let card_kb = new_plan_card_keyboard(&created.plan.id, msg.chat.id, ctx.bot_username);
+            let card_text = format!(
+                "{}{manual_delete_note}",
+                format_new_plan_card(&created, is_group, ctx.bot_username)
+            );
+            let card_kb =
+                new_plan_card_keyboard(&created.plan.id, msg.chat.id, is_group, ctx.bot_username);
 
             ctx.api
                 .send_message(SendMessageRequest {
@@ -1068,37 +1072,65 @@ fn rounding_keyboard() -> InlineKeyboardMarkup {
     }
 }
 
-fn new_plan_card_keyboard(plan_id: &str, chat_id: i64, bot_username: &str) -> InlineKeyboardMarkup {
+fn new_plan_card_keyboard(
+    plan_id: &str,
+    chat_id: i64,
+    is_group: bool,
+    bot_username: &str,
+) -> InlineKeyboardMarkup {
     let mut rows = Vec::new();
-    if let Some(btn) = callback_button(
-        "🙋 Join Plan",
-        &CallbackAction::Join {
+    if is_group {
+        if let Some(btn) = callback_button(
+            "🙋 Join Plan",
+            &CallbackAction::Join {
+                plan_id: plan_id.to_owned(),
+            },
+        ) {
+            rows.push(vec![btn]);
+        }
+        rows.push(vec![InlineKeyboardButton::url(
+            "🔔 DM Reminders",
+            format!("https://t.me/{bot_username}?start=dm_{chat_id}"),
+        )]);
+    } else if let Some(btn) = callback_button(
+        "💳 Preview PayNow QR",
+        &CallbackAction::Qr {
             plan_id: plan_id.to_owned(),
         },
     ) {
         rows.push(vec![btn]);
     }
-    rows.push(vec![InlineKeyboardButton::url(
-        "🔔 DM Reminders",
-        format!("https://t.me/{bot_username}?start=dm_{chat_id}"),
-    )]);
 
     InlineKeyboardMarkup {
         inline_keyboard: rows,
     }
 }
 
-fn format_new_plan_card(record: &PlanRecord) -> String {
-    format!(
-        "✅ <b>{}</b> — <b>{}</b> ({})\n\
-         Next bill: <code>{}</code> • PayNow: <code>{}</code>\n\n\
-         Tap <b>Join Plan</b> to join.",
-        escape_html(&record.plan.name),
-        format_sgd_u64(record.plan.total_cents),
-        cadence_label(record.plan.cadence),
-        record.plan.next_bill_date,
-        escape_html(&record.paynow_proxy_mask),
-    )
+fn format_new_plan_card(record: &PlanRecord, is_group: bool, bot_username: &str) -> String {
+    let escaped_name = escape_html(&record.plan.name);
+    let total = format_sgd_u64(record.plan.total_cents);
+    let cadence = cadence_label(record.plan.cadence);
+    let date = record.plan.next_bill_date;
+    let escaped_mask = escape_html(&record.paynow_proxy_mask);
+    let escaped_bot = escape_html(bot_username);
+    let escaped_id = escape_html(&record.plan.id);
+
+    if is_group {
+        format!(
+            "✅ <b>{escaped_name}</b> — <b>{total}</b> ({cadence})\n\
+             Next bill: <code>{date}</code> • PayNow: <code>{escaped_mask}</code>\n\
+             Invite friends outside group: <code>https://t.me/{escaped_bot}?start=join_{escaped_id}</code>\n\n\
+             Tap <b>Join Plan</b> to join."
+        )
+    } else {
+        format!(
+            "✅ <b>{escaped_name}</b> — <b>{total}</b> ({cadence})\n\
+             Next bill: <code>{date}</code> • PayNow: <code>{escaped_mask}</code>\n\n\
+             Forward this link to each friend:\n\
+             <code>https://t.me/{escaped_bot}?start=join_{escaped_id}</code>\n\n\
+             Run /billnow once friends join."
+        )
+    }
 }
 
 fn initial_next_bill_date(today_sgt: CivilDate, anchor_day: u8) -> Result<CivilDate, BotError> {

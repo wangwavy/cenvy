@@ -1041,3 +1041,64 @@ async fn repository_invariant_guards_reject_invalid_transitions_missing_plans_an
         assert!(matches!(err, StorageError::InvalidData(_)));
     }
 }
+
+#[tokio::test]
+async fn list_plans_for_user_returns_hosted_and_joined_non_archived_plans() {
+    let repo = setup_repo().await;
+    let d = CivilDate::new(2026, 2, 15).expect("d");
+
+    // Plan 1: user_a hosts in DM.
+    let mut p1 = sample_plan_input("p_hosted", "user_a", d);
+    p1.host_user_id = "user_a".to_owned();
+    repo.create_plan(&p1).await.expect("p1");
+
+    // Plan 2: user_b hosts in group, user_a joined as active member.
+    let mut p2 = sample_plan_input("p_joined", "-1001", d);
+    p2.host_user_id = "user_b".to_owned();
+    repo.create_plan(&p2).await.expect("p2");
+    repo.upsert_plan_member(
+        "p_joined",
+        "user_a",
+        MemberStatus::Active,
+        "2026-01-01T00:00:00Z",
+    )
+    .await
+    .expect("join p2");
+
+    // Plan 3: user_b hosts, user_a was removed -> excluded.
+    let mut p3 = sample_plan_input("p_removed", "-1002", d);
+    p3.host_user_id = "user_b".to_owned();
+    repo.create_plan(&p3).await.expect("p3");
+    repo.upsert_plan_member(
+        "p_removed",
+        "user_a",
+        MemberStatus::Removed,
+        "2026-01-01T00:00:00Z",
+    )
+    .await
+    .expect("removed p3");
+
+    // Plan 4: user_a hosts, archived -> excluded.
+    let mut p4 = sample_plan_input("p_archived", "user_a", d);
+    p4.host_user_id = "user_a".to_owned();
+    repo.create_plan(&p4).await.expect("p4");
+    repo.update_plan(
+        "p_archived",
+        &PlanPatch {
+            status: Some(PlanStatus::Archived),
+            ..PlanPatch::default()
+        },
+        "2026-01-02T00:00:00Z",
+    )
+    .await
+    .expect("archive p4");
+
+    let ids: Vec<String> = repo
+        .list_plans_for_user("user_a")
+        .await
+        .expect("list_plans_for_user")
+        .into_iter()
+        .map(|r| r.plan.id)
+        .collect();
+    assert_eq!(ids, vec!["p_hosted".to_owned(), "p_joined".to_owned()]);
+}
