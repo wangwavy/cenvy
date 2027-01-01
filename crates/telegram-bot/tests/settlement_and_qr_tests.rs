@@ -3041,19 +3041,23 @@ async fn history_callback_shows_recent_activity_and_enforces_dm_first_privacy_an
     })
     .await
     .expect("debit alice");
-    repo.append_ledger_entry(&LedgerEntry {
-        id: "led-h2".to_string(),
-        plan_id: "pln-hist-dm".to_string(),
-        cycle_id: None,
-        member_user_id: "521".to_string(),
-        kind: LedgerEntryKind::PaymentConfirmed,
-        amount_cents: 1000,
-        note: Some("paid".to_string()),
-        actor_user_id: "510".to_string(),
-        created_at: "2026-04-02T01:00:00Z".to_string(),
-    })
-    .await
-    .expect("paid bob");
+    // Seed 12 newer entries for Bob so Alice's entry is pushed past global LIMIT 10;
+    // DM-first non-host history must STILL show Alice's entry without clipping!
+    for i in 1..=12 {
+        repo.append_ledger_entry(&LedgerEntry {
+            id: format!("led-h-bob-{i:02}"),
+            plan_id: "pln-hist-dm".to_string(),
+            cycle_id: None,
+            member_user_id: "521".to_string(),
+            kind: LedgerEntryKind::PaymentConfirmed,
+            amount_cents: 1000,
+            note: Some(format!("paid {i}")),
+            actor_user_id: "510".to_string(),
+            created_at: format!("2026-04-{:02}T01:00:00Z", i + 1),
+        })
+        .await
+        .expect("paid bob");
+    }
 
     let dm_cb = |upd_id: i64, cq_id: &str, from: TelegramUser| TelegramUpdate {
         update_id: upd_id,
@@ -3118,7 +3122,20 @@ async fn history_callback_shows_recent_activity_and_enforces_dm_first_privacy_an
         );
     }
 
-    // 3. Host sees BOTH Alice and Bob Secret!
+    // 3. Host sees BOTH Alice and Bob Secret among the 10 most recent entries!
+    repo.append_ledger_entry(&LedgerEntry {
+        id: "led-h-alice-latest".to_string(),
+        plan_id: "pln-hist-dm".to_string(),
+        cycle_id: None,
+        member_user_id: "520".to_string(),
+        kind: LedgerEntryKind::PaymentConfirmed,
+        amount_cents: 1000,
+        note: Some("paid".to_string()),
+        actor_user_id: "510".to_string(),
+        created_at: "2026-04-14T01:00:00Z".to_string(),
+    })
+    .await
+    .expect("latest alice");
     api.clear_records();
     handle_telegram_update(&dm_cb(903, "cq-h-host", host), &ctx)
         .await
@@ -3128,7 +3145,8 @@ async fn history_callback_shows_recent_activity_and_enforces_dm_first_privacy_an
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].text.contains("Alice"), "{}", msgs[0].text);
         assert!(msgs[0].text.contains("Bob Secret"), "{}", msgs[0].text);
-        assert!(msgs[0].text.contains("2026-04-02"), "{}", msgs[0].text);
+        assert!(msgs[0].text.contains("2026-04-14"), "{}", msgs[0].text);
+        assert!(msgs[0].text.contains("2026-04-13"), "{}", msgs[0].text);
     }
     let _ = bob;
 }

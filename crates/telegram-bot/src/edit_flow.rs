@@ -353,6 +353,9 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                     || t.contains("Cadence for ")
                     || t.contains("Split Seats for ")
                     || t.contains("Archive ")
+                    || t.contains(" paused.")
+                    || t.contains(" resumed.")
+                    || t.contains(" archived.")
             });
             if replace_in_place {
                 edit_or_send_private(
@@ -761,7 +764,7 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                 reload_hosted_plans_in_scope(ctx, &chat_id_str, is_private, &caller_id).await?;
             let from_single_menu = msg.text.as_deref().is_some_and(|t| t.contains("PayNow:"));
             if remaining.len() > 1 && !from_single_menu {
-                let text = format!("⏸ <b>{escaped_name}</b> paused.");
+                let text = format!("<b>Edit Plan</b>\n⏸ <b>{escaped_name}</b> paused.");
                 let kb = build_edit_plan_keyboard(&remaining, ctx.bot_username);
                 edit_or_send_private(
                     ctx,
@@ -818,7 +821,7 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
             let from_single_menu = msg.text.as_deref().is_some_and(|t| t.contains("PayNow:"));
             if remaining.len() > 1 && !from_single_menu {
                 let text = format!(
-                    "▶️ <b>{escaped_name}</b> resumed. Next bill: <code>{next_bill_date}</code>."
+                    "<b>Edit Plan</b>\n▶️ <b>{escaped_name}</b> resumed. Next bill: <code>{next_bill_date}</code>."
                 );
                 let kb = build_edit_plan_keyboard(&remaining, ctx.bot_username);
                 edit_or_send_private(
@@ -906,7 +909,17 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
 
             let remaining =
                 reload_hosted_plans_in_scope(ctx, &chat_id_str, is_private, &caller_id).await?;
-            let text = format!("🗄 <b>{escaped_name}</b> archived.");
+            let text = if remaining.len() == 1 {
+                let members = ctx.repo.list_plan_members(&remaining[0].plan.id).await?;
+                format!(
+                    "🗄 <b>{escaped_name}</b> archived.\n\n{}",
+                    render_edit_plan_menu(&remaining[0], &members)
+                )
+            } else if remaining.len() > 1 {
+                format!("<b>Edit Plan</b>\n🗄 <b>{escaped_name}</b> archived.")
+            } else {
+                format!("🗄 <b>{escaped_name}</b> archived.")
+            };
             let kb = build_edit_plan_keyboard(&remaining, ctx.bot_username);
             edit_or_send_private(
                 ctx,

@@ -4085,12 +4085,9 @@ async fn multi_plan_editplan_preserves_other_plans_and_scopes_archive_session_cl
         .expect("pause a");
     {
         let edited = api.edited_messages.lock().expect("lock");
-        let kb = edited
-            .last()
-            .expect("edited")
-            .reply_markup
-            .as_ref()
-            .expect("keyboard");
+        let last_edit = edited.last().expect("edited");
+        assert!(last_edit.text.contains("<b>Edit Plan</b>"));
+        let kb = last_edit.reply_markup.as_ref().expect("keyboard");
         let cbs: Vec<_> = kb
             .inline_keyboard
             .iter()
@@ -4102,6 +4099,29 @@ async fn multi_plan_editplan_preserves_other_plans_and_scopes_archive_session_cl
             field: "menu".to_string(),
         }));
     }
+
+    // 1b. Tapping `⚙️ Edit: Plan B` from that post-pause picker edits in place!
+    let edits_before_menu = api.edited_messages.lock().expect("lock").len();
+    let mut open_b_from_paused = callback_query(
+        "cb-mp-open-b",
+        host.clone(),
+        chat_id,
+        200,
+        &CallbackAction::Edit {
+            plan_id: "pln-mp-b".to_string(),
+            field: "menu".to_string(),
+        },
+    );
+    open_b_from_paused.message.as_mut().expect("msg").text =
+        Some("<b>Edit Plan</b>\n⏸ <b>Plan A</b> paused.".to_string());
+    handle_callback_query(&open_b_from_paused, &ctx)
+        .await
+        .expect("open b in place");
+    assert_eq!(
+        api.edited_messages.lock().expect("lock").len(),
+        edits_before_menu + 1,
+        "tapping Edit on multi-plan post-pause picker must replace in place"
+    );
 
     // 2. Open price edit session for Plan B, then archive Plan A -> Plan B's session MUST survive!
     let price_b = callback_query(
@@ -4154,15 +4174,26 @@ async fn multi_plan_editplan_preserves_other_plans_and_scopes_archive_session_cl
         .expect("Plan B session must survive archiving Plan A");
     assert!(sess_after.state_json.contains("pln-mp-b"));
 
-    // And the sent message still has Plan B's full single-plan edit buttons!
-    let sent_kb = match &api
+    // And the sent message clearly shows BOTH that Plan A was archived AND Plan B's edit header
+    // above Plan B's 12 single-plan controls!
+    let sent_last = api
         .sent_messages
         .lock()
         .expect("lock")
         .last()
         .expect("sent")
-        .reply_markup
-    {
+        .clone();
+    assert!(
+        sent_last.text.contains("🗄 <b>Plan A</b> archived."),
+        "expected Plan A archived notice: {}",
+        sent_last.text
+    );
+    assert!(
+        sent_last.text.contains("<b>Edit Plan</b> — <b>Plan B</b>"),
+        "expected Plan B single-plan edit menu header above its controls: {}",
+        sent_last.text
+    );
+    let sent_kb = match &sent_last.reply_markup {
         Some(ReplyMarkup::InlineKeyboard(kb)) => kb.clone(),
         other => panic!("expected inline keyboard, got {other:?}"),
     };

@@ -1535,10 +1535,16 @@ async fn handle_history_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
     let is_dm_plan_non_host =
         !plan_record.plan.chat_id.starts_with('-') && user_id != plan_record.plan.host_user_id;
 
-    let mut recent = ctx.repo.list_recent_ledger_entries(plan_id, 10).await?;
-    if is_dm_plan_non_host {
-        recent.retain(|entry| entry.member_user_id == user_id);
-    }
+    let recent = if is_dm_plan_non_host {
+        entries
+            .into_iter()
+            .rev()
+            .filter(|entry| entry.member_user_id == user_id)
+            .take(10)
+            .collect()
+    } else {
+        ctx.repo.list_recent_ledger_entries(plan_id, 10).await?
+    };
 
     let uid_refs: Vec<&str> = recent.iter().map(|e| e.member_user_id.as_str()).collect();
     let users_by_id = ctx.repo.get_users_by_ids(&uid_refs).await?;
