@@ -1,0 +1,635 @@
+#![cfg(feature = "sqlite")]
+
+use ledger_core::{
+    Cadence, CivilDate, ClaimStatus, LedgerEntry, LedgerEntryKind, MemberStatus, PaymentClaim,
+    PlanStatus, RoundingMode,
+};
+use paynow_qr::{PayNowProxy, ProxyKind};
+use storage::{
+    CenvyRepository, CreatePlanInput, PlanPatch, ProxyCipher, RecordCycleInput, SqlExecutor,
+    SqlValue, SqliteExecutor, StorageError, run_migrations,
+};
+
+fn test_cipher() -> ProxyCipher {
+    let key = [
+        0x10, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67,
+        0x78, 0x89, 0x9a, 0xab, 0xbc, 0xcd, 0xde, 0xef, 0xf0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+        0x77, 0x88,
+    ];
+    ProxyCipher::from_raw_key(&key)
+}
+
+async fn setup_repo() -> CenvyRepository<SqliteExecutor> {
+    let exec = SqliteExecutor::open_in_memory().expect("open in-memory sqlite");
+    run_migrations(&exec).await.expect("run migrations");
+    CenvyRepository::new(exec, test_cipher())
+}
+
+fn sample_plan_input(id: &str, chat_id: &str, next_bill_date: CivilDate) -> CreatePlanInput {
+    CreatePlanInput {
+        id: id.to_owned(),
+        chat_id: chat_id.to_owned(),
+        name: "Netflix Family".to_owned(),
+        host_user_id: "host_1".to_owned(),
+        proxy: PayNowProxy::parse("+65 9123 4567").expect("valid sg mobile"),
+        total_cents: 2598,
+        cadence: Cadence::Monthly,
+        anchor_day: 15,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        reminder_days: vec![0, 3, 7, 14],
+        next_bill_date,
+        now_iso: "2026-01-01T00:00:00Z".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn upsert_user_preserves_dm_enabled_when_none_and_set_dm_disabled_works() {
+    let repo = setup_repo().await;
+
+    assert_eq!(repo.get_user("u1").await.expect("get missing user"), None);
+
+    repo.upsert_user(
+        "u1",
+        "Alice Tan",
+        Some("alicetan"),
+        Some(true),
+        Some("2026-01-01T08:00:00Z"),
+        "2026-01-01T08:00:00Z",
+    )
+    .await
+    .expect("initial upsert_user");
+
+    let initial = repo
+        .get_user("u1")
+        .await
+        .expect("get u1")
+        .expect("u1 must exist");
+    assert_eq!(initial.telegram_user_id, "u1");
+    assert_eq!(initial.display_name, "Alice Tan");
+    assert_eq!(initial.username.as_deref(), Some("alicetan"));
+    assert!(initial.dm_enabled);
+    assert_eq!(
+        initial.privacy_accepted_at.as_deref(),
+        Some("2026-01-01T08:00:00Z")
+    );
+
+    // Subsequent group interaction passes dm_enabled = None and privacy_accepted_at = None;
+    // must NOT overwrite opted-in dm_enabled = true or existing privacy_accepted_at.
+    repo.upsert_user(
+        "u1",
+        "Alice T.",
+        Some("alice_new"),
+        None,
+        None,
+        "2026-01-02T09:00:00Z",
+    )
+    .await
+    .expect("group upsert_user");
+
+    let after_group = repo
+        .get_user("u1")
+        .await
+        .expect("get u1 after group")
+        .expect("u1 exists");
+    assert_eq!(after_group.display_name, "Alice T.");
+    assert_eq!(after_group.username.as_deref(), Some("alice_new"));
+    assert!(
+        after_group.dm_enabled,
+        "dm_enabled must remain true when updated with None"
+    );
+    assert_eq!(
+        after_group.privacy_accepted_at.as_deref(),
+        Some("2026-01-01T08:00:00Z")
+    );
+
+    // Explicit disable via set_user_dm_enabled(false)
+    repo.set_user_dm_enabled("u1", false, "2026-01-03T10:00:00Z")
+        .await
+        .expect("disable dm");
+
+    let after_disable = repo
+        .get_user("u1")
+        .await
+        .expect("get u1 after disable")
+        .expect("u1 exists");
+    assert!(!after_disable.dm_enabled);
+
+    // New user created from group message with dm_enabled = None defaults to false
+    repo.upsert_user("u2", "Bob", None, None, None, "2026-01-03T10:00:00Z")
+        .await
+        .expect("insert u2");
+    let u2 = repo
+        .get_user("u2")
+        .await
+        .expect("get u2")
+        .expect("u2 exists");
+    assert!(!u2.dm_enabled);
+    assert_eq!(u2.privacy_accepted_at, None);
+}
+
+#[tokio::test]
+async fn create_plan_encrypts_proxy_round_trips_and_update_plan_reencrypts() {
+    let repo = setup_repo().await;
+    let due = CivilDate::new(2026, 2, 15).expect("valid date");
+    let input = sample_plan_input("plan_1", "-100123456", due);
+
+    let created = repo.create_plan(&input).await.expect("create_plan");
+    assert_eq!(created.plan.id, "plan_1");
+    assert_eq!(created.plan.chat_id, "-100123456");
+    assert_eq!(created.plan.status, PlanStatus::Active);
+    assert_eq!(created.plan.cycle_count, 0);
+    assert_eq!(created.paynow_proxy_type, ProxyKind::Mobile);
+    assert_eq!(created.paynow_proxy_mask, "+65 **** 4567");
+
+    // Raw database column MUST NOT contain plaintext phone digits.
+    let raw_row = repo
+        .executor()
+        .query_one(
+            "SELECT paynow_proxy_enc, paynow_proxy_mask FROM plans WHERE id = ?",
+            &[SqlValue::Text("plan_1".into())],
+        )
+        .await
+        .expect("raw query")
+        .expect("plan row");
+    let raw_enc = raw_row.get_str(0).expect("enc str").to_owned();
+    let raw_mask = raw_row.get_str(1).expect("mask str");
+    assert!(!raw_enc.is_empty());
+    assert!(!raw_enc.contains("91234567"));
+    assert!(!raw_enc.contains("9123"));
+    assert_eq!(raw_mask, "+65 **** 4567");
+
+    // get_plan and get_decrypted_plan_proxy round-trip cleanly.
+    let fetched = repo
+        .get_plan("plan_1")
+        .await
+        .expect("get_plan")
+        .expect("plan exists");
+    assert_eq!(fetched, created);
+
+    let decrypted = repo
+        .get_decrypted_plan_proxy("plan_1")
+        .await
+        .expect("decrypt proxy")
+        .expect("proxy exists");
+    assert_eq!(decrypted, input.proxy);
+    assert_eq!(decrypted.value(), "+6591234567");
+
+    assert_eq!(
+        repo.get_decrypted_plan_proxy("missing")
+            .await
+            .expect("missing proxy"),
+        None
+    );
+
+    // Update plan with new UEN proxy + new name + new amount + rounding mode.
+    let new_uen = PayNowProxy::parse("201912345K").expect("valid uen");
+    let patch = PlanPatch {
+        name: Some("Netflix 4K".to_owned()),
+        proxy: Some(new_uen.clone()),
+        total_cents: Some(3000),
+        cadence: Some(Cadence::Quarterly),
+        anchor_day: Some(20),
+        rounding_mode: Some(RoundingMode::FairRotation),
+        host_participates: Some(false),
+        next_bill_date: Some(CivilDate::new(2026, 3, 20).expect("date")),
+        status: Some(PlanStatus::Paused),
+    };
+    repo.update_plan("plan_1", &patch, "2026-01-10T00:00:00Z")
+        .await
+        .expect("update_plan");
+
+    let updated = repo
+        .get_plan("plan_1")
+        .await
+        .expect("get updated plan")
+        .expect("plan exists");
+    assert_eq!(updated.plan.name, "Netflix 4K");
+    assert_eq!(updated.plan.total_cents, 3000);
+    assert_eq!(updated.plan.cadence, Cadence::Quarterly);
+    assert_eq!(updated.plan.anchor_day, 20);
+    assert_eq!(updated.plan.rounding_mode, RoundingMode::FairRotation);
+    assert!(!updated.plan.host_participates);
+    assert_eq!(
+        updated.plan.next_bill_date,
+        CivilDate::new(2026, 3, 20).expect("date")
+    );
+    assert_eq!(updated.plan.status, PlanStatus::Paused);
+    assert_eq!(updated.paynow_proxy_type, ProxyKind::Uen);
+    assert_eq!(updated.paynow_proxy_mask, new_uen.mask());
+
+    let raw_row_after = repo
+        .executor()
+        .query_one(
+            "SELECT paynow_proxy_enc FROM plans WHERE id = ?",
+            &[SqlValue::Text("plan_1".into())],
+        )
+        .await
+        .expect("raw query after update")
+        .expect("plan row");
+    let raw_enc_after = raw_row_after.get_str(0).expect("enc str");
+    assert_ne!(raw_enc_after, raw_enc);
+    assert!(!raw_enc_after.contains("201912345K"));
+
+    let decrypted_after = repo
+        .get_decrypted_plan_proxy("plan_1")
+        .await
+        .expect("decrypt updated proxy")
+        .expect("proxy exists");
+    assert_eq!(decrypted_after, new_uen);
+
+    // Updating a nonexistent plan returns NotFound.
+    let err = repo
+        .update_plan("nonexistent", &PlanPatch::default(), "2026-01-10T00:00:00Z")
+        .await
+        .expect_err("missing plan update must fail");
+    assert_eq!(err, StorageError::NotFound);
+}
+
+#[tokio::test]
+async fn plan_members_upsert_and_snooze_preserve_state() {
+    let repo = setup_repo().await;
+    let plan_input = sample_plan_input("plan_m", "chat_1", CivilDate::new(2026, 2, 1).expect("d"));
+    repo.create_plan(&plan_input).await.expect("create plan");
+
+    repo.upsert_plan_member("plan_m", "u1", MemberStatus::Active, "2026-01-01T00:00:00Z")
+        .await
+        .expect("add u1");
+    repo.upsert_plan_member("plan_m", "u2", MemberStatus::Active, "2026-01-01T00:01:00Z")
+        .await
+        .expect("add u2");
+
+    let snooze = CivilDate::new(2026, 2, 5).expect("snooze date");
+    repo.set_member_snooze("plan_m", "u1", snooze, "2026-01-02T00:00:00Z")
+        .await
+        .expect("snooze u1");
+
+    // Re-upserting status should update status without wiping snooze.
+    repo.upsert_plan_member("plan_m", "u1", MemberStatus::Paused, "2026-01-03T00:00:00Z")
+        .await
+        .expect("pause u1");
+
+    let members = repo
+        .list_plan_members("plan_m")
+        .await
+        .expect("list_plan_members");
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0].user_id, "u1");
+    assert_eq!(members[0].status, MemberStatus::Paused);
+    assert_eq!(members[0].snoozed_until_sgt, Some(snooze));
+    assert_eq!(members[1].user_id, "u2");
+    assert_eq!(members[1].status, MemberStatus::Active);
+    assert_eq!(members[1].snoozed_until_sgt, None);
+}
+
+#[tokio::test]
+async fn record_cycle_with_debits_is_idempotent_and_atomic() {
+    let repo = setup_repo().await;
+    let first_due = CivilDate::new(2026, 2, 15).expect("due");
+    let next_due = CivilDate::new(2026, 3, 15).expect("next due");
+    let plan_input = sample_plan_input("plan_cycle", "chat_c", first_due);
+    repo.create_plan(&plan_input).await.expect("create plan");
+
+    let make_input = |cycle_id: &str, d1: &str, d2: &str| RecordCycleInput {
+        cycle_id: cycle_id.to_owned(),
+        plan_id: "plan_cycle".to_owned(),
+        cycle_key: "2026-02".to_owned(),
+        due_date: first_due,
+        total_cents: 2598,
+        cycle_index: 0,
+        next_bill_date: next_due,
+        debits: vec![
+            LedgerEntry {
+                id: d1.to_owned(),
+                plan_id: "plan_cycle".to_owned(),
+                cycle_id: Some(cycle_id.to_owned()),
+                member_user_id: "u1".to_owned(),
+                kind: LedgerEntryKind::Debit,
+                amount_cents: 1299,
+                note: Some("Feb 2026 cycle".to_owned()),
+                actor_user_id: "system".to_owned(),
+                created_at: "2026-02-15T01:00:00Z".to_owned(),
+            },
+            LedgerEntry {
+                id: d2.to_owned(),
+                plan_id: "plan_cycle".to_owned(),
+                cycle_id: Some(cycle_id.to_owned()),
+                member_user_id: "u2".to_owned(),
+                kind: LedgerEntryKind::Debit,
+                amount_cents: 1299,
+                note: Some("Feb 2026 cycle".to_owned()),
+                actor_user_id: "system".to_owned(),
+                created_at: "2026-02-15T01:00:00Z".to_owned(),
+            },
+        ],
+        now_iso: "2026-02-15T01:00:00Z".to_owned(),
+    };
+
+    let created_first = repo
+        .record_cycle_with_debits(&make_input("cyc_1", "led_1", "led_2"))
+        .await
+        .expect("first cycle write");
+    assert!(created_first);
+
+    repo.set_cycle_summary_message_id("cyc_1", 987_654)
+        .await
+        .expect("set summary message id");
+
+    let latest = repo
+        .get_latest_cycle("plan_cycle")
+        .await
+        .expect("get_latest_cycle")
+        .expect("cycle exists");
+    assert_eq!(latest.id, "cyc_1");
+    assert_eq!(latest.cycle_key, "2026-02");
+    assert_eq!(latest.due_date, first_due);
+    assert_eq!(latest.total_cents, 2598);
+    assert_eq!(latest.cycle_index, 0);
+    assert_eq!(latest.summary_message_id, Some(987_654));
+
+    // Duplicate cron tick with same (plan_id, cycle_key) but distinct IDs must return Ok(false)
+    // and write zero duplicate debits or extra cycle_count increments.
+    let created_second = repo
+        .record_cycle_with_debits(&make_input("cyc_dup", "led_dup_1", "led_dup_2"))
+        .await
+        .expect("duplicate cycle write should be idempotent");
+    assert!(!created_second);
+
+    let entries = repo
+        .list_ledger_entries("plan_cycle")
+        .await
+        .expect("list ledger entries");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].id, "led_1");
+    assert_eq!(entries[1].id, "led_2");
+
+    let plan_after = repo
+        .get_plan("plan_cycle")
+        .await
+        .expect("get plan")
+        .expect("plan exists");
+    assert_eq!(plan_after.plan.cycle_count, 1);
+    assert_eq!(plan_after.plan.next_bill_date, next_due);
+
+    // Direct append_ledger_entry works as well.
+    let adj = LedgerEntry {
+        id: "led_adj".to_owned(),
+        plan_id: "plan_cycle".to_owned(),
+        cycle_id: None,
+        member_user_id: "u1".to_owned(),
+        kind: LedgerEntryKind::Adjustment,
+        amount_cents: -100,
+        note: Some("Rounding goodwill".to_owned()),
+        actor_user_id: "host_1".to_owned(),
+        created_at: "2026-02-16T00:00:00Z".to_owned(),
+    };
+    repo.append_ledger_entry(&adj)
+        .await
+        .expect("append adjustment");
+    let entries_after = repo
+        .list_ledger_entries("plan_cycle")
+        .await
+        .expect("list ledger entries after append");
+    assert_eq!(entries_after.len(), 3);
+    assert_eq!(entries_after[2], adj);
+}
+
+#[tokio::test]
+async fn pending_claim_dedupe_and_atomic_transition_with_ledger_entry() {
+    let repo = setup_repo().await;
+    let plan_input = sample_plan_input(
+        "plan_claim",
+        "chat_cl",
+        CivilDate::new(2026, 2, 1).expect("d"),
+    );
+    repo.create_plan(&plan_input).await.expect("create plan");
+
+    let claim1 = PaymentClaim {
+        id: "claim_1".to_owned(),
+        plan_id: "plan_claim".to_owned(),
+        member_user_id: "u1".to_owned(),
+        amount_cents: 1299,
+        proof_file_id: Some("tg_file_abc".to_owned()),
+        status: ClaimStatus::Pending,
+        reviewed_by: None,
+        created_at: "2026-02-15T02:00:00Z".to_owned(),
+        reviewed_at: None,
+    };
+
+    assert!(
+        repo.create_pending_claim(&claim1)
+            .await
+            .expect("first pending claim")
+    );
+
+    // Double-tap "I Paid" for same (plan_id, member_user_id) must cleanly return Ok(false).
+    let duplicate_claim = PaymentClaim {
+        id: "claim_dup".to_owned(),
+        created_at: "2026-02-15T02:00:05Z".to_owned(),
+        ..claim1.clone()
+    };
+    assert!(
+        !repo
+            .create_pending_claim(&duplicate_claim)
+            .await
+            .expect("second pending claim must return Ok(false)")
+    );
+
+    let pending = repo
+        .list_pending_claims("plan_claim")
+        .await
+        .expect("list pending claims");
+    assert_eq!(pending, vec![claim1.clone()]);
+    assert_eq!(
+        repo.get_claim("claim_1").await.expect("get_claim"),
+        Some(claim1.clone())
+    );
+    assert_eq!(
+        repo.get_claim("claim_dup").await.expect("get missing dup"),
+        None
+    );
+
+    // Confirm claim and atomically append PaymentConfirmed ledger entry.
+    let confirmed = PaymentClaim {
+        status: ClaimStatus::Confirmed,
+        reviewed_by: Some("host_1".to_owned()),
+        reviewed_at: Some("2026-02-15T03:00:00Z".to_owned()),
+        ..claim1.clone()
+    };
+    let payment_entry = LedgerEntry {
+        id: "led_pay_1".to_owned(),
+        plan_id: "plan_claim".to_owned(),
+        cycle_id: None,
+        member_user_id: "u1".to_owned(),
+        kind: LedgerEntryKind::PaymentConfirmed,
+        amount_cents: 1299,
+        note: Some("Claim claim_1 confirmed".to_owned()),
+        actor_user_id: "host_1".to_owned(),
+        created_at: "2026-02-15T03:00:00Z".to_owned(),
+    };
+    repo.apply_claim_transition(&confirmed, Some(&payment_entry))
+        .await
+        .expect("apply_claim_transition");
+
+    assert_eq!(
+        repo.get_claim("claim_1").await.expect("get confirmed"),
+        Some(confirmed)
+    );
+    assert!(
+        repo.list_pending_claims("plan_claim")
+            .await
+            .expect("no pending claims left")
+            .is_empty()
+    );
+    assert_eq!(
+        repo.list_ledger_entries("plan_claim")
+            .await
+            .expect("ledger entries"),
+        vec![payment_entry.clone()]
+    );
+
+    // After confirmation, member can open a new pending claim.
+    let claim2 = PaymentClaim {
+        id: "claim_2".to_owned(),
+        plan_id: "plan_claim".to_owned(),
+        member_user_id: "u1".to_owned(),
+        amount_cents: 500,
+        proof_file_id: None,
+        status: ClaimStatus::Pending,
+        reviewed_by: None,
+        created_at: "2026-02-16T02:00:00Z".to_owned(),
+        reviewed_at: None,
+    };
+    assert!(
+        repo.create_pending_claim(&claim2)
+            .await
+            .expect("new pending claim after confirmation")
+    );
+
+    // Verify apply_claim_transition rolls back claim update if ledger insert fails (duplicate ID).
+    let bad_confirm = PaymentClaim {
+        status: ClaimStatus::Confirmed,
+        reviewed_by: Some("host_1".to_owned()),
+        reviewed_at: Some("2026-02-16T03:00:00Z".to_owned()),
+        ..claim2.clone()
+    };
+    let err = repo
+        .apply_claim_transition(&bad_confirm, Some(&payment_entry))
+        .await
+        .expect_err("duplicate ledger entry id must fail atomically");
+    assert_eq!(err, StorageError::UniqueViolation);
+    assert_eq!(
+        repo.get_claim("claim_2")
+            .await
+            .expect("claim_2 still pending"),
+        Some(claim2)
+    );
+}
+
+#[tokio::test]
+async fn list_due_active_plans_and_chat_listings_filter_by_status_and_date() {
+    let repo = setup_repo().await;
+    let today = CivilDate::new(2026, 2, 15).expect("today");
+    let yesterday = CivilDate::new(2026, 2, 14).expect("yesterday");
+    let tomorrow = CivilDate::new(2026, 2, 16).expect("tomorrow");
+
+    repo.create_plan(&sample_plan_input("p_active_past", "chat_1", yesterday))
+        .await
+        .expect("p_active_past");
+    repo.create_plan(&sample_plan_input("p_active_today", "chat_1", today))
+        .await
+        .expect("p_active_today");
+    repo.create_plan(&sample_plan_input("p_active_future", "chat_1", tomorrow))
+        .await
+        .expect("p_active_future");
+    repo.create_plan(&sample_plan_input("p_paused_due", "chat_1", yesterday))
+        .await
+        .expect("p_paused_due");
+    repo.create_plan(&sample_plan_input("p_archived_due", "chat_1", yesterday))
+        .await
+        .expect("p_archived_due");
+    repo.create_plan(&sample_plan_input("p_other_chat", "chat_2", today))
+        .await
+        .expect("p_other_chat");
+
+    repo.update_plan(
+        "p_paused_due",
+        &PlanPatch {
+            status: Some(PlanStatus::Paused),
+            ..PlanPatch::default()
+        },
+        "2026-01-02T00:00:00Z",
+    )
+    .await
+    .expect("pause plan");
+    repo.update_plan(
+        "p_archived_due",
+        &PlanPatch {
+            status: Some(PlanStatus::Archived),
+            ..PlanPatch::default()
+        },
+        "2026-01-02T00:00:00Z",
+    )
+    .await
+    .expect("archive plan");
+
+    let due_ids: Vec<String> = repo
+        .list_due_active_plans(today)
+        .await
+        .expect("list_due_active_plans")
+        .into_iter()
+        .map(|r| r.plan.id)
+        .collect();
+    assert_eq!(
+        due_ids,
+        vec![
+            "p_active_past".to_owned(),
+            "p_active_today".to_owned(),
+            "p_other_chat".to_owned(),
+        ]
+    );
+
+    let active_all_ids: Vec<String> = repo
+        .list_active_plans_all()
+        .await
+        .expect("list_active_plans_all")
+        .into_iter()
+        .map(|r| r.plan.id)
+        .collect();
+    assert_eq!(
+        active_all_ids,
+        vec![
+            "p_active_past".to_owned(),
+            "p_active_today".to_owned(),
+            "p_other_chat".to_owned(),
+            "p_active_future".to_owned(),
+        ]
+    );
+
+    let chat1_no_archived: Vec<String> = repo
+        .list_plans_by_chat("chat_1", false)
+        .await
+        .expect("chat_1 without archived")
+        .into_iter()
+        .map(|r| r.plan.id)
+        .collect();
+    assert_eq!(
+        chat1_no_archived,
+        vec![
+            "p_active_future".to_owned(),
+            "p_active_past".to_owned(),
+            "p_active_today".to_owned(),
+            "p_paused_due".to_owned(),
+        ]
+    );
+
+    let chat1_with_archived: Vec<String> = repo
+        .list_plans_by_chat("chat_1", true)
+        .await
+        .expect("chat_1 with archived")
+        .into_iter()
+        .map(|r| r.plan.id)
+        .collect();
+    assert_eq!(chat1_with_archived.len(), 5);
+    assert!(chat1_with_archived.contains(&"p_archived_due".to_owned()));
+}

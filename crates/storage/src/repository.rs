@@ -1,0 +1,1018 @@
+use ledger_core::{
+    Cadence, CivilDate, ClaimStatus, LedgerEntry, LedgerEntryKind, MemberStatus, PaymentClaim,
+    Plan, PlanMember, PlanStatus, RoundingMode,
+};
+use paynow_qr::{PayNowProxy, ProxyKind};
+
+use crate::crypto::ProxyCipher;
+use crate::error::StorageError;
+use crate::executor::{SqlExecutor, SqlRow, SqlStatement, SqlValue};
+
+const INSERT_LEDGER_ENTRY_SQL: &str = "INSERT INTO ledger_entries (
+    id, plan_id, cycle_id, member_user_id, kind, amount_cents, note, actor_user_id, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
+const SELECT_PLAN_COLUMNS: &str =
+    "SELECT id, chat_id, name, host_user_id, paynow_proxy_type, paynow_proxy_mask,
+    total_cents, cadence, anchor_day, rounding_mode, host_participates,
+    reminder_days_json, next_bill_date, cycle_count, status
+FROM plans";
+
+const SELECT_CLAIM_COLUMNS: &str =
+    "SELECT id, plan_id, member_user_id, amount_cents, proof_file_id,
+    status, reviewed_by, created_at, reviewed_at
+FROM payment_claims";
+
+/// Stored Telegram user profile and DM opt-in state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserRecord {
+    pub telegram_user_id: String,
+    pub display_name: String,
+    pub username: Option<String>,
+    pub dm_enabled: bool,
+    pub privacy_accepted_at: Option<String>,
+}
+
+/// Stored recurring plan configuration paired with non-sensitive PayNow proxy display metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanRecord {
+    pub plan: Plan,
+    pub paynow_proxy_type: ProxyKind,
+    pub paynow_proxy_mask: String,
+}
+
+/// Stored billing cycle record for a plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BillingCycleRecord {
+    pub id: String,
+    pub plan_id: String,
+    pub cycle_key: String,
+    pub due_date: CivilDate,
+    pub total_cents: u64,
+    pub cycle_index: u64,
+    pub summary_message_id: Option<i64>,
+}
+
+/// Input payload for creating a new recurring splitting plan.
+#[derive(Debug, Clone)]
+pub struct CreatePlanInput {
+    pub id: String,
+    pub chat_id: String,
+    pub name: String,
+    pub host_user_id: String,
+    pub proxy: PayNowProxy,
+    pub total_cents: u64,
+    pub cadence: Cadence,
+    pub anchor_day: u8,
+    pub rounding_mode: RoundingMode,
+    pub host_participates: bool,
+    pub reminder_days: Vec<u16>,
+    pub next_bill_date: CivilDate,
+    pub now_iso: String,
+}
+
+/// Partial update payload for modifying an existing plan.
+#[derive(Debug, Clone, Default)]
+pub struct PlanPatch {
+    pub name: Option<String>,
+    pub proxy: Option<PayNowProxy>,
+    pub total_cents: Option<u64>,
+    pub cadence: Option<Cadence>,
+    pub anchor_day: Option<u8>,
+    pub rounding_mode: Option<RoundingMode>,
+    pub host_participates: Option<bool>,
+    pub next_bill_date: Option<CivilDate>,
+    pub status: Option<PlanStatus>,
+}
+
+/// Atomic input for recording a billing cycle, its member debits, and advancing the plan schedule.
+#[derive(Debug, Clone)]
+pub struct RecordCycleInput {
+    pub cycle_id: String,
+    pub plan_id: String,
+    pub cycle_key: String,
+    pub due_date: CivilDate,
+    pub total_cents: u64,
+    pub cycle_index: u64,
+    pub next_bill_date: CivilDate,
+    pub debits: Vec<LedgerEntry>,
+    pub now_iso: String,
+}
+
+/// Domain repository over a backend-agnostic [`SqlExecutor`] with AES-256-GCM PayNow proxy encryption.
+#[derive(Debug, Clone)]
+pub struct CenvyRepository<E: SqlExecutor> {
+    exec: E,
+    cipher: ProxyCipher,
+}
+
+impl<E: SqlExecutor> CenvyRepository<E> {
+    /// Creates a new repository wrapping `exec` and `cipher`.
+    pub fn new(exec: E, cipher: ProxyCipher) -> Self {
+        Self { exec, cipher }
+    }
+
+    /// Returns a shared reference to the underlying [`SqlExecutor`].
+    pub fn executor(&self) -> &E {
+        &self.exec
+    }
+
+    /// Inserts or updates a Telegram user while preserving existing `dm_enabled` and
+    /// `privacy_accepted_at` values when those optional arguments are `None`.
+    pub async fn upsert_user(
+        &self,
+        telegram_user_id: &str,
+        display_name: &str,
+        username: Option<&str>,
+        dm_enabled: Option<bool>,
+        privacy_accepted_at: Option<&str>,
+        now_iso: &str,
+    ) -> Result<(), StorageError> {
+        let initial_dm = dm_enabled.map_or(0, bool_to_i64);
+        let patch_dm = match dm_enabled {
+            Some(flag) => SqlValue::Int(bool_to_i64(flag)),
+            None => SqlValue::Null,
+        };
+
+        self.exec
+            .execute(
+                "INSERT INTO users (
+                    telegram_user_id, display_name, username, dm_enabled, privacy_accepted_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(telegram_user_id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    username = excluded.username,
+                    dm_enabled = COALESCE(?, users.dm_enabled),
+                    privacy_accepted_at = COALESCE(excluded.privacy_accepted_at, users.privacy_accepted_at),
+                    updated_at = excluded.updated_at",
+                &[
+                    SqlValue::Text(telegram_user_id.to_owned()),
+                    SqlValue::Text(display_name.to_owned()),
+                    opt_str_value(username),
+                    SqlValue::Int(initial_dm),
+                    opt_str_value(privacy_accepted_at),
+                    SqlValue::Text(now_iso.to_owned()),
+                    SqlValue::Text(now_iso.to_owned()),
+                    patch_dm,
+                ],
+            )
+            .await?;
+
+        Ok(())
+    }
+
+    /// Updates a user's DM reachability flag.
+    pub async fn set_user_dm_enabled(
+        &self,
+        telegram_user_id: &str,
+        dm_enabled: bool,
+        now_iso: &str,
+    ) -> Result<(), StorageError> {
+        self.exec
+            .execute(
+                "UPDATE users SET dm_enabled = ?, updated_at = ? WHERE telegram_user_id = ?",
+                &[
+                    SqlValue::Int(bool_to_i64(dm_enabled)),
+                    SqlValue::Text(now_iso.to_owned()),
+                    SqlValue::Text(telegram_user_id.to_owned()),
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Fetches a user record by Telegram user ID.
+    pub async fn get_user(
+        &self,
+        telegram_user_id: &str,
+    ) -> Result<Option<UserRecord>, StorageError> {
+        let row = self
+            .exec
+            .query_one(
+                "SELECT telegram_user_id, display_name, username, dm_enabled, privacy_accepted_at
+                 FROM users
+                 WHERE telegram_user_id = ?",
+                &[SqlValue::Text(telegram_user_id.to_owned())],
+            )
+            .await?;
+
+        row.as_ref().map(parse_user_row).transpose()
+    }
+
+    /// Creates a new active plan with its PayNow proxy encrypted under `chat:{chat_id}` AAD.
+    pub async fn create_plan(&self, input: &CreatePlanInput) -> Result<PlanRecord, StorageError> {
+        if input.total_cents == 0 {
+            return Err(StorageError::InvalidData(
+                "plan total_cents must be greater than zero".into(),
+            ));
+        }
+        if !(1..=31).contains(&input.anchor_day) {
+            return Err(StorageError::InvalidData(
+                "plan anchor_day must be in 1..=31".into(),
+            ));
+        }
+
+        let proxy_type = input.proxy.kind();
+        let proxy_enc = self.cipher.encrypt(input.proxy.value(), &input.chat_id)?;
+        let proxy_mask = input.proxy.mask();
+        let total_cents_i64 = u64_to_i64(input.total_cents, "total_cents")?;
+        let reminder_days_json = serde_json::to_string(&input.reminder_days).map_err(|err| {
+            StorageError::InvalidData(format!("failed to serialize reminder_days: {err}"))
+        })?;
+
+        self.exec
+            .execute(
+                "INSERT INTO plans (
+                    id, chat_id, name, host_user_id,
+                    paynow_proxy_type, paynow_proxy_enc, paynow_proxy_mask,
+                    total_cents, cadence, anchor_day, rounding_mode, host_participates,
+                    reminder_days_json, next_bill_date, cycle_count, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?)",
+                &[
+                    SqlValue::Text(input.id.clone()),
+                    SqlValue::Text(input.chat_id.clone()),
+                    SqlValue::Text(input.name.clone()),
+                    SqlValue::Text(input.host_user_id.clone()),
+                    SqlValue::Text(proxy_kind_to_str(proxy_type).to_owned()),
+                    SqlValue::Text(proxy_enc),
+                    SqlValue::Text(proxy_mask.clone()),
+                    SqlValue::Int(total_cents_i64),
+                    SqlValue::Text(cadence_to_str(input.cadence).to_owned()),
+                    SqlValue::Int(i64::from(input.anchor_day)),
+                    SqlValue::Text(rounding_mode_to_str(input.rounding_mode).to_owned()),
+                    SqlValue::Int(bool_to_i64(input.host_participates)),
+                    SqlValue::Text(reminder_days_json),
+                    SqlValue::Text(input.next_bill_date.to_string()),
+                    SqlValue::Text(input.now_iso.clone()),
+                    SqlValue::Text(input.now_iso.clone()),
+                ],
+            )
+            .await?;
+
+        Ok(PlanRecord {
+            plan: Plan {
+                id: input.id.clone(),
+                chat_id: input.chat_id.clone(),
+                name: input.name.clone(),
+                host_user_id: input.host_user_id.clone(),
+                total_cents: input.total_cents,
+                cadence: input.cadence,
+                anchor_day: input.anchor_day,
+                rounding_mode: input.rounding_mode,
+                host_participates: input.host_participates,
+                reminder_days: input.reminder_days.clone(),
+                next_bill_date: input.next_bill_date,
+                cycle_count: 0,
+                status: PlanStatus::Active,
+            },
+            paynow_proxy_type: proxy_type,
+            paynow_proxy_mask: proxy_mask,
+        })
+    }
+
+    /// Fetches a plan by ID without decrypting its stored PayNow proxy.
+    pub async fn get_plan(&self, plan_id: &str) -> Result<Option<PlanRecord>, StorageError> {
+        let sql = format!("{SELECT_PLAN_COLUMNS} WHERE id = ?");
+        let row = self
+            .exec
+            .query_one(&sql, &[SqlValue::Text(plan_id.to_owned())])
+            .await?;
+
+        row.as_ref().map(parse_plan_row).transpose()
+    }
+
+    /// Decrypts and validates a plan's PayNow proxy bound to the plan's `chat_id`.
+    pub async fn get_decrypted_plan_proxy(
+        &self,
+        plan_id: &str,
+    ) -> Result<Option<PayNowProxy>, StorageError> {
+        let row = self
+            .exec
+            .query_one(
+                "SELECT chat_id, paynow_proxy_type, paynow_proxy_enc FROM plans WHERE id = ?",
+                &[SqlValue::Text(plan_id.to_owned())],
+            )
+            .await?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let chat_id = row.get_str(0)?;
+        let expected_kind = parse_proxy_kind(row.get_str(1)?)?;
+        let encrypted = row.get_str(2)?;
+
+        let plaintext = self.cipher.decrypt(encrypted, chat_id)?;
+        let proxy = PayNowProxy::parse(&plaintext).map_err(|_| {
+            StorageError::InvalidData("decrypted PayNow proxy failed validation".into())
+        })?;
+        if proxy.kind() != expected_kind {
+            return Err(StorageError::InvalidData(
+                "decrypted PayNow proxy kind does not match stored type".into(),
+            ));
+        }
+
+        Ok(Some(proxy))
+    }
+
+    /// Lists plans belonging to a chat, optionally including archived plans.
+    pub async fn list_plans_by_chat(
+        &self,
+        chat_id: &str,
+        include_archived: bool,
+    ) -> Result<Vec<PlanRecord>, StorageError> {
+        let sql = if include_archived {
+            format!("{SELECT_PLAN_COLUMNS} WHERE chat_id = ? ORDER BY created_at ASC, id ASC")
+        } else {
+            format!(
+                "{SELECT_PLAN_COLUMNS} WHERE chat_id = ? AND status != 'archived' ORDER BY created_at ASC, id ASC"
+            )
+        };
+
+        let rows = self
+            .exec
+            .query_all(&sql, &[SqlValue::Text(chat_id.to_owned())])
+            .await?;
+        rows.iter().map(parse_plan_row).collect()
+    }
+
+    /// Lists all active plans across all chats ordered by next bill date.
+    pub async fn list_active_plans_all(&self) -> Result<Vec<PlanRecord>, StorageError> {
+        let sql = format!(
+            "{SELECT_PLAN_COLUMNS} WHERE status = 'active' ORDER BY next_bill_date ASC, id ASC"
+        );
+        let rows = self.exec.query_all(&sql, &[]).await?;
+        rows.iter().map(parse_plan_row).collect()
+    }
+
+    /// Lists active plans whose `next_bill_date` is on or before `today_sgt`.
+    pub async fn list_due_active_plans(
+        &self,
+        today_sgt: CivilDate,
+    ) -> Result<Vec<PlanRecord>, StorageError> {
+        let sql = format!(
+            "{SELECT_PLAN_COLUMNS} WHERE status = 'active' AND next_bill_date <= ? ORDER BY next_bill_date ASC, id ASC"
+        );
+        let rows = self
+            .exec
+            .query_all(&sql, &[SqlValue::Text(today_sgt.to_string())])
+            .await?;
+        rows.iter().map(parse_plan_row).collect()
+    }
+
+    /// Applies partial updates to an existing plan, re-encrypting the proxy when changed.
+    pub async fn update_plan(
+        &self,
+        plan_id: &str,
+        patch: &PlanPatch,
+        now_iso: &str,
+    ) -> Result<(), StorageError> {
+        if let Some(total) = patch.total_cents
+            && total == 0
+        {
+            return Err(StorageError::InvalidData(
+                "plan total_cents must be greater than zero".into(),
+            ));
+        }
+        if let Some(day) = patch.anchor_day
+            && !(1..=31).contains(&day)
+        {
+            return Err(StorageError::InvalidData(
+                "plan anchor_day must be in 1..=31".into(),
+            ));
+        }
+
+        let chat_row = self
+            .exec
+            .query_one(
+                "SELECT chat_id FROM plans WHERE id = ?",
+                &[SqlValue::Text(plan_id.to_owned())],
+            )
+            .await?
+            .ok_or(StorageError::NotFound)?;
+        let chat_id = chat_row.get_str(0)?.to_owned();
+
+        let (proxy_type_val, proxy_enc_val, proxy_mask_val) = match &patch.proxy {
+            Some(proxy) => {
+                let enc = self.cipher.encrypt(proxy.value(), &chat_id)?;
+                (
+                    SqlValue::Text(proxy_kind_to_str(proxy.kind()).to_owned()),
+                    SqlValue::Text(enc),
+                    SqlValue::Text(proxy.mask()),
+                )
+            }
+            None => (SqlValue::Null, SqlValue::Null, SqlValue::Null),
+        };
+
+        let total_cents_val = match patch.total_cents {
+            Some(v) => SqlValue::Int(u64_to_i64(v, "total_cents")?),
+            None => SqlValue::Null,
+        };
+
+        let affected = self
+            .exec
+            .execute(
+                "UPDATE plans SET
+                    name = COALESCE(?, name),
+                    paynow_proxy_type = COALESCE(?, paynow_proxy_type),
+                    paynow_proxy_enc = COALESCE(?, paynow_proxy_enc),
+                    paynow_proxy_mask = COALESCE(?, paynow_proxy_mask),
+                    total_cents = COALESCE(?, total_cents),
+                    cadence = COALESCE(?, cadence),
+                    anchor_day = COALESCE(?, anchor_day),
+                    rounding_mode = COALESCE(?, rounding_mode),
+                    host_participates = COALESCE(?, host_participates),
+                    next_bill_date = COALESCE(?, next_bill_date),
+                    status = COALESCE(?, status),
+                    updated_at = ?
+                 WHERE id = ?",
+                &[
+                    opt_str_value(patch.name.as_deref()),
+                    proxy_type_val,
+                    proxy_enc_val,
+                    proxy_mask_val,
+                    total_cents_val,
+                    opt_str_value(patch.cadence.map(cadence_to_str)),
+                    patch
+                        .anchor_day
+                        .map_or(SqlValue::Null, |d| SqlValue::Int(i64::from(d))),
+                    opt_str_value(patch.rounding_mode.map(rounding_mode_to_str)),
+                    patch
+                        .host_participates
+                        .map_or(SqlValue::Null, |b| SqlValue::Int(bool_to_i64(b))),
+                    patch
+                        .next_bill_date
+                        .map_or(SqlValue::Null, |d| SqlValue::Text(d.to_string())),
+                    opt_str_value(patch.status.map(plan_status_to_str)),
+                    SqlValue::Text(now_iso.to_owned()),
+                    SqlValue::Text(plan_id.to_owned()),
+                ],
+            )
+            .await?;
+
+        if affected == 0 {
+            return Err(StorageError::NotFound);
+        }
+
+        Ok(())
+    }
+
+    /// Enrolls a member in a plan or updates their participation status while preserving snooze state.
+    pub async fn upsert_plan_member(
+        &self,
+        plan_id: &str,
+        user_id: &str,
+        status: MemberStatus,
+        now_iso: &str,
+    ) -> Result<(), StorageError> {
+        self.exec
+            .execute(
+                "INSERT INTO plan_members (plan_id, user_id, status, snoozed_until, joined_at, updated_at)
+                 VALUES (?, ?, ?, NULL, ?, ?)
+                 ON CONFLICT(plan_id, user_id) DO UPDATE SET
+                     status = excluded.status,
+                     updated_at = excluded.updated_at",
+                &[
+                    SqlValue::Text(plan_id.to_owned()),
+                    SqlValue::Text(user_id.to_owned()),
+                    SqlValue::Text(member_status_to_str(status).to_owned()),
+                    SqlValue::Text(now_iso.to_owned()),
+                    SqlValue::Text(now_iso.to_owned()),
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Sets the SGT date until which reminders are snoozed for a plan member.
+    pub async fn set_member_snooze(
+        &self,
+        plan_id: &str,
+        user_id: &str,
+        snoozed_until_sgt: CivilDate,
+        now_iso: &str,
+    ) -> Result<(), StorageError> {
+        self.exec
+            .execute(
+                "UPDATE plan_members
+                 SET snoozed_until = ?, updated_at = ?
+                 WHERE plan_id = ? AND user_id = ?",
+                &[
+                    SqlValue::Text(snoozed_until_sgt.to_string()),
+                    SqlValue::Text(now_iso.to_owned()),
+                    SqlValue::Text(plan_id.to_owned()),
+                    SqlValue::Text(user_id.to_owned()),
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Lists all members of a plan ordered deterministically by join time then user ID.
+    pub async fn list_plan_members(&self, plan_id: &str) -> Result<Vec<PlanMember>, StorageError> {
+        let rows = self
+            .exec
+            .query_all(
+                "SELECT plan_id, user_id, status, snoozed_until
+                 FROM plan_members
+                 WHERE plan_id = ?
+                 ORDER BY joined_at ASC, user_id ASC",
+                &[SqlValue::Text(plan_id.to_owned())],
+            )
+            .await?;
+        rows.iter().map(parse_plan_member_row).collect()
+    }
+
+    /// Atomically inserts a billing cycle, its member debit ledger entries, and advances the plan schedule.
+    ///
+    /// Returns `Ok(true)` if the cycle was newly created, or `Ok(false)` if a cycle with the same
+    /// `(plan_id, cycle_key)` (or `cycle_id`) already existed.
+    pub async fn record_cycle_with_debits(
+        &self,
+        input: &RecordCycleInput,
+    ) -> Result<bool, StorageError> {
+        let total_cents_i64 = u64_to_i64(input.total_cents, "total_cents")?;
+        let cycle_index_i64 = u64_to_i64(input.cycle_index, "cycle_index")?;
+
+        let mut statements = Vec::with_capacity(input.debits.len() + 2);
+        statements.push(SqlStatement::new(
+            "INSERT INTO billing_cycles (
+                id, plan_id, cycle_key, due_date, total_cents, cycle_index, summary_message_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
+            vec![
+                SqlValue::Text(input.cycle_id.clone()),
+                SqlValue::Text(input.plan_id.clone()),
+                SqlValue::Text(input.cycle_key.clone()),
+                SqlValue::Text(input.due_date.to_string()),
+                SqlValue::Int(total_cents_i64),
+                SqlValue::Int(cycle_index_i64),
+                SqlValue::Text(input.now_iso.clone()),
+            ],
+        ));
+
+        for entry in &input.debits {
+            statements.push(SqlStatement::new(
+                INSERT_LEDGER_ENTRY_SQL,
+                ledger_entry_insert_params(entry),
+            ));
+        }
+
+        statements.push(SqlStatement::new(
+            "UPDATE plans SET next_bill_date = ?, cycle_count = cycle_count + 1, updated_at = ? WHERE id = ?",
+            vec![
+                SqlValue::Text(input.next_bill_date.to_string()),
+                SqlValue::Text(input.now_iso.clone()),
+                SqlValue::Text(input.plan_id.clone()),
+            ],
+        ));
+
+        match self.exec.batch(&statements).await {
+            Ok(()) => Ok(true),
+            Err(StorageError::UniqueViolation) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Fetches the most recent billing cycle for a plan.
+    pub async fn get_latest_cycle(
+        &self,
+        plan_id: &str,
+    ) -> Result<Option<BillingCycleRecord>, StorageError> {
+        let row = self
+            .exec
+            .query_one(
+                "SELECT id, plan_id, cycle_key, due_date, total_cents, cycle_index, summary_message_id
+                 FROM billing_cycles
+                 WHERE plan_id = ?
+                 ORDER BY cycle_index DESC, created_at DESC, id DESC
+                 LIMIT 1",
+                &[SqlValue::Text(plan_id.to_owned())],
+            )
+            .await?;
+
+        row.as_ref().map(parse_billing_cycle_row).transpose()
+    }
+
+    /// Records the Telegram group summary message ID associated with a billing cycle.
+    pub async fn set_cycle_summary_message_id(
+        &self,
+        cycle_id: &str,
+        message_id: i64,
+    ) -> Result<(), StorageError> {
+        self.exec
+            .execute(
+                "UPDATE billing_cycles SET summary_message_id = ? WHERE id = ?",
+                &[
+                    SqlValue::Int(message_id),
+                    SqlValue::Text(cycle_id.to_owned()),
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Appends a single immutable ledger entry.
+    pub async fn append_ledger_entry(&self, entry: &LedgerEntry) -> Result<(), StorageError> {
+        let params = ledger_entry_insert_params(entry);
+        self.exec.execute(INSERT_LEDGER_ENTRY_SQL, &params).await?;
+        Ok(())
+    }
+
+    /// Lists all ledger entries for a plan in chronological insertion order.
+    pub async fn list_ledger_entries(
+        &self,
+        plan_id: &str,
+    ) -> Result<Vec<LedgerEntry>, StorageError> {
+        let rows = self
+            .exec
+            .query_all(
+                "SELECT id, plan_id, cycle_id, member_user_id, kind, amount_cents, note, actor_user_id, created_at
+                 FROM ledger_entries
+                 WHERE plan_id = ?
+                 ORDER BY created_at ASC, rowid ASC",
+                &[SqlValue::Text(plan_id.to_owned())],
+            )
+            .await?;
+        rows.iter().map(parse_ledger_entry_row).collect()
+    }
+
+    /// Inserts a new pending payment claim, returning `Ok(false)` when a pending claim already exists
+    /// for the same `(plan_id, member_user_id)` or duplicate `claim.id`.
+    pub async fn create_pending_claim(&self, claim: &PaymentClaim) -> Result<bool, StorageError> {
+        if claim.status != ClaimStatus::Pending {
+            return Err(StorageError::InvalidData(
+                "create_pending_claim requires Pending status".into(),
+            ));
+        }
+        if claim.amount_cents == 0 {
+            return Err(StorageError::InvalidData(
+                "claim amount_cents must be greater than zero".into(),
+            ));
+        }
+        let amount_i64 = u64_to_i64(claim.amount_cents, "amount_cents")?;
+
+        let result = self
+            .exec
+            .execute(
+                "INSERT INTO payment_claims (
+                    id, plan_id, member_user_id, amount_cents, proof_file_id,
+                    status, reviewed_by, created_at, reviewed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                &[
+                    SqlValue::Text(claim.id.clone()),
+                    SqlValue::Text(claim.plan_id.clone()),
+                    SqlValue::Text(claim.member_user_id.clone()),
+                    SqlValue::Int(amount_i64),
+                    opt_str_value(claim.proof_file_id.as_deref()),
+                    SqlValue::Text(claim_status_to_str(claim.status).to_owned()),
+                    opt_str_value(claim.reviewed_by.as_deref()),
+                    SqlValue::Text(claim.created_at.clone()),
+                    opt_str_value(claim.reviewed_at.as_deref()),
+                ],
+            )
+            .await;
+
+        match result {
+            Ok(_) => Ok(true),
+            Err(StorageError::UniqueViolation) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Fetches a payment claim by ID.
+    pub async fn get_claim(&self, claim_id: &str) -> Result<Option<PaymentClaim>, StorageError> {
+        let sql = format!("{SELECT_CLAIM_COLUMNS} WHERE id = ?");
+        let row = self
+            .exec
+            .query_one(&sql, &[SqlValue::Text(claim_id.to_owned())])
+            .await?;
+
+        row.as_ref().map(parse_claim_row).transpose()
+    }
+
+    /// Lists all pending payment claims for a plan ordered by creation timestamp.
+    pub async fn list_pending_claims(
+        &self,
+        plan_id: &str,
+    ) -> Result<Vec<PaymentClaim>, StorageError> {
+        let sql = format!(
+            "{SELECT_CLAIM_COLUMNS} WHERE plan_id = ? AND status = 'pending' ORDER BY created_at ASC, id ASC"
+        );
+        let rows = self
+            .exec
+            .query_all(&sql, &[SqlValue::Text(plan_id.to_owned())])
+            .await?;
+        rows.iter().map(parse_claim_row).collect()
+    }
+
+    /// Atomically updates a claim's review state and optionally appends a corresponding ledger entry.
+    pub async fn apply_claim_transition(
+        &self,
+        updated_claim: &PaymentClaim,
+        ledger_entry: Option<&LedgerEntry>,
+    ) -> Result<(), StorageError> {
+        let mut statements = Vec::with_capacity(if ledger_entry.is_some() { 2 } else { 1 });
+        statements.push(SqlStatement::new(
+            "UPDATE payment_claims
+             SET status = ?, reviewed_by = ?, reviewed_at = ?
+             WHERE id = ?",
+            vec![
+                SqlValue::Text(claim_status_to_str(updated_claim.status).to_owned()),
+                opt_str_value(updated_claim.reviewed_by.as_deref()),
+                opt_str_value(updated_claim.reviewed_at.as_deref()),
+                SqlValue::Text(updated_claim.id.clone()),
+            ],
+        ));
+
+        if let Some(entry) = ledger_entry {
+            statements.push(SqlStatement::new(
+                INSERT_LEDGER_ENTRY_SQL,
+                ledger_entry_insert_params(entry),
+            ));
+        }
+
+        self.exec.batch(&statements).await
+    }
+}
+
+fn ledger_entry_insert_params(entry: &LedgerEntry) -> Vec<SqlValue> {
+    vec![
+        SqlValue::Text(entry.id.clone()),
+        SqlValue::Text(entry.plan_id.clone()),
+        opt_str_value(entry.cycle_id.as_deref()),
+        SqlValue::Text(entry.member_user_id.clone()),
+        SqlValue::Text(ledger_entry_kind_to_str(entry.kind).to_owned()),
+        SqlValue::Int(entry.amount_cents),
+        opt_str_value(entry.note.as_deref()),
+        SqlValue::Text(entry.actor_user_id.clone()),
+        SqlValue::Text(entry.created_at.clone()),
+    ]
+}
+
+fn parse_user_row(row: &SqlRow) -> Result<UserRecord, StorageError> {
+    Ok(UserRecord {
+        telegram_user_id: row.get_str(0)?.to_owned(),
+        display_name: row.get_str(1)?.to_owned(),
+        username: row.get_opt_str(2)?.map(str::to_owned),
+        dm_enabled: i64_to_bool(row.get_i64(3)?, "dm_enabled")?,
+        privacy_accepted_at: row.get_opt_str(4)?.map(str::to_owned),
+    })
+}
+
+fn parse_plan_row(row: &SqlRow) -> Result<PlanRecord, StorageError> {
+    let reminder_days_raw = row.get_str(11)?;
+    let reminder_days: Vec<u16> = serde_json::from_str(reminder_days_raw)
+        .map_err(|err| StorageError::InvalidData(format!("invalid reminder_days_json: {err}")))?;
+
+    Ok(PlanRecord {
+        plan: Plan {
+            id: row.get_str(0)?.to_owned(),
+            chat_id: row.get_str(1)?.to_owned(),
+            name: row.get_str(2)?.to_owned(),
+            host_user_id: row.get_str(3)?.to_owned(),
+            total_cents: i64_to_u64(row.get_i64(6)?, "total_cents")?,
+            cadence: parse_cadence(row.get_str(7)?)?,
+            anchor_day: i64_to_u8(row.get_i64(8)?, "anchor_day")?,
+            rounding_mode: parse_rounding_mode(row.get_str(9)?)?,
+            host_participates: i64_to_bool(row.get_i64(10)?, "host_participates")?,
+            reminder_days,
+            next_bill_date: parse_civil_date(row.get_str(12)?, "next_bill_date")?,
+            cycle_count: i64_to_u64(row.get_i64(13)?, "cycle_count")?,
+            status: parse_plan_status(row.get_str(14)?)?,
+        },
+        paynow_proxy_type: parse_proxy_kind(row.get_str(4)?)?,
+        paynow_proxy_mask: row.get_str(5)?.to_owned(),
+    })
+}
+
+fn parse_plan_member_row(row: &SqlRow) -> Result<PlanMember, StorageError> {
+    let snoozed_until_sgt = match row.get_opt_str(3)? {
+        Some(s) => Some(parse_civil_date(s, "snoozed_until")?),
+        None => None,
+    };
+
+    Ok(PlanMember {
+        plan_id: row.get_str(0)?.to_owned(),
+        user_id: row.get_str(1)?.to_owned(),
+        status: parse_member_status(row.get_str(2)?)?,
+        snoozed_until_sgt,
+    })
+}
+
+fn parse_billing_cycle_row(row: &SqlRow) -> Result<BillingCycleRecord, StorageError> {
+    Ok(BillingCycleRecord {
+        id: row.get_str(0)?.to_owned(),
+        plan_id: row.get_str(1)?.to_owned(),
+        cycle_key: row.get_str(2)?.to_owned(),
+        due_date: parse_civil_date(row.get_str(3)?, "due_date")?,
+        total_cents: i64_to_u64(row.get_i64(4)?, "total_cents")?,
+        cycle_index: i64_to_u64(row.get_i64(5)?, "cycle_index")?,
+        summary_message_id: row.get_opt_i64(6)?,
+    })
+}
+
+fn parse_ledger_entry_row(row: &SqlRow) -> Result<LedgerEntry, StorageError> {
+    Ok(LedgerEntry {
+        id: row.get_str(0)?.to_owned(),
+        plan_id: row.get_str(1)?.to_owned(),
+        cycle_id: row.get_opt_str(2)?.map(str::to_owned),
+        member_user_id: row.get_str(3)?.to_owned(),
+        kind: parse_ledger_entry_kind(row.get_str(4)?)?,
+        amount_cents: row.get_i64(5)?,
+        note: row.get_opt_str(6)?.map(str::to_owned),
+        actor_user_id: row.get_str(7)?.to_owned(),
+        created_at: row.get_str(8)?.to_owned(),
+    })
+}
+
+fn parse_claim_row(row: &SqlRow) -> Result<PaymentClaim, StorageError> {
+    Ok(PaymentClaim {
+        id: row.get_str(0)?.to_owned(),
+        plan_id: row.get_str(1)?.to_owned(),
+        member_user_id: row.get_str(2)?.to_owned(),
+        amount_cents: i64_to_u64(row.get_i64(3)?, "amount_cents")?,
+        proof_file_id: row.get_opt_str(4)?.map(str::to_owned),
+        status: parse_claim_status(row.get_str(5)?)?,
+        reviewed_by: row.get_opt_str(6)?.map(str::to_owned),
+        created_at: row.get_str(7)?.to_owned(),
+        reviewed_at: row.get_opt_str(8)?.map(str::to_owned),
+    })
+}
+
+fn bool_to_i64(v: bool) -> i64 {
+    i64::from(v)
+}
+
+fn i64_to_bool(v: i64, field: &str) -> Result<bool, StorageError> {
+    match v {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(StorageError::InvalidData(format!(
+            "invalid boolean value {other} for {field}"
+        ))),
+    }
+}
+
+fn u64_to_i64(v: u64, field: &str) -> Result<i64, StorageError> {
+    i64::try_from(v)
+        .map_err(|_| StorageError::InvalidData(format!("{field} overflows signed 64-bit integer")))
+}
+
+fn i64_to_u64(v: i64, field: &str) -> Result<u64, StorageError> {
+    u64::try_from(v)
+        .map_err(|_| StorageError::InvalidData(format!("{field} must be non-negative (got {v})")))
+}
+
+fn i64_to_u8(v: i64, field: &str) -> Result<u8, StorageError> {
+    u8::try_from(v)
+        .map_err(|_| StorageError::InvalidData(format!("{field} out of u8 range (got {v})")))
+}
+
+fn opt_str_value(val: Option<&str>) -> SqlValue {
+    match val {
+        Some(s) => SqlValue::Text(s.to_owned()),
+        None => SqlValue::Null,
+    }
+}
+
+fn parse_civil_date(s: &str, field: &str) -> Result<CivilDate, StorageError> {
+    CivilDate::parse(s)
+        .map_err(|_| StorageError::InvalidData(format!("invalid CivilDate for {field}: {s}")))
+}
+
+fn proxy_kind_to_str(kind: ProxyKind) -> &'static str {
+    match kind {
+        ProxyKind::Mobile => "mobile",
+        ProxyKind::Uen => "uen",
+    }
+}
+
+fn parse_proxy_kind(s: &str) -> Result<ProxyKind, StorageError> {
+    match s {
+        "mobile" => Ok(ProxyKind::Mobile),
+        "uen" => Ok(ProxyKind::Uen),
+        other => Err(StorageError::InvalidData(format!(
+            "invalid paynow_proxy_type: {other}"
+        ))),
+    }
+}
+
+fn cadence_to_str(cadence: Cadence) -> &'static str {
+    match cadence {
+        Cadence::Monthly => "monthly",
+        Cadence::Quarterly => "quarterly",
+        Cadence::Semiannual => "semiannual",
+        Cadence::Yearly => "yearly",
+    }
+}
+
+fn parse_cadence(s: &str) -> Result<Cadence, StorageError> {
+    match s {
+        "monthly" => Ok(Cadence::Monthly),
+        "quarterly" => Ok(Cadence::Quarterly),
+        "semiannual" => Ok(Cadence::Semiannual),
+        "yearly" => Ok(Cadence::Yearly),
+        other => Err(StorageError::InvalidData(format!(
+            "invalid cadence: {other}"
+        ))),
+    }
+}
+
+fn rounding_mode_to_str(mode: RoundingMode) -> &'static str {
+    match mode {
+        RoundingMode::HostSafeCeil => "host_safe_ceil",
+        RoundingMode::FairRotation => "fair_rotation",
+    }
+}
+
+fn parse_rounding_mode(s: &str) -> Result<RoundingMode, StorageError> {
+    match s {
+        "host_safe_ceil" => Ok(RoundingMode::HostSafeCeil),
+        "fair_rotation" => Ok(RoundingMode::FairRotation),
+        other => Err(StorageError::InvalidData(format!(
+            "invalid rounding_mode: {other}"
+        ))),
+    }
+}
+
+fn plan_status_to_str(status: PlanStatus) -> &'static str {
+    match status {
+        PlanStatus::Active => "active",
+        PlanStatus::Paused => "paused",
+        PlanStatus::Archived => "archived",
+    }
+}
+
+fn parse_plan_status(s: &str) -> Result<PlanStatus, StorageError> {
+    match s {
+        "active" => Ok(PlanStatus::Active),
+        "paused" => Ok(PlanStatus::Paused),
+        "archived" => Ok(PlanStatus::Archived),
+        other => Err(StorageError::InvalidData(format!(
+            "invalid plan status: {other}"
+        ))),
+    }
+}
+
+fn member_status_to_str(status: MemberStatus) -> &'static str {
+    match status {
+        MemberStatus::Active => "active",
+        MemberStatus::Paused => "paused",
+        MemberStatus::Removed => "removed",
+    }
+}
+
+fn parse_member_status(s: &str) -> Result<MemberStatus, StorageError> {
+    match s {
+        "active" => Ok(MemberStatus::Active),
+        "paused" => Ok(MemberStatus::Paused),
+        "removed" => Ok(MemberStatus::Removed),
+        other => Err(StorageError::InvalidData(format!(
+            "invalid member status: {other}"
+        ))),
+    }
+}
+
+fn ledger_entry_kind_to_str(kind: LedgerEntryKind) -> &'static str {
+    match kind {
+        LedgerEntryKind::Debit => "debit",
+        LedgerEntryKind::PaymentConfirmed => "payment_confirmed",
+        LedgerEntryKind::CreditPrepay => "credit_prepay",
+        LedgerEntryKind::Adjustment => "adjustment",
+        LedgerEntryKind::OneOffDebit => "one_off_debit",
+    }
+}
+
+fn parse_ledger_entry_kind(s: &str) -> Result<LedgerEntryKind, StorageError> {
+    match s {
+        "debit" => Ok(LedgerEntryKind::Debit),
+        "payment_confirmed" => Ok(LedgerEntryKind::PaymentConfirmed),
+        "credit_prepay" => Ok(LedgerEntryKind::CreditPrepay),
+        "adjustment" => Ok(LedgerEntryKind::Adjustment),
+        "one_off_debit" => Ok(LedgerEntryKind::OneOffDebit),
+        other => Err(StorageError::InvalidData(format!(
+            "invalid ledger entry kind: {other}"
+        ))),
+    }
+}
+
+fn claim_status_to_str(status: ClaimStatus) -> &'static str {
+    match status {
+        ClaimStatus::Pending => "pending",
+        ClaimStatus::Confirmed => "confirmed",
+        ClaimStatus::Rejected => "rejected",
+        ClaimStatus::Cancelled => "cancelled",
+    }
+}
+
+fn parse_claim_status(s: &str) -> Result<ClaimStatus, StorageError> {
+    match s {
+        "pending" => Ok(ClaimStatus::Pending),
+        "confirmed" => Ok(ClaimStatus::Confirmed),
+        "rejected" => Ok(ClaimStatus::Rejected),
+        "cancelled" => Ok(ClaimStatus::Cancelled),
+        other => Err(StorageError::InvalidData(format!(
+            "invalid claim status: {other}"
+        ))),
+    }
+}

@@ -4,6 +4,7 @@ mod crypto;
 mod error;
 mod executor;
 mod migrations;
+mod repository;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 
@@ -11,5 +12,9 @@ pub use crypto::ProxyCipher;
 pub use error::StorageError;
 pub use executor::{SqlExecutor, SqlRow, SqlStatement, SqlValue};
 pub use migrations::{INITIAL_MIGRATION_STATEMENTS, run_migrations};
+pub use repository::{
+    BillingCycleRecord, CenvyRepository, CreatePlanInput, PlanPatch, PlanRecord, RecordCycleInput,
+    UserRecord,
+};
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteExecutor;
