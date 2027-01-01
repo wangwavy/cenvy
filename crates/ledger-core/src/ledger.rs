@@ -137,7 +137,8 @@ pub fn build_cycle_debits(
     Ok(debits)
 }
 
-/// Validates that a new payment claim has a positive `i64`-representable amount and no pending duplicate.
+/// Validates that a new payment claim has a non-blank member ID, a positive `i64`-representable
+/// amount, and no pending duplicate.
 ///
 /// Callers are expected to pass existing claims scoped to a single plan.
 pub fn validate_new_claim(
@@ -145,6 +146,9 @@ pub fn validate_new_claim(
     member_user_id: &str,
     amount_cents: u64,
 ) -> Result<(), LedgerError> {
+    if member_user_id.trim().is_empty() {
+        return Err(LedgerError::InvalidMember);
+    }
     if amount_cents == 0 || i64::try_from(amount_cents).is_err() {
         return Err(LedgerError::InvalidAmount);
     }

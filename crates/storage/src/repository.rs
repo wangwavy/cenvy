@@ -15,8 +15,6 @@ const INSERT_LEDGER_ENTRY_SQL: &str = "INSERT INTO ledger_entries (
     id, plan_id, cycle_id, member_user_id, kind, amount_cents, note, actor_user_id, created_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
-const USER_BATCH_CHUNK_SIZE: usize = 500;
-
 const SELECT_PLAN_COLUMNS: &str =
     "SELECT id, chat_id, name, host_user_id, paynow_proxy_type, paynow_proxy_mask,
     total_cents, cadence, anchor_day, rounding_mode, host_participates,
@@ -305,7 +303,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         row.as_ref().map(parse_user_row).transpose()
     }
 
-    /// Fetches multiple users in batched `IN (...)` queries keyed by Telegram user ID.
+    /// Fetches multiple users in a single `json_each(?)` query keyed by Telegram user ID.
     pub async fn get_users_by_ids(
         &self,
         user_ids: &[&str],
@@ -321,23 +319,24 @@ impl<E: SqlExecutor> CenvyRepository<E> {
             .into_iter()
             .collect();
 
-        let mut users = BTreeMap::new();
-        for chunk in unique_ids.chunks(USER_BATCH_CHUNK_SIZE) {
-            let placeholders = vec!["?"; chunk.len()].join(", ");
-            let sql = format!(
+        let ids_json = serde_json::to_string(&unique_ids).map_err(|err| {
+            StorageError::InvalidData(format!("failed to serialize user_ids: {err}"))
+        })?;
+
+        let rows = self
+            .exec
+            .query_all(
                 "SELECT telegram_user_id, display_name, username, dm_enabled, privacy_accepted_at
                  FROM users
-                 WHERE telegram_user_id IN ({placeholders})"
-            );
-            let params: Vec<SqlValue> = chunk
-                .iter()
-                .map(|&id| SqlValue::Text(id.to_owned()))
-                .collect();
-            let rows = self.exec.query_all(&sql, &params).await?;
-            for row in &rows {
-                let user = parse_user_row(row)?;
-                users.insert(user.telegram_user_id.clone(), user);
-            }
+                 WHERE telegram_user_id IN (SELECT value FROM json_each(?))",
+                &[SqlValue::Text(ids_json)],
+            )
+            .await?;
+
+        let mut users = BTreeMap::new();
+        for row in &rows {
+            let user = parse_user_row(row)?;
+            users.insert(user.telegram_user_id.clone(), user);
         }
 
         Ok(users)
@@ -556,6 +555,56 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         rows.iter().map(parse_plan_row).collect()
     }
 
+    /// Lists non-archived plans eligible for reminder evaluation paired with their latest billing cycle.
+    ///
+    /// Excludes archived plans, plans without cycles, plans with empty `reminder_days`, cycles with
+    /// `due_date > today_sgt`, and plans where no member currently has a positive net ledger balance.
+    pub async fn list_reminder_candidate_plans_and_cycles(
+        &self,
+        today_sgt: CivilDate,
+    ) -> Result<Vec<(PlanRecord, BillingCycleRecord)>, StorageError> {
+        let rows = self
+            .exec
+            .query_all(
+                "SELECT p.id, p.chat_id, p.name, p.host_user_id, p.paynow_proxy_type, p.paynow_proxy_mask,
+                        p.total_cents, p.cadence, p.anchor_day, p.rounding_mode, p.host_participates,
+                        p.reminder_days_json, p.next_bill_date, p.cycle_count, p.status,
+                        bc.id, bc.plan_id, bc.cycle_key, bc.due_date, bc.total_cents, bc.cycle_index, bc.summary_message_id
+                 FROM plans p
+                 INNER JOIN billing_cycles bc
+                   ON bc.plan_id = p.id
+                  AND bc.id = (
+                      SELECT bc2.id
+                      FROM billing_cycles bc2
+                      WHERE bc2.plan_id = p.id
+                      ORDER BY bc2.cycle_index DESC, bc2.created_at DESC, bc2.id DESC
+                      LIMIT 1
+                  )
+                 WHERE p.status != 'archived'
+                   AND p.reminder_days_json != '[]'
+                   AND bc.due_date <= ?
+                   AND EXISTS (
+                       SELECT 1
+                       FROM ledger_entries le
+                       WHERE le.plan_id = p.id
+                       GROUP BY le.member_user_id
+                       HAVING SUM(
+                           CASE
+                               WHEN le.kind IN ('payment_confirmed', 'credit_prepay') THEN -le.amount_cents
+                               ELSE le.amount_cents
+                           END
+                       ) > 0
+                   )
+                 ORDER BY p.created_at ASC, p.id ASC",
+                &[SqlValue::Text(today_sgt.format())],
+            )
+            .await?;
+
+        rows.iter()
+            .map(|row| Ok((parse_plan_row(row)?, parse_billing_cycle_row_at(row, 15)?)))
+            .collect()
+    }
+
     /// Applies partial updates to an existing plan, re-encrypting the proxy when changed.
     pub async fn update_plan(
         &self,
@@ -563,6 +612,13 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         patch: &PlanPatch,
         now_iso: &str,
     ) -> Result<(), StorageError> {
+        if let Some(name) = &patch.name
+            && name.trim().is_empty()
+        {
+            return Err(StorageError::InvalidData(
+                "plan name must not be blank".into(),
+            ));
+        }
         if let Some(total) = patch.total_cents
             && total == 0
         {
@@ -1099,11 +1155,11 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         Ok(claimed)
     }
 
-    /// Marks an outbox message as delivered.
+    /// Marks a pending outbox message as delivered.
     pub async fn mark_outbox_sent(&self, id: &str, now_iso: &str) -> Result<(), StorageError> {
         self.exec
             .execute(
-                "UPDATE outbox_messages SET status = 'sent', sent_at = ? WHERE id = ?",
+                "UPDATE outbox_messages SET status = 'sent', sent_at = ? WHERE id = ? AND status = 'pending'",
                 &[
                     SqlValue::Text(now_iso.to_owned()),
                     SqlValue::Text(id.to_owned()),
@@ -1113,7 +1169,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         Ok(())
     }
 
-    /// Increments an outbox message's attempt counter and either reschedules it or marks it failed.
+    /// Increments a pending outbox message's attempt counter and either reschedules it or marks it failed.
     pub async fn reschedule_outbox(
         &self,
         id: &str,
@@ -1129,7 +1185,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                      next_attempt_at = ?,
                      last_error = ?,
                      status = ?
-                 WHERE id = ?",
+                 WHERE id = ? AND status = 'pending'",
                 &[
                     SqlValue::Text(next_attempt_at.to_owned()),
                     SqlValue::Text(error.to_owned()),
@@ -1166,7 +1222,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
             match outcome {
                 OutboxOutcome::Sent { id, now_iso } => {
                     statements.push(SqlStatement::new(
-                        "UPDATE outbox_messages SET status = 'sent', sent_at = ? WHERE id = ?",
+                        "UPDATE outbox_messages SET status = 'sent', sent_at = ? WHERE id = ? AND status = 'pending'",
                         vec![SqlValue::Text(now_iso.clone()), SqlValue::Text(id.clone())],
                     ));
                 }
@@ -1183,7 +1239,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                              next_attempt_at = ?,
                              last_error = ?,
                              status = ?
-                         WHERE id = ?",
+                         WHERE id = ? AND status = 'pending'",
                         vec![
                             SqlValue::Text(next_attempt_at.clone()),
                             SqlValue::Text(error.clone()),
@@ -1451,7 +1507,18 @@ impl<E: SqlExecutor> CenvyRepository<E> {
             ),
             SqlStatement::new(
                 "DELETE FROM setup_sessions
-                 WHERE key LIKE '%:' || ?
+                 WHERE instr(key, ':') > 0
+                   AND substr(key, instr(key, ':') + 1) = ?
+                   AND NOT EXISTS (SELECT 1 FROM plans WHERE host_user_id = ? AND status != 'archived')",
+                vec![
+                    SqlValue::Text(telegram_user_id.to_owned()),
+                    SqlValue::Text(telegram_user_id.to_owned()),
+                ],
+            ),
+            SqlStatement::new(
+                "UPDATE payment_claims
+                 SET proof_file_id = NULL
+                 WHERE member_user_id = ?
                    AND NOT EXISTS (SELECT 1 FROM plans WHERE host_user_id = ? AND status != 'archived')",
                 vec![
                     SqlValue::Text(telegram_user_id.to_owned()),
@@ -1472,7 +1539,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         ];
 
         let counts = self.exec.batch(&statements).await?;
-        if counts.get(4).copied().unwrap_or(0) == 0 {
+        if counts.last().copied().unwrap_or(0) == 0 {
             let post_rows = self
                 .exec
                 .query_all(
@@ -1557,14 +1624,21 @@ fn parse_plan_member_row(row: &SqlRow) -> Result<PlanMember, StorageError> {
 }
 
 fn parse_billing_cycle_row(row: &SqlRow) -> Result<BillingCycleRecord, StorageError> {
+    parse_billing_cycle_row_at(row, 0)
+}
+
+fn parse_billing_cycle_row_at(
+    row: &SqlRow,
+    offset: usize,
+) -> Result<BillingCycleRecord, StorageError> {
     Ok(BillingCycleRecord {
-        id: row.get_str(0)?.to_owned(),
-        plan_id: row.get_str(1)?.to_owned(),
-        cycle_key: row.get_str(2)?.to_owned(),
-        due_date: parse_civil_date(row.get_str(3)?, "due_date")?,
-        total_cents: i64_to_u64(row.get_i64(4)?, "total_cents")?,
-        cycle_index: i64_to_u64(row.get_i64(5)?, "cycle_index")?,
-        summary_message_id: row.get_opt_i64(6)?,
+        id: row.get_str(offset)?.to_owned(),
+        plan_id: row.get_str(offset + 1)?.to_owned(),
+        cycle_key: row.get_str(offset + 2)?.to_owned(),
+        due_date: parse_civil_date(row.get_str(offset + 3)?, "due_date")?,
+        total_cents: i64_to_u64(row.get_i64(offset + 4)?, "total_cents")?,
+        cycle_index: i64_to_u64(row.get_i64(offset + 5)?, "cycle_index")?,
+        summary_message_id: row.get_opt_i64(offset + 6)?,
     })
 }
 
@@ -1635,7 +1709,9 @@ fn parse_exported_ledger_row(row: &SqlRow) -> Result<ExportedLedgerRow, StorageE
 }
 
 fn push_csv_text_field(out: &mut String, field: &str) {
-    if field.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    if field.starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
+        || field.trim_start().starts_with(['=', '+', '-', '@'])
+    {
         let mut prefixed = String::with_capacity(field.len() + 1);
         prefixed.push('\'');
         prefixed.push_str(field);

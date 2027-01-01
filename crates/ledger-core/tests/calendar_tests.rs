@@ -1,6 +1,6 @@
 use ledger_core::{
-    Cadence, CivilDate, LedgerError, advance_cycle_date, days_in_month, is_leap_year,
-    sgt_date_and_hour_from_unix_secs,
+    Cadence, CivilDate, LedgerError, advance_cycle_date, days_in_month, format_utc_rfc3339,
+    is_leap_year, sgt_date_and_hour_from_unix_secs,
 };
 
 #[test]
@@ -184,6 +184,18 @@ fn sgt_date_and_hour_from_unix_secs_handles_boundaries_and_overflow() {
         sgt_date_and_hour_from_unix_secs(i64::MIN),
         Err(LedgerError::InvalidDate)
     );
+}
+
+#[test]
+fn format_utc_rfc3339_handles_epoch_leap_day_and_bounds() {
+    assert_eq!(format_utc_rfc3339(0), "1970-01-01T00:00:00Z");
+    assert_eq!(format_utc_rfc3339(-1), "1970-01-01T00:00:00Z");
+    assert_eq!(format_utc_rfc3339(1_709_208_345), "2024-02-29T12:05:45Z");
+    assert_eq!(format_utc_rfc3339(1_775_091_600), "2026-04-02T01:00:00Z");
+    assert_eq!(format_utc_rfc3339(253_402_300_799), "9999-12-31T23:59:59Z");
+    assert_eq!(format_utc_rfc3339(253_402_300_800), "9999-12-31T23:59:59Z");
+    assert_eq!(format_utc_rfc3339(i64::MIN), "1970-01-01T00:00:00Z");
+    assert_eq!(format_utc_rfc3339(i64::MAX), "9999-12-31T23:59:59Z");
 }
 
 #[test]

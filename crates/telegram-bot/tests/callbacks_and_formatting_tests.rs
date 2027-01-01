@@ -6,10 +6,10 @@ use telegram_bot::ReqwestTelegramClient;
 use telegram_bot::{
     CallbackAction, CopyTextButton, EphemeralMessageParameters, ForceReply, InlineKeyboardButton,
     InlineKeyboardMarkup, MemberBalanceDisplay, PlanStatusSummary, ReceiptVisionProvider,
-    ReminderMember, ReplyMarkup, SendMessageRequest, TelegramApiError, TelegramUpdate, VisionError,
-    decode_callback, encode_callback, escape_html, format_billing_card, format_reminder_text,
-    format_sgd, format_status_text, parse_sgd_to_cents, percent_encode_url_component,
-    telegram_share_url,
+    ReminderMember, ReplyMarkup, SendMessageRequest, TelegramApiError, TelegramMessage,
+    TelegramUpdate, VisionError, decode_callback, encode_callback, escape_html,
+    format_billing_card, format_reminder_text, format_sgd, format_status_text, parse_sgd_to_cents,
+    percent_encode_url_component, telegram_share_url,
 };
 
 #[test]
@@ -443,4 +443,31 @@ async fn vision_provider_seam_extracts_receipt_or_returns_vision_error() {
         .await
         .expect_err("png should fail");
     assert_eq!(err.to_string(), "unsupported mime");
+}
+
+#[test]
+fn ephemeral_telegram_message_deserializes_with_missing_message_id_and_is_bot() {
+    let raw_ephemeral = r#"{
+        "ephemeral_message_id": 987654,
+        "from": { "id": 42, "is_bot": true, "first_name": "CenvyBot", "username": "CenvyBot" },
+        "chat": { "id": -100123, "type": "supergroup", "title": "Home" },
+        "text": "Private reply"
+    }"#;
+    let msg: TelegramMessage =
+        serde_json::from_str(raw_ephemeral).expect("ephemeral message should deserialize");
+    assert_eq!(msg.message_id, 0);
+    assert_eq!(msg.ephemeral_message_id, Some(987654));
+    assert!(msg.from.expect("from").is_bot);
+
+    let raw_human = r#"{
+        "message_id": 12,
+        "from": { "id": 7, "first_name": "Kai" },
+        "chat": { "id": 7, "type": "private" },
+        "text": "hello"
+    }"#;
+    let human_msg: TelegramMessage =
+        serde_json::from_str(raw_human).expect("normal message should deserialize");
+    assert_eq!(human_msg.message_id, 12);
+    assert_eq!(human_msg.ephemeral_message_id, None);
+    assert!(!human_msg.from.expect("from").is_bot);
 }

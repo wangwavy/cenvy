@@ -16,6 +16,7 @@ default = ["native-server"]
 native-server = ["dep:axum", "dep:tokio", "dep:paynow-qr", "storage/sqlite", "telegram-bot/http-client"]
 
 [dependencies]
+ledger-core = { path = "../ledger-core" }
 paynow-qr = { path = "../paynow-qr", optional = true }
 storage = { path = "../storage", default-features = false }
 telegram-bot = { path = "../telegram-bot", default-features = false }

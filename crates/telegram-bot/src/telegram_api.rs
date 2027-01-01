@@ -58,7 +58,10 @@ pub struct TelegramUpdate {
 /// Telegram message object (Bot API 10.5 subset).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelegramMessage {
+    #[serde(default)]
     pub message_id: i64,
+    #[serde(default)]
+    pub ephemeral_message_id: Option<i64>,
     #[serde(default)]
     pub from: Option<TelegramUser>,
     pub chat: TelegramChat,
@@ -88,6 +91,8 @@ pub struct TelegramChat {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelegramUser {
     pub id: i64,
+    #[serde(default)]
+    pub is_bot: bool,
     pub first_name: String,
     #[serde(default)]
     pub last_name: Option<String>,

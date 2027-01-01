@@ -2,8 +2,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ledger_core::{
-    Cadence, CivilDate, ClaimStatus, LedgerEntry, LedgerEntryKind, MemberStatus, PlanStatus,
-    RoundingMode, compute_member_balances,
+    Cadence, CivilDate, ClaimStatus, LedgerEntry, LedgerEntryKind, MemberStatus, PaymentClaim,
+    PlanStatus, RoundingMode, compute_member_balances,
 };
 use paynow_qr::PayNowProxy;
 use storage::{
@@ -89,6 +89,7 @@ impl MockTelegramApi {
             .expect("at least one sent message");
         TelegramMessage {
             message_id,
+            ephemeral_message_id: None,
             from: None,
             chat: TelegramChat {
                 id: chat_id,
@@ -136,6 +137,7 @@ impl MockTelegramApi {
         let id = self.next_message_id.fetch_add(1, Ordering::Relaxed) as i64;
         TelegramMessage {
             message_id: id,
+            ephemeral_message_id: None,
             from: None,
             chat: TelegramChat {
                 id: chat_id,
@@ -287,6 +289,7 @@ fn make_ctx<'a>(
 fn user(id: i64, first_name: &str, username: Option<&str>) -> TelegramUser {
     TelegramUser {
         id,
+        is_bot: false,
         first_name: first_name.to_string(),
         last_name: None,
         username: username.map(str::to_string),
@@ -296,6 +299,7 @@ fn user(id: i64, first_name: &str, username: Option<&str>) -> TelegramUser {
 fn group_msg(chat_id: i64, message_id: i64, from: TelegramUser, text: &str) -> TelegramMessage {
     TelegramMessage {
         message_id,
+        ephemeral_message_id: None,
         from: Some(from),
         chat: TelegramChat {
             id: chat_id,
@@ -419,7 +423,7 @@ async fn qr_callback_sends_ephemeral_paynow_png_with_masked_proxy_and_exact_amou
         photo.ephemeral,
         Some(EphemeralMessageParameters {
             callback_query_id: Some("cq-qr-1".to_string()),
-            receiver_user_id: Some(20),
+            receiver_user_id: None,
             replace_callback_query_message: None,
         })
     );
@@ -504,7 +508,7 @@ async fn qr_callback_in_group_prefers_ephemeral_in_group_even_when_dm_opted_in_a
             photos[0].ephemeral,
             Some(EphemeralMessageParameters {
                 callback_query_id: Some("cq-qr-group-eph".to_string()),
-                receiver_user_id: Some(20),
+                receiver_user_id: None,
                 replace_callback_query_message: None,
             })
         );
@@ -1974,6 +1978,7 @@ async fn dm_qr_paid_toast_and_dm_settlement_confirm_reject_bulk_notify_members()
                 from: from.clone(),
                 message: Some(TelegramMessage {
                     message_id: update_id,
+                    ephemeral_message_id: None,
                     from: None,
                     chat: TelegramChat {
                         id: from.id,
@@ -1990,7 +1995,7 @@ async fn dm_qr_paid_toast_and_dm_settlement_confirm_reject_bulk_notify_members()
             }),
         };
 
-    // 1. Tapping Paid at S$0.00 returns helpful /billnow or /credit toast.
+    // 1. Tapping Paid at S$0.00 on a DM-first plan returns helpful /billnow toast.
     handle_telegram_update(
         &dm_cb_update(
             300,
@@ -2008,7 +2013,7 @@ async fn dm_qr_paid_toast_and_dm_settlement_confirm_reject_bulk_notify_members()
         api.answered_callbacks.lock().expect("lock")[0]
             .text
             .as_deref(),
-        Some("No bill due yet. Ask the host to run /billnow or /credit.")
+        Some("No bill due yet. Ask the host to run /billnow.")
     );
 
     // 2. Host taps Preview QR in private DM -> non-ephemeral saveable photo straight to DM.
@@ -2147,4 +2152,411 @@ async fn dm_qr_paid_toast_and_dm_settlement_confirm_reject_bulk_notify_members()
             assert!(msg.text.contains("✅ Confirmed: <b>S$4.00</b>"));
         }
     }
+}
+
+#[tokio::test]
+async fn qr_callback_blocks_idor_outsider_removed_zero_balance_and_archived_zero_balance() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    seed_plan(&repo, "pln-idor", 10).await;
+    repo.upsert_plan_member("pln-idor", "20", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("active member");
+    repo.upsert_plan_member("pln-idor", "21", MemberStatus::Removed, NOW_ISO)
+        .await
+        .expect("removed member");
+    // Give removed member (21) a debit + full payment so they exist in `balances` with net 0!
+    add_debit(&repo, "led-r1", "pln-idor", 21, 500).await;
+    repo.append_ledger_entry(&LedgerEntry {
+        id: "led-r2".to_string(),
+        plan_id: "pln-idor".to_string(),
+        cycle_id: None,
+        member_user_id: "21".to_string(),
+        kind: LedgerEntryKind::PaymentConfirmed,
+        amount_cents: 500,
+        note: None,
+        actor_user_id: "10".to_string(),
+        created_at: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("settle removed member");
+
+    let outsider = user(999, "Outsider", Some("outsider"));
+    let removed = user(21, "RemovedBob", Some("rembob"));
+    let alice = user(20, "Alice", Some("alice"));
+
+    let dm_qr_update = |update_id: i64, cq_id: &str, from: TelegramUser| TelegramUpdate {
+        update_id,
+        message: None,
+        callback_query: Some(TelegramCallbackQuery {
+            id: cq_id.to_string(),
+            from: from.clone(),
+            message: Some(TelegramMessage {
+                message_id: update_id,
+                ephemeral_message_id: None,
+                from: None,
+                chat: TelegramChat {
+                    id: from.id,
+                    chat_type: "private".to_string(),
+                    title: None,
+                    username: from.username.clone(),
+                },
+                text: Some("dm".to_string()),
+                caption: None,
+                photo: Vec::new(),
+                reply_to_message: None,
+            }),
+            data: Some(
+                encode_callback(&CallbackAction::Qr {
+                    plan_id: "pln-idor".to_string(),
+                })
+                .expect("encode"),
+            ),
+        }),
+    };
+
+    // 1. Outsider tapping Qr in DM is rejected with "Plan not found." and zero photos sent.
+    handle_telegram_update(&dm_qr_update(401, "cq-idor-out", outsider), &ctx)
+        .await
+        .expect("outsider qr");
+    assert!(api.sent_photos.lock().expect("lock").is_empty());
+    assert_eq!(
+        api.answered_callbacks.lock().expect("lock")[0]
+            .text
+            .as_deref(),
+        Some("Plan not found.")
+    );
+
+    // 2. Removed member with 0 balance tapping Qr (even inside the group!) is rejected.
+    api.clear_records();
+    let removed_group_qr = callback_update(
+        402,
+        "cq-idor-rem",
+        removed,
+        GROUP_CHAT_ID,
+        55,
+        &CallbackAction::Qr {
+            plan_id: "pln-idor".to_string(),
+        },
+    );
+    handle_telegram_update(&removed_group_qr, &ctx)
+        .await
+        .expect("removed qr");
+    assert!(api.sent_photos.lock().expect("lock").is_empty());
+    assert_eq!(
+        api.answered_callbacks.lock().expect("lock")[0]
+            .text
+            .as_deref(),
+        Some("Plan not found.")
+    );
+
+    // 3. Archive the plan: Alice with bal == 0 gets "This plan is archived." (no QR generated).
+    repo.update_plan(
+        "pln-idor",
+        &PlanPatch {
+            status: Some(PlanStatus::Archived),
+            ..PlanPatch::default()
+        },
+        NOW_ISO,
+    )
+    .await
+    .expect("archive plan");
+
+    api.clear_records();
+    handle_telegram_update(&dm_qr_update(403, "cq-arch-zero", alice.clone()), &ctx)
+        .await
+        .expect("archived zero bal");
+    assert!(api.sent_photos.lock().expect("lock").is_empty());
+    assert_eq!(
+        api.answered_callbacks.lock().expect("lock")[0]
+            .text
+            .as_deref(),
+        Some("This plan is archived.")
+    );
+
+    // 4. Archived plan with bal > 0 (arrears) STILL allows generating a locked-amount QR!
+    add_debit(&repo, "led-arr", "pln-idor", 20, 750).await;
+    api.clear_records();
+    handle_telegram_update(&dm_qr_update(404, "cq-arch-arrears", alice), &ctx)
+        .await
+        .expect("archived arrears bal");
+    assert_eq!(api.sent_photos.lock().expect("lock").len(), 1);
+    let cap = api.sent_photos.lock().expect("lock")[0]
+        .caption
+        .clone()
+        .unwrap_or_default();
+    assert!(cap.contains("S$7.50"), "expected arrears QR caption: {cap}");
+}
+
+#[tokio::test]
+async fn paid_from_dm_on_group_plan_falls_back_to_group_when_host_dm_disabled_or_403() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    // Seed group plan with host dm_enabled == false.
+    seed_plan(&repo, "pln-grp-fb", 10).await;
+    repo.upsert_plan_member("pln-grp-fb", "20", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("alice");
+    repo.upsert_plan_member("pln-grp-fb", "21", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("bob");
+    add_debit(&repo, "led-fb1", "pln-grp-fb", 20, 700).await;
+    add_debit(&repo, "led-fb2", "pln-grp-fb", 21, 700).await;
+
+    let alice = user(20, "Alice", Some("alice"));
+    let bob = user(21, "Bob", Some("bob"));
+    let dm_paid = |update_id: i64, cq_id: &str, from: TelegramUser| TelegramUpdate {
+        update_id,
+        message: None,
+        callback_query: Some(TelegramCallbackQuery {
+            id: cq_id.to_string(),
+            from: from.clone(),
+            message: Some(TelegramMessage {
+                message_id: update_id,
+                ephemeral_message_id: None,
+                from: None,
+                chat: TelegramChat {
+                    id: from.id,
+                    chat_type: "private".to_string(),
+                    title: None,
+                    username: from.username.clone(),
+                },
+                text: Some("dm qr".to_string()),
+                caption: None,
+                photo: Vec::new(),
+                reply_to_message: None,
+            }),
+            data: Some(
+                encode_callback(&CallbackAction::Paid {
+                    plan_id: "pln-grp-fb".to_string(),
+                })
+                .expect("encode"),
+            ),
+        }),
+    };
+
+    // Case 1: Host dm_enabled == false -> skips host DM and sends directly to GROUP_CHAT_ID!
+    handle_telegram_update(&dm_paid(501, "cq-fb-nodm", alice), &ctx)
+        .await
+        .expect("paid fallback no dm");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(
+            msgs[0].chat_id.as_deref(),
+            Some(GROUP_CHAT_ID.to_string().as_str())
+        );
+        assert!(msgs[0].text.contains("Alice"));
+    }
+    let pending1 = repo
+        .list_pending_claims("pln-grp-fb")
+        .await
+        .expect("pending");
+    assert_eq!(pending1.len(), 1);
+    assert_eq!(pending1[0].member_user_id, "20");
+
+    // Case 2: Host dm_enabled == true, but host DM returns 403 -> disables host dm_enabled AND
+    // falls back to GROUP_CHAT_ID without cancelling Bob's claim!
+    repo.set_user_dm_enabled("10", true, NOW_ISO)
+        .await
+        .expect("enable host dm");
+    api.clear_records();
+    api.fail_dm_send_message_403.store(true, Ordering::Relaxed);
+
+    handle_telegram_update(&dm_paid(502, "cq-fb-403", bob), &ctx)
+        .await
+        .expect("paid fallback 403");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert_eq!(
+            msgs.len(),
+            2,
+            "expected failed host DM attempt + group fallback"
+        );
+        assert_eq!(msgs[0].chat_id.as_deref(), Some("10"));
+        assert_eq!(
+            msgs[1].chat_id.as_deref(),
+            Some(GROUP_CHAT_ID.to_string().as_str())
+        );
+        assert!(msgs[1].text.contains("Bob"));
+    }
+    assert!(
+        !repo
+            .get_user("10")
+            .await
+            .expect("host")
+            .expect("exists")
+            .dm_enabled,
+        "403 on host DM must auto-disable host.dm_enabled"
+    );
+    let pending2 = repo
+        .list_pending_claims("pln-grp-fb")
+        .await
+        .expect("pending");
+    assert_eq!(
+        pending2.len(),
+        2,
+        "Bob's claim must remain Pending after group fallback"
+    );
+}
+
+#[tokio::test]
+async fn host_reviewing_group_claim_from_dm_posts_confirmation_to_group_chat_too() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    seed_plan(&repo, "pln-grp-rev", 10).await;
+    repo.upsert_user("20", "Alice", Some("alice"), Some(false), None, NOW_ISO)
+        .await
+        .expect("alice no dm");
+    repo.upsert_user("21", "Bob", Some("bob"), Some(true), Some(NOW_ISO), NOW_ISO)
+        .await
+        .expect("bob dm");
+    add_debit(&repo, "led-rev1", "pln-grp-rev", 20, 600).await;
+    add_debit(&repo, "led-rev2", "pln-grp-rev", 21, 600).await;
+
+    let host = user(10, "Host", Some("host"));
+    for (cid, uid) in [("clm-rev-1", "20"), ("clm-rev-2", "21")] {
+        repo.create_pending_claim(&PaymentClaim {
+            id: cid.to_string(),
+            plan_id: "pln-grp-rev".to_string(),
+            member_user_id: uid.to_string(),
+            amount_cents: 600,
+            proof_file_id: None,
+            status: ClaimStatus::Pending,
+            reviewed_by: None,
+            created_at: NOW_ISO.to_string(),
+            reviewed_at: None,
+        })
+        .await
+        .expect("seed claim");
+    }
+
+    let host_dm_cb = |update_id: i64, cq_id: &str, action: &CallbackAction| TelegramUpdate {
+        update_id,
+        message: None,
+        callback_query: Some(TelegramCallbackQuery {
+            id: cq_id.to_string(),
+            from: host.clone(),
+            message: Some(TelegramMessage {
+                message_id: update_id,
+                ephemeral_message_id: None,
+                from: None,
+                chat: TelegramChat {
+                    id: host.id,
+                    chat_type: "private".to_string(),
+                    title: None,
+                    username: host.username.clone(),
+                },
+                text: Some("claim card".to_string()),
+                caption: None,
+                photo: Vec::new(),
+                reply_to_message: None,
+            }),
+            data: Some(encode_callback(action).expect("encode")),
+        }),
+    };
+
+    // 1. Single confirm in DM posts confirmation to GROUP_CHAT_ID as well (so Alice without DM sees it).
+    handle_telegram_update(
+        &host_dm_cb(
+            601,
+            "cq-rev-single",
+            &CallbackAction::ConfirmClaim {
+                claim_id: "clm-rev-1".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("single confirm in dm");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert!(
+            msgs.iter().any(|m| {
+                m.chat_id.as_deref() == Some(GROUP_CHAT_ID.to_string().as_str())
+                    && m.text.contains("✓ Confirmed")
+                    && m.text.contains("S$6.00")
+            }),
+            "expected group confirmation message: {msgs:?}"
+        );
+    }
+
+    // 2. Bulk confirm in DM posts summary to GROUP_CHAT_ID AND notifies Bob in DM.
+    api.clear_records();
+    handle_telegram_update(
+        &host_dm_cb(
+            602,
+            "cq-rev-bulk",
+            &CallbackAction::BulkConfirm {
+                plan_id: "pln-grp-rev".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("bulk confirm in dm");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert!(
+            msgs.iter().any(|m| {
+                m.chat_id.as_deref() == Some(GROUP_CHAT_ID.to_string().as_str())
+                    && m.text.contains("Confirmed 1 pending payment")
+            }),
+            "expected group bulk confirmation message: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| {
+                m.chat_id.as_deref() == Some("21") && m.text.contains("✅ Confirmed: <b>S$6.00</b>")
+            }),
+            "expected Bob DM notification: {msgs:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn join_callback_rejects_host_without_inserting_membership() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    seed_plan(&repo, "pln-host-join", 10).await;
+    let host = user(10, "Host", Some("host"));
+
+    let join_upd = callback_update(
+        701,
+        "cq-host-join",
+        host,
+        GROUP_CHAT_ID,
+        77,
+        &CallbackAction::Join {
+            plan_id: "pln-host-join".to_string(),
+        },
+    );
+    handle_telegram_update(&join_upd, &ctx)
+        .await
+        .expect("host join guard");
+
+    {
+        let answers = api.answered_callbacks.lock().expect("lock");
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].text.as_deref(), Some("You host this plan."));
+        assert_eq!(answers[0].show_alert, Some(false));
+    }
+    assert!(
+        repo.list_plan_members("pln-host-join")
+            .await
+            .expect("members")
+            .is_empty(),
+        "host tapping Join Plan must not insert into plan_members"
+    );
 }

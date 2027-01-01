@@ -806,6 +806,13 @@ async fn export_chat_ledger_csv_neutralizes_formula_injection_in_text_fields() {
         ),
         ("-1+1", "'-1+1", "+2+2", "'+2+2", 500_i64),
         ("\tcmd", "'\tcmd", "\r\n=1+1", "\"'\r\n=1+1\"", 0_i64),
+        (
+            "\n=1+1",
+            "\"'\n=1+1\"",
+            " =SUM(A1:A2)",
+            "' =SUM(A1:A2)",
+            100_i64,
+        ),
     ];
 
     let rows = cases
@@ -1205,5 +1212,219 @@ async fn purge_expired_setup_sessions_removes_only_expired_and_boundary_rows() {
             .await
             .expect("get s_live")
             .is_some()
+    );
+}
+
+#[tokio::test]
+async fn late_reschedule_on_already_sent_outbox_row_leaves_it_sent() {
+    let repo = setup_repo().await;
+
+    assert!(
+        repo.enqueue_outbox(
+            "ob_race",
+            "dk_race",
+            "u1",
+            "sendMessage",
+            r#"{"text":"hello"}"#,
+            "2026-02-15T01:00:00Z",
+        )
+        .await
+        .expect("enqueue ob_race")
+    );
+
+    // Worker 2 wins after lease expiry and marks row sent.
+    repo.mark_outbox_sent("ob_race", "2026-02-15T01:02:00Z")
+        .await
+        .expect("mark sent");
+
+    // Stale Worker 1 attempts late Reschedule / Sent updates via direct and batched paths.
+    repo.reschedule_outbox("ob_race", "2026-02-15T01:03:00Z", "stale timeout", false)
+        .await
+        .expect("late direct reschedule");
+    repo.apply_outbox_outcomes_and_disable_dms(
+        &[
+            OutboxOutcome::Reschedule {
+                id: "ob_race".to_owned(),
+                next_attempt_at: "2026-02-15T01:04:00Z".to_owned(),
+                error: "stale batch retry".to_owned(),
+                mark_failed: false,
+            },
+            OutboxOutcome::Reschedule {
+                id: "ob_race".to_owned(),
+                next_attempt_at: "2026-02-15T01:05:00Z".to_owned(),
+                error: "stale batch fail".to_owned(),
+                mark_failed: true,
+            },
+            OutboxOutcome::Sent {
+                id: "ob_race".to_owned(),
+                now_iso: "2026-02-15T09:00:00Z".to_owned(),
+            },
+        ],
+        &[],
+        "2026-02-15T01:05:00Z",
+    )
+    .await
+    .expect("late batch outcomes");
+
+    let row = repo
+        .executor()
+        .query_one(
+            "SELECT status, attempts, last_error, sent_at FROM outbox_messages WHERE id = ?",
+            &[SqlValue::Text("ob_race".into())],
+        )
+        .await
+        .expect("query ob_race")
+        .expect("ob_race exists");
+    assert_eq!(row.get_str(0).expect("status"), "sent");
+    assert_eq!(row.get_i64(1).expect("attempts"), 0);
+    assert_eq!(row.get_opt_str(2).expect("last_error"), None);
+    assert_eq!(
+        row.get_opt_str(3).expect("sent_at"),
+        Some("2026-02-15T01:02:00Z")
+    );
+
+    // Must not be reclaimable.
+    assert!(
+        repo.claim_due_outbox("2026-02-15T02:00:00Z", 10)
+            .await
+            .expect("claim due")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn forget_user_avoids_like_wildcards_and_clears_claim_proof_file_ids() {
+    use ledger_core::{ClaimStatus, PaymentClaim};
+
+    let repo = setup_repo().await;
+
+    for uid in ["u_1", "uX1", "u%2", "u9992", "host_other"] {
+        repo.upsert_user(uid, uid, None, Some(true), None, "2026-01-01T00:00:00Z")
+            .await
+            .expect("upsert user");
+    }
+
+    // Create setup sessions containing LIKE wildcards '_' and '%'.
+    for key in [
+        "-1001:u_1",
+        "-1001:uX1",
+        "dm:u%2",
+        "dm:u9992",
+        "no_colon_u_1",
+    ] {
+        repo.save_setup_session(key, "newplan", "{}", "2026-02-20T00:00:00Z")
+            .await
+            .expect("save session");
+    }
+
+    // Create a plan hosted by host_other with payment claims holding proof_file_id.
+    repo.create_plan(&sample_plan(
+        "p_claims",
+        "-1001",
+        "Shared Plan",
+        "host_other",
+        "+65 9123 4567",
+    ))
+    .await
+    .expect("create plan");
+
+    let c_u1 = PaymentClaim {
+        id: "clm_u1".to_owned(),
+        plan_id: "p_claims".to_owned(),
+        member_user_id: "u_1".to_owned(),
+        amount_cents: 1000,
+        proof_file_id: Some("tg_photo_secret_u1".to_owned()),
+        status: ClaimStatus::Pending,
+        reviewed_by: None,
+        created_at: "2026-02-01T00:00:00Z".to_owned(),
+        reviewed_at: None,
+    };
+    let c_ux1 = PaymentClaim {
+        id: "clm_ux1".to_owned(),
+        plan_id: "p_claims".to_owned(),
+        member_user_id: "uX1".to_owned(),
+        amount_cents: 1000,
+        proof_file_id: Some("tg_photo_keep_ux1".to_owned()),
+        status: ClaimStatus::Pending,
+        reviewed_by: None,
+        created_at: "2026-02-01T00:00:00Z".to_owned(),
+        reviewed_at: None,
+    };
+    assert!(repo.create_pending_claim(&c_u1).await.expect("c_u1"));
+    assert!(repo.create_pending_claim(&c_ux1).await.expect("c_ux1"));
+
+    // Verify host_other's own claim proof_file_id is NOT wiped when forget_user is blocked.
+    let c_host = PaymentClaim {
+        id: "clm_host".to_owned(),
+        plan_id: "p_claims".to_owned(),
+        member_user_id: "host_other".to_owned(),
+        amount_cents: 500,
+        proof_file_id: Some("tg_photo_host".to_owned()),
+        status: ClaimStatus::Pending,
+        reviewed_by: None,
+        created_at: "2026-02-01T00:00:00Z".to_owned(),
+        reviewed_at: None,
+    };
+    assert!(repo.create_pending_claim(&c_host).await.expect("c_host"));
+    assert!(matches!(
+        repo.forget_user("host_other", "2026-02-15T00:00:00Z")
+            .await
+            .expect("blocked forget"),
+        ForgetResult::BlockedByActivePlans { .. }
+    ));
+    assert_eq!(
+        repo.get_claim("clm_host")
+            .await
+            .expect("get clm_host")
+            .expect("exists")
+            .proof_file_id
+            .as_deref(),
+        Some("tg_photo_host")
+    );
+
+    // Forget u_1 and u%2 -> must NOT delete uX1 or u9992 setup sessions!
+    assert_eq!(
+        repo.forget_user("u_1", "2026-02-15T00:00:00Z")
+            .await
+            .expect("forget u_1"),
+        ForgetResult::Forgotten
+    );
+    assert_eq!(
+        repo.forget_user("u%2", "2026-02-15T00:00:00Z")
+            .await
+            .expect("forget u%2"),
+        ForgetResult::Forgotten
+    );
+
+    let remaining_sessions: Vec<String> = repo
+        .executor()
+        .query_all("SELECT key FROM setup_sessions ORDER BY key ASC", &[])
+        .await
+        .expect("query sessions")
+        .iter()
+        .map(|row| row.get_str(0).expect("key").to_owned())
+        .collect();
+    assert_eq!(
+        remaining_sessions,
+        vec!["-1001:uX1", "dm:u9992", "no_colon_u_1"]
+    );
+
+    // u_1's proof_file_id is nulled; uX1's proof_file_id is intact.
+    assert_eq!(
+        repo.get_claim("clm_u1")
+            .await
+            .expect("get clm_u1")
+            .expect("exists")
+            .proof_file_id,
+        None
+    );
+    assert_eq!(
+        repo.get_claim("clm_ux1")
+            .await
+            .expect("get clm_ux1")
+            .expect("exists")
+            .proof_file_id
+            .as_deref(),
+        Some("tg_photo_keep_ux1")
     );
 }

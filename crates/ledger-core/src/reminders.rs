@@ -75,6 +75,12 @@ pub fn evaluate_reminders(input: &ReminderEvalInput<'_>) -> Vec<ReminderAction> 
         .map(|claim| claim.member_user_id.as_str())
         .collect();
 
+    let sent_offsets_ref: BTreeSet<(&str, u16)> = input
+        .sent_offsets
+        .iter()
+        .map(|(user_id, days)| (user_id.as_str(), *days))
+        .collect();
+
     let mut members_by_id: BTreeMap<&str, &PlanMember> = BTreeMap::new();
     for member in input
         .members
@@ -111,10 +117,7 @@ pub fn evaluate_reminders(input: &ReminderEvalInput<'_>) -> Vec<ReminderAction> 
             continue;
         }
 
-        if input
-            .sent_offsets
-            .contains(&(member.user_id.clone(), offset))
-        {
+        if sent_offsets_ref.contains(&(member.user_id.as_str(), offset)) {
             continue;
         }
 

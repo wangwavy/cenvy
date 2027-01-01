@@ -351,6 +351,18 @@ fn validate_new_claim_enforces_amount_and_pending_uniqueness() {
 }
 
 #[test]
+fn validate_new_claim_rejects_blank_and_whitespace_member_ids() {
+    for blank in ["", " ", "   ", "\t\n"] {
+        assert_eq!(
+            validate_new_claim(&[], blank, 500),
+            Err(LedgerError::InvalidMember),
+            "expected InvalidMember for member_user_id={blank:?}"
+        );
+    }
+    assert!(!LedgerError::InvalidMember.to_string().is_empty());
+}
+
+#[test]
 fn transition_claim_confirm_reject_cancel_happy_paths() {
     let pending = claim("c-10", "alice", 750, ClaimStatus::Pending);
 

@@ -22,7 +22,8 @@ use crate::error::RuntimeError;
 const WEBHOOK_SECRET_HEADER: &str = "x-telegram-bot-api-secret-token";
 const DEFAULT_CRON_INTERVAL_SECS: u64 = 900;
 const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
-const SHUTDOWN_CRON_TIMEOUT: Duration = Duration::from_secs(10);
+const SCHEDULED_TICK_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const SHUTDOWN_CRON_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Options controlling the native Axum HTTP listener and optional background scheduler.
 #[derive(Debug, Clone)]
@@ -201,8 +202,13 @@ pub(crate) async fn run_scheduler_loop<E, A>(
             _ = &mut shutdown_rx => break,
             _ = interval.tick() => {
                 let now = current_unix_secs();
-                if let Err(err) = app.handle_scheduled(now).await {
-                    eprintln!("[cenvy] scheduled tick failed: {err}");
+                match tokio::time::timeout(SCHEDULED_TICK_TIMEOUT, app.handle_scheduled(now)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => eprintln!("[cenvy] scheduled tick failed: {err}"),
+                    Err(_) => eprintln!(
+                        "[cenvy] scheduled tick timed out after {}s",
+                        SCHEDULED_TICK_TIMEOUT.as_secs()
+                    ),
                 }
             }
         }
@@ -294,6 +300,7 @@ mod tests {
         fn fake_message(chat_id: i64) -> TelegramMessage {
             TelegramMessage {
                 message_id: 1,
+                ephemeral_message_id: None,
                 from: None,
                 chat: TelegramChat {
                     id: chat_id,

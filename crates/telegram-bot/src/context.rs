@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt;
 
-use ledger_core::{CivilDate, LedgerError, sgt_date_and_hour_from_unix_secs};
+use ledger_core::{CivilDate, LedgerError, format_utc_rfc3339, sgt_date_and_hour_from_unix_secs};
 use paynow_qr::PayNowError;
 use storage::{CenvyRepository, SqlExecutor, StorageError};
 
@@ -10,13 +10,6 @@ use crate::telegram_api::{TelegramApi, TelegramApiError};
 const MIN_UNIX_SECS: i64 = 0;
 /// `9999-12-31T15:59:59Z` = `9999-12-31T23:59:59+08:00` (largest timestamp whose SGT date fits in `CivilDate`).
 const MAX_SGT_UNIX_SECS: i64 = 253_402_271_999;
-/// `9999-12-31T23:59:59Z` (largest UTC timestamp whose year fits in 4 digits).
-const MAX_UTC_UNIX_SECS: i64 = 253_402_300_799;
-const SECS_PER_DAY: i64 = 86_400;
-const SECS_PER_HOUR: i64 = 3_600;
-const SECS_PER_MINUTE: i64 = 60;
-const UNIX_TO_CIVIL_EPOCH_DAYS: i64 = 719_468;
-const DAYS_PER_ERA: i64 = 146_097;
 
 /// Deterministic or runtime-supplied prefixed ID generator (`not(wasm32)` thread-safe variant).
 #[cfg(not(target_arch = "wasm32"))]
@@ -54,36 +47,8 @@ impl<E: SqlExecutor, A: TelegramApi, I: IdGenerator> BotContext<'_, E, A, I> {
 
     /// Formats `(now_unix_secs + delta_secs)` as a UTC RFC-3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
     pub fn iso_plus_secs(&self, delta_secs: i64) -> String {
-        let ts = self
-            .now_unix_secs
-            .saturating_add(delta_secs)
-            .clamp(MIN_UNIX_SECS, MAX_UTC_UNIX_SECS);
-        format_utc_rfc3339(ts)
+        format_utc_rfc3339(self.now_unix_secs.saturating_add(delta_secs))
     }
-}
-
-/// Pure-Rust UTC RFC-3339 formatter (`YYYY-MM-DDTHH:MM:SSZ`) from clamped Unix seconds (`0..=MAX_UTC_UNIX_SECS`).
-pub(crate) fn format_utc_rfc3339(unix_secs: i64) -> String {
-    let ts = unix_secs.clamp(MIN_UNIX_SECS, MAX_UTC_UNIX_SECS);
-    let days = ts.div_euclid(SECS_PER_DAY);
-    let secs_in_day = ts.rem_euclid(SECS_PER_DAY);
-    let hour = secs_in_day / SECS_PER_HOUR;
-    let minute = (secs_in_day % SECS_PER_HOUR) / SECS_PER_MINUTE;
-    let second = secs_in_day % SECS_PER_MINUTE;
-
-    // Howard Hinnant's O(1) Gregorian civil_from_days relative to 1970-01-01.
-    let z = days + UNIX_TO_CIVIL_EPOCH_DAYS;
-    let era = z.div_euclid(DAYS_PER_ERA);
-    let doe = z.rem_euclid(DAYS_PER_ERA);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    let year = y + if month <= 2 { 1 } else { 0 };
-
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 /// Unified error type returned by bot handlers.

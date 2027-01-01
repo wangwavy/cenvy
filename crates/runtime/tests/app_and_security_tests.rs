@@ -136,6 +136,7 @@ impl MockTelegramApi {
     fn fake_message(chat_id: i64) -> TelegramMessage {
         TelegramMessage {
             message_id: 100,
+            ephemeral_message_id: None,
             from: None,
             chat: TelegramChat {
                 id: chat_id,
@@ -383,10 +384,34 @@ fn system_id_generator_produces_compact_unique_prefixed_ids() {
     assert_ne!(id1, id2);
     for id in [&id1, &id2] {
         assert!(id.starts_with("pln_"));
+        assert_eq!(
+            id.len(),
+            20,
+            "expected 3-char prefix + '_' + 16 base64url chars: {id}"
+        );
         assert!(id.len() <= 24, "id too long: {id}");
         assert!(
-            id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            !id.contains(':'),
+            "id must not contain callback delimiter: {id}"
+        );
+        assert!(
+            id.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
             "unexpected char in id: {id}"
+        );
+    }
+}
+
+#[test]
+fn system_id_generator_avoids_cold_start_collisions_across_fresh_instances() {
+    let mut seen = BTreeSet::new();
+    for _ in 0..256 {
+        let fresh = SystemIdGenerator::new();
+        let id = fresh.next_id("pln");
+        assert_eq!(id.len(), 20);
+        assert!(
+            seen.insert(id.clone()),
+            "duplicate id across cold-start generators: {id}"
         );
     }
 }

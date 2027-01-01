@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 
 use crate::app::RuntimeApp;
 use crate::error::RuntimeError;
-use crate::server::{current_unix_secs, run_scheduler_loop};
+use crate::server::{SHUTDOWN_CRON_TIMEOUT, current_unix_secs, run_scheduler_loop};
 
 const POLL_RETRY_BASE_BACKOFF: Duration = Duration::from_secs(2);
 const POLL_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -107,19 +107,12 @@ where
     poll_updates_once_with_clock(app, offset, timeout_secs, || now_unix_secs).await
 }
 
-pub(crate) async fn poll_updates_once_with_clock<E, A, F>(
-    app: &RuntimeApp<E, A>,
+async fn fetch_updates<A: TelegramApi>(
+    api: &A,
     offset: i64,
     timeout_secs: u32,
-    mut clock: F,
-) -> Result<PollBatchStats, RuntimeError>
-where
-    E: SqlExecutor,
-    A: TelegramApi,
-    F: FnMut() -> i64,
-{
-    let raw = app
-        .api()
+) -> Result<Vec<TelegramUpdate>, RuntimeError> {
+    let raw = api
         .raw_call(
             "getUpdates",
             &json!({
@@ -131,17 +124,26 @@ where
         .await
         .map_err(BotError::from)?;
 
-    let updates: Vec<TelegramUpdate> = serde_json::from_value(raw)
-        .map_err(|err| RuntimeError::Io(format!("invalid getUpdates response: {err}")))?;
+    serde_json::from_value(raw)
+        .map_err(|err| RuntimeError::Io(format!("invalid getUpdates response: {err}")))
+}
 
-    // Sample the clock only after getUpdates resolves so timestamps reflect delivery time, not poll start.
-    let now_unix_secs = clock();
+async fn process_updates_batch<E, A>(
+    app: &RuntimeApp<E, A>,
+    offset: i64,
+    updates: &[TelegramUpdate],
+    now_unix_secs: i64,
+) -> PollBatchStats
+where
+    E: SqlExecutor,
+    A: TelegramApi,
+{
     let updates_received = updates.len();
     let mut updates_processed = 0_usize;
     let mut updates_failed = 0_usize;
     let mut next_offset = offset;
 
-    for update in &updates {
+    for update in updates {
         match app.handle_update(update, now_unix_secs).await {
             Ok(()) => updates_processed += 1,
             Err(err) => {
@@ -157,12 +159,29 @@ where
         }
     }
 
-    Ok(PollBatchStats {
+    PollBatchStats {
         updates_received,
         updates_processed,
         updates_failed,
         next_offset,
-    })
+    }
+}
+
+pub(crate) async fn poll_updates_once_with_clock<E, A, F>(
+    app: &RuntimeApp<E, A>,
+    offset: i64,
+    timeout_secs: u32,
+    mut clock: F,
+) -> Result<PollBatchStats, RuntimeError>
+where
+    E: SqlExecutor,
+    A: TelegramApi,
+    F: FnMut() -> i64,
+{
+    let updates = fetch_updates(app.api(), offset, timeout_secs).await?;
+    // Sample the clock only after getUpdates resolves so timestamps reflect delivery time, not poll start.
+    let now_unix_secs = clock();
+    Ok(process_updates_batch(app, offset, &updates, now_unix_secs).await)
 }
 
 /// Removes any active webhook (best-effort) and runs long-polling plus optional scheduled ticks until shutdown.
@@ -176,12 +195,15 @@ where
     E: SqlExecutor + Send + Sync + 'static,
     A: TelegramApi + Send + Sync + 'static,
 {
-    if let Err(err) = app
-        .api()
-        .raw_call("deleteWebhook", &json!({ "drop_pending_updates": false }))
-        .await
-    {
-        eprintln!("[cenvy] deleteWebhook warning: status={}", err.status_code);
+    let delete_payload = json!({ "drop_pending_updates": false });
+    tokio::select! {
+        biased;
+        _ = &mut shutdown_rx => return Ok(()),
+        res = app.api().raw_call("deleteWebhook", &delete_payload) => {
+            if let Err(err) = res {
+                eprintln!("[cenvy] deleteWebhook warning: status={}", err.status_code);
+            }
+        }
     }
 
     let (cron_stop_tx, cron_stop_rx) = oneshot::channel::<()>();
@@ -198,34 +220,42 @@ where
     let mut offset = 0_i64;
     let mut retry_backoff = POLL_RETRY_BASE_BACKOFF;
     loop {
-        tokio::select! {
+        let fetch_result = tokio::select! {
+            biased;
             _ = &mut shutdown_rx => break,
-            result = poll_updates_once_with_clock(&app, offset, timeout_secs, current_unix_secs) => {
-                match result {
-                    Ok(stats) => {
-                        offset = stats.next_offset;
-                        retry_backoff = POLL_RETRY_BASE_BACKOFF;
-                    }
-                    Err(err) => {
-                        let sleep_dur = poll_error_sleep(&err, retry_backoff);
-                        retry_backoff = next_retry_backoff(retry_backoff);
-                        eprintln!(
-                            "[cenvy] polling batch failed (retrying in {}s): {err}",
-                            sleep_dur.as_secs()
-                        );
-                        tokio::select! {
-                            _ = &mut shutdown_rx => break,
-                            _ = tokio::time::sleep(sleep_dur) => {}
-                        }
-                    }
+            result = fetch_updates(app.api(), offset, timeout_secs) => result,
+        };
+
+        match fetch_result {
+            Ok(updates) => {
+                let now_unix_secs = current_unix_secs();
+                let stats = process_updates_batch(&app, offset, &updates, now_unix_secs).await;
+                offset = stats.next_offset;
+                retry_backoff = POLL_RETRY_BASE_BACKOFF;
+            }
+            Err(err) => {
+                let sleep_dur = poll_error_sleep(&err, retry_backoff);
+                retry_backoff = next_retry_backoff(retry_backoff);
+                eprintln!(
+                    "[cenvy] polling batch failed (retrying in {}s): {err}",
+                    sleep_dur.as_secs()
+                );
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown_rx => break,
+                    _ = tokio::time::sleep(sleep_dur) => {}
                 }
             }
         }
     }
 
     let _ = cron_stop_tx.send(());
-    if let Some(handle) = cron_handle {
-        let _ = handle.await;
+    if let Some(mut handle) = cron_handle
+        && tokio::time::timeout(SHUTDOWN_CRON_TIMEOUT, &mut handle)
+            .await
+            .is_err()
+    {
+        handle.abort();
     }
 
     Ok(())
@@ -261,8 +291,8 @@ mod tests {
     };
 
     use super::*;
-    use crate::app::format_utc_rfc3339;
     use crate::config::{DEFAULT_BILLING_HOUR_SGT, DEFAULT_CRON_BATCH_LIMIT};
+    use ledger_core::format_utc_rfc3339;
 
     struct AdvancingClockApi {
         clock: Arc<AtomicI64>,
@@ -273,6 +303,7 @@ mod tests {
         fn fake_message(chat_id: i64) -> TelegramMessage {
             TelegramMessage {
                 message_id: 1,
+                ephemeral_message_id: None,
                 from: None,
                 chat: TelegramChat {
                     id: chat_id,

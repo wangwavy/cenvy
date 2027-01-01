@@ -1438,3 +1438,113 @@ async fn scheduled_billing_enqueues_individual_dm_notices_for_dm_hosted_plan_and
         "bill_dm:pln-dm-sched:2026-04:2001"
     );
 }
+
+#[tokio::test]
+async fn dm_first_reminders_send_member_dm_only_and_never_ping_host_dm_with_payer_card() {
+    let repo = setup_repo().await;
+    let api = MockRawApi::new();
+    let ids = SeqIdGen::new();
+
+    // Seed DM-hosted plan (chat_id == host_user_id == "1001") with unpaid DM-enabled member Alice (2001).
+    repo.upsert_user(
+        "1001",
+        "Host",
+        Some("host"),
+        Some(true),
+        Some(T_0845_SGT_ISO),
+        T_0845_SGT_ISO,
+    )
+    .await
+    .expect("seed host");
+    repo.upsert_user(
+        "2001",
+        "Alice",
+        Some("alice"),
+        Some(true),
+        Some(T_0845_SGT_ISO),
+        T_0845_SGT_ISO,
+    )
+    .await
+    .expect("seed alice");
+
+    let proxy = PayNowProxy::parse(RAW_MOBILE).expect("valid proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-dm-rem".to_string(),
+        chat_id: "1001".to_string(),
+        name: "Cloud Plan".to_string(),
+        host_user_id: "1001".to_string(),
+        proxy,
+        total_cents: 2000,
+        cadence: Cadence::Monthly,
+        anchor_day: 1,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        reminder_days: vec![3, 7, 14],
+        next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
+        now_iso: "2026-03-01T01:00:00Z".to_string(),
+    })
+    .await
+    .expect("create dm plan");
+    repo.upsert_plan_member("pln-dm-rem", "1001", MemberStatus::Active, T_0845_SGT_ISO)
+        .await
+        .expect("host member");
+    repo.upsert_plan_member("pln-dm-rem", "2001", MemberStatus::Active, T_0845_SGT_ISO)
+        .await
+        .expect("alice member");
+
+    // Day 0 (2026-04-01 09:00 SGT): bills plan and checks host summary card uses Preview QR + My Plans.
+    let bill_ctx = make_ctx(&repo, &api, &ids, T_0900_SGT_UNIX, T_0900_SGT_ISO);
+    run_scheduled_tick(&bill_ctx, ScheduledTickOptions::default())
+        .await
+        .expect("bill tick");
+    let bill_calls = api.take_calls();
+    let host_bill_call = bill_calls
+        .iter()
+        .find(|(_, p)| p.get("chat_id").and_then(|v| v.as_str()) == Some("1001"))
+        .expect("host summary card");
+    let (host_cbs, _) = button_data_and_urls(&host_bill_call.1);
+    assert!(
+        host_cbs.contains(
+            &encode_callback(&CallbackAction::Qr {
+                plan_id: "pln-dm-rem".to_string()
+            })
+            .expect("qr")
+        )
+    );
+    assert!(
+        host_cbs.contains(
+            &encode_callback(&CallbackAction::Nav {
+                target: "status".to_string()
+            })
+            .expect("nav status")
+        )
+    );
+    assert!(
+        !host_cbs.contains(
+            &encode_callback(&CallbackAction::Paid {
+                plan_id: "pln-dm-rem".to_string()
+            })
+            .expect("paid")
+        ),
+        "DM-first host summary card must not include dead I Paid button"
+    );
+
+    // Day +3 (2026-04-04 09:00 SGT): reminder tick must send ONLY Alice's DM reminder (`rem_dm:...`),
+    // and MUST NOT send a payer-facing group reminder to host's DM ("1001").
+    let day3_unix = T_0900_SGT_UNIX + 3 * 86_400;
+    let day3_iso = "2026-04-04T01:00:00Z";
+    let rem_ctx = make_ctx(&repo, &api, &ids, day3_unix, day3_iso);
+    let rem_stats = run_scheduled_tick(&rem_ctx, ScheduledTickOptions::default())
+        .await
+        .expect("reminder tick");
+    assert_eq!(rem_stats.reminders_enqueued, 1);
+    assert_eq!(rem_stats.outbox_sent, 1);
+
+    let rem_calls = api.take_calls();
+    assert_eq!(rem_calls.len(), 1);
+    assert_eq!(
+        rem_calls[0].1.get("chat_id").and_then(|v| v.as_str()),
+        Some("2001"),
+        "only Alice (unpaid member) should receive reminder DM; host DM must not receive payer card"
+    );
+}

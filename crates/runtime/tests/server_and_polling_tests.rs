@@ -49,6 +49,7 @@ impl MockTelegramApi {
     fn fake_message(chat_id: i64) -> TelegramMessage {
         TelegramMessage {
             message_id: 100,
+            ephemeral_message_id: None,
             from: None,
             chat: TelegramChat {
                 id: chat_id,
@@ -558,4 +559,420 @@ async fn run_polling_loop_deletes_webhook_and_stops_on_shutdown() {
         raw_calls[0].1,
         serde_json::json!({ "drop_pending_updates": false })
     );
+}
+
+#[tokio::test]
+async fn run_polling_loop_cancels_promptly_during_hanging_delete_webhook() {
+    use tokio::sync::Notify;
+
+    struct HangingDeleteWebhookApi {
+        entered: Arc<Notify>,
+    }
+
+    impl TelegramApi for HangingDeleteWebhookApi {
+        async fn send_message(
+            &self,
+            _req: SendMessageRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(MockTelegramApi::fake_message(0))
+        }
+        async fn send_photo(
+            &self,
+            _req: SendPhotoRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(MockTelegramApi::fake_message(0))
+        }
+        async fn send_document(
+            &self,
+            _req: SendDocumentRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(MockTelegramApi::fake_message(0))
+        }
+        async fn edit_message_text(
+            &self,
+            _req: EditMessageTextRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(MockTelegramApi::fake_message(0))
+        }
+        async fn answer_callback_query(
+            &self,
+            _req: AnswerCallbackQueryRequest,
+        ) -> Result<(), TelegramApiError> {
+            Ok(())
+        }
+        async fn delete_message(
+            &self,
+            _chat_id: &str,
+            _message_id: i64,
+        ) -> Result<(), TelegramApiError> {
+            Ok(())
+        }
+        async fn raw_call(
+            &self,
+            method: &str,
+            _payload: &serde_json::Value,
+        ) -> Result<serde_json::Value, TelegramApiError> {
+            assert_eq!(method, "deleteWebhook");
+            self.entered.notify_one();
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let sqlite = SqliteExecutor::open_in_memory().expect("open sqlite");
+    run_migrations(&sqlite).await.expect("migrations");
+    let cipher = ProxyCipher::from_base64_key(&valid_test_key_b64()).expect("cipher");
+    let app = Arc::new(RuntimeApp::new(
+        CenvyRepository::new(sqlite, cipher),
+        HangingDeleteWebhookApi {
+            entered: Arc::clone(&entered),
+        },
+        TEST_WEBHOOK_SECRET,
+        "CenvyBot",
+        DEFAULT_CRON_BATCH_LIMIT,
+        DEFAULT_BILLING_HOUR_SGT,
+    ));
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move { run_polling_loop(app, 30, 0, shutdown_rx).await });
+
+    entered.notified().await;
+    let _ = shutdown_tx.send(());
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("shutdown during deleteWebhook must not hang")
+        .expect("join polling task")
+        .expect("polling loop returns Ok(())");
+}
+
+#[tokio::test]
+async fn run_polling_loop_cancels_promptly_during_idle_get_updates() {
+    use tokio::sync::Notify;
+
+    struct HangingIdlePollApi {
+        poll_entered: Arc<Notify>,
+    }
+
+    impl TelegramApi for HangingIdlePollApi {
+        async fn send_message(
+            &self,
+            _req: SendMessageRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(MockTelegramApi::fake_message(0))
+        }
+        async fn send_photo(
+            &self,
+            _req: SendPhotoRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(MockTelegramApi::fake_message(0))
+        }
+        async fn send_document(
+            &self,
+            _req: SendDocumentRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(MockTelegramApi::fake_message(0))
+        }
+        async fn edit_message_text(
+            &self,
+            _req: EditMessageTextRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(MockTelegramApi::fake_message(0))
+        }
+        async fn answer_callback_query(
+            &self,
+            _req: AnswerCallbackQueryRequest,
+        ) -> Result<(), TelegramApiError> {
+            Ok(())
+        }
+        async fn delete_message(
+            &self,
+            _chat_id: &str,
+            _message_id: i64,
+        ) -> Result<(), TelegramApiError> {
+            Ok(())
+        }
+        async fn raw_call(
+            &self,
+            method: &str,
+            _payload: &serde_json::Value,
+        ) -> Result<serde_json::Value, TelegramApiError> {
+            if method == "deleteWebhook" {
+                return Ok(serde_json::json!(true));
+            }
+            assert_eq!(method, "getUpdates");
+            self.poll_entered.notify_one();
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
+
+    let poll_entered = Arc::new(Notify::new());
+    let sqlite = SqliteExecutor::open_in_memory().expect("open sqlite");
+    run_migrations(&sqlite).await.expect("migrations");
+    let cipher = ProxyCipher::from_base64_key(&valid_test_key_b64()).expect("cipher");
+    let app = Arc::new(RuntimeApp::new(
+        CenvyRepository::new(sqlite, cipher),
+        HangingIdlePollApi {
+            poll_entered: Arc::clone(&poll_entered),
+        },
+        TEST_WEBHOOK_SECRET,
+        "CenvyBot",
+        DEFAULT_CRON_BATCH_LIMIT,
+        DEFAULT_BILLING_HOUR_SGT,
+    ));
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move { run_polling_loop(app, 30, 0, shutdown_rx).await });
+
+    poll_entered.notified().await;
+    let _ = shutdown_tx.send(());
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("shutdown during idle getUpdates must not hang")
+        .expect("join polling task")
+        .expect("polling loop returns Ok(())");
+}
+
+#[tokio::test]
+async fn run_polling_loop_cancels_idle_poll_but_finishes_in_flight_update_handler() {
+    use tokio::sync::Notify;
+
+    struct SlowHandlerThenHangPollApi {
+        handler_started: Arc<Notify>,
+        release_handler: Arc<Notify>,
+        poll_count: std::sync::atomic::AtomicUsize,
+        sent_messages: Mutex<Vec<SendMessageRequest>>,
+    }
+
+    impl TelegramApi for SlowHandlerThenHangPollApi {
+        async fn send_message(
+            &self,
+            req: SendMessageRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            self.handler_started.notify_one();
+            self.release_handler.notified().await;
+            let chat_id = req
+                .chat_id
+                .as_deref()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            self.sent_messages.lock().expect("lock").push(req);
+            Ok(MockTelegramApi::fake_message(chat_id))
+        }
+        async fn send_photo(
+            &self,
+            _req: SendPhotoRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(MockTelegramApi::fake_message(0))
+        }
+        async fn send_document(
+            &self,
+            _req: SendDocumentRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(MockTelegramApi::fake_message(0))
+        }
+        async fn edit_message_text(
+            &self,
+            _req: EditMessageTextRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(MockTelegramApi::fake_message(0))
+        }
+        async fn answer_callback_query(
+            &self,
+            _req: AnswerCallbackQueryRequest,
+        ) -> Result<(), TelegramApiError> {
+            Ok(())
+        }
+        async fn delete_message(
+            &self,
+            _chat_id: &str,
+            _message_id: i64,
+        ) -> Result<(), TelegramApiError> {
+            Ok(())
+        }
+        async fn raw_call(
+            &self,
+            method: &str,
+            _payload: &serde_json::Value,
+        ) -> Result<serde_json::Value, TelegramApiError> {
+            if method == "deleteWebhook" {
+                return Ok(serde_json::json!(true));
+            }
+            let n = self
+                .poll_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Ok(serde_json::json!([start_update_json(
+                    50, 8888, "Grace", "grace_sg"
+                )]))
+            } else {
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+        }
+    }
+
+    let handler_started = Arc::new(Notify::new());
+    let release_handler = Arc::new(Notify::new());
+    let sqlite = SqliteExecutor::open_in_memory().expect("open sqlite");
+    run_migrations(&sqlite).await.expect("migrations");
+    let cipher = ProxyCipher::from_base64_key(&valid_test_key_b64()).expect("cipher");
+    let app = Arc::new(RuntimeApp::new(
+        CenvyRepository::new(sqlite, cipher),
+        SlowHandlerThenHangPollApi {
+            handler_started: Arc::clone(&handler_started),
+            release_handler: Arc::clone(&release_handler),
+            poll_count: std::sync::atomic::AtomicUsize::new(0),
+            sent_messages: Mutex::new(Vec::new()),
+        },
+        TEST_WEBHOOK_SECRET,
+        "CenvyBot",
+        DEFAULT_CRON_BATCH_LIMIT,
+        DEFAULT_BILLING_HOUR_SGT,
+    ));
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let loop_app = Arc::clone(&app);
+    let task = tokio::spawn(async move { run_polling_loop(loop_app, 30, 0, shutdown_rx).await });
+
+    // Wait until update 50 is mid-handler inside send_message, then trigger shutdown.
+    handler_started.notified().await;
+    let _ = shutdown_tx.send(());
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !task.is_finished(),
+        "in-flight update handler must not be cancelled mid-execution"
+    );
+
+    // Let the handler finish; the loop should then exit cleanly without hanging on a second poll.
+    release_handler.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("polling loop exits promptly after in-flight update finishes")
+        .expect("join polling task")
+        .expect("polling loop ok");
+
+    assert_eq!(app.api().sent_messages.lock().expect("lock").len(), 1);
+    assert!(
+        app.repo()
+            .get_user("8888")
+            .await
+            .expect("get user")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn run_polling_loop_bounds_stuck_cron_shutdown() {
+    use tokio::sync::Notify;
+
+    struct StuckCronOutboxApi {
+        cron_stuck: Arc<Notify>,
+    }
+
+    impl TelegramApi for StuckCronOutboxApi {
+        async fn send_message(
+            &self,
+            _req: SendMessageRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(MockTelegramApi::fake_message(0))
+        }
+        async fn send_photo(
+            &self,
+            _req: SendPhotoRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(MockTelegramApi::fake_message(0))
+        }
+        async fn send_document(
+            &self,
+            _req: SendDocumentRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(MockTelegramApi::fake_message(0))
+        }
+        async fn edit_message_text(
+            &self,
+            _req: EditMessageTextRequest,
+        ) -> Result<TelegramMessage, TelegramApiError> {
+            Ok(MockTelegramApi::fake_message(0))
+        }
+        async fn answer_callback_query(
+            &self,
+            _req: AnswerCallbackQueryRequest,
+        ) -> Result<(), TelegramApiError> {
+            Ok(())
+        }
+        async fn delete_message(
+            &self,
+            _chat_id: &str,
+            _message_id: i64,
+        ) -> Result<(), TelegramApiError> {
+            Ok(())
+        }
+        async fn raw_call(
+            &self,
+            method: &str,
+            _payload: &serde_json::Value,
+        ) -> Result<serde_json::Value, TelegramApiError> {
+            match method {
+                "deleteWebhook" => Ok(serde_json::json!(true)),
+                "getUpdates" => {
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                }
+                _ => {
+                    // Scheduled outbox drain hits sendMessage and hangs indefinitely.
+                    self.cron_stuck.notify_one();
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                }
+            }
+        }
+    }
+
+    let cron_stuck = Arc::new(Notify::new());
+    let sqlite = SqliteExecutor::open_in_memory().expect("open sqlite");
+    run_migrations(&sqlite).await.expect("migrations");
+    let cipher = ProxyCipher::from_base64_key(&valid_test_key_b64()).expect("cipher");
+    let app = Arc::new(RuntimeApp::new(
+        CenvyRepository::new(sqlite, cipher),
+        StuckCronOutboxApi {
+            cron_stuck: Arc::clone(&cron_stuck),
+        },
+        TEST_WEBHOOK_SECRET,
+        "CenvyBot",
+        DEFAULT_CRON_BATCH_LIMIT,
+        DEFAULT_BILLING_HOUR_SGT,
+    ));
+
+    // Seed a due outbox item so the 1s cron tick enters raw_call("sendMessage") and hangs.
+    app.repo()
+        .enqueue_outbox(
+            "obx_stuck",
+            "dk_stuck",
+            "12345",
+            "sendMessage",
+            r#"{"chat_id":"12345","text":"stuck"}"#,
+            "1970-01-01T00:00:00Z",
+        )
+        .await
+        .expect("enqueue outbox");
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move { run_polling_loop(app, 30, 1, shutdown_rx).await });
+
+    // Wait for cron tick to enter the hanging outbox send, then trigger shutdown.
+    tokio::time::timeout(std::time::Duration::from_secs(5), cron_stuck.notified())
+        .await
+        .expect("cron tick should start within 5s");
+    let _ = shutdown_tx.send(());
+
+    // Bounded SHUTDOWN_CRON_TIMEOUT (10s) must abort the stuck cron task rather than hanging forever.
+    tokio::time::timeout(std::time::Duration::from_secs(14), task)
+        .await
+        .expect("run_polling_loop must bound stuck cron shutdown")
+        .expect("join polling task")
+        .expect("polling loop returns Ok(())");
 }
