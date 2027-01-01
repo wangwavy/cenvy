@@ -1,0 +1,19 @@
+# Cloudflare Workers Free + D1 Free + single Cron Trigger configuration.
+# Set runtime secrets via `wrangler secret put <NAME>` (never commit secrets here).
+name = "cenvy-bot"
+compatibility_date = "2026-12-01"
+main = "build/worker/shim.mjs"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "cenvy-db"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "../storage/migrations"
+
+[triggers]
+crons = ["*/15 * * * *"]
+
+[vars]
+BOT_USERNAME = "CenvyBot"
+CRON_BATCH_LIMIT = "20"
+BILLING_HOUR_SGT = "9"
