@@ -8,7 +8,9 @@ use ledger_core::{
 };
 use paynow_qr::{PayNowPayloadOptions, PayNowProxy, PngOptions, generate_paynow_qr_png};
 use serde::{Deserialize, Serialize};
-use storage::{PlanRecord, SetupSessionRecord, SqlExecutor};
+use storage::{
+    ActivityLogRecord, MAX_ACTIVITY_LOGS_PER_PLAN, PlanRecord, SetupSessionRecord, SqlExecutor,
+};
 
 use crate::callbacks::{CallbackAction, decode_callback};
 use crate::commands::{
@@ -16,11 +18,12 @@ use crate::commands::{
     invite_keyboard, refresh_cycle_summary_card, send_editplan_view, send_help_view,
     send_private_reply, send_private_reply_for_callback, send_status_view,
 };
-use crate::context::{BotContext, BotError, IdGenerator};
+use crate::context::{BotContext, BotError, IdGenerator, log_plan_activity};
 use crate::edit_flow::handle_edit_callback_with_answered;
 use crate::formatting::{
     ReminderMember, escape_html, format_reminder_text, format_sgd, format_sgd_abs, format_sgd_u64,
-    format_user_mention, format_user_mention_with_username, parse_sgd_to_cents, truncate_label,
+    format_sgt_timestamp_from_iso, format_short_month_year, format_user_mention,
+    format_user_mention_with_username, parse_sgd_to_cents, truncate_label,
 };
 use crate::members::{handle_leave_plan_callback, handle_member_action_callback};
 use crate::proof_flow::{clear_proof_session_for_claim, handle_attach_proof_callback};
@@ -40,6 +43,9 @@ use crate::telegram_api::{
 pub(crate) const FLOW_CONFIRM_CUSTOM_AMT: &str = "confirm_custom_amt";
 
 const MAX_PENDING_CLAIM_BUTTONS: usize = 20;
+const MAX_ACTIVITY_DISPLAY_EVENTS: usize = 15;
+const MAX_ACTIVITY_HTML_CHARS: usize = 3_800;
+const MAX_CALLBACK_ALERT_CHARS: usize = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ConfirmCustomAmtSession {
@@ -504,6 +510,16 @@ async fn handle_join<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx.repo
         .upsert_plan_member(plan_id, &user_id, MemberStatus::Active, ctx.now_iso)
         .await?;
+    log_plan_activity(
+        ctx,
+        plan_id,
+        "member_joined",
+        Some(&user_id),
+        Some(&user_id),
+        None,
+        None,
+    )
+    .await;
 
     answer_callback(
         ctx,
@@ -993,6 +1009,17 @@ async fn handle_paid<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         return Err(err.into());
     }
 
+    log_plan_activity(
+        ctx,
+        plan_id,
+        "claim_submitted",
+        Some(&user_id),
+        Some(&user_id),
+        Some(bal),
+        None,
+    )
+    .await;
+
     let (tap_chat_id, tap_is_private) = match &cq.message {
         Some(m) => (m.chat.id, m.chat.chat_type == "private"),
         None => (cq.from.id, true),
@@ -1440,6 +1467,16 @@ pub(crate) async fn handle_confirm_custom_amt_text_reply<
     }
 
     let _ = refresh_cycle_summary_card(ctx, &plan_record).await;
+    log_plan_activity(
+        ctx,
+        &plan_record.plan.id,
+        "claim_confirmed",
+        Some(&caller_id),
+        Some(&claim.member_user_id),
+        Some(actual_i64),
+        Some("adjusted".to_string()),
+    )
+    .await;
 
     let member_user = ctx
         .repo
@@ -1580,6 +1617,17 @@ async fn handle_cancel_claim<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         answer_callback(ctx, &cq.id, "Claim is no longer pending.", true, answered).await?;
         return Ok(());
     }
+
+    log_plan_activity(
+        ctx,
+        &plan_record.plan.id,
+        "claim_cancelled",
+        Some(&caller_id),
+        Some(&claim.member_user_id),
+        i64::try_from(claim.amount_cents).ok(),
+        None,
+    )
+    .await;
 
     let (tap_chat_id, tap_is_private, tap_msg_id) = match &cq.message {
         Some(m) => (m.chat.id, m.chat.chat_type == "private", m.message_id),
@@ -1866,6 +1914,22 @@ async fn handle_review_claim<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         return Ok(());
     }
 
+    let review_event = match action {
+        ClaimAction::Confirm => "claim_confirmed",
+        ClaimAction::Reject => "claim_rejected",
+        ClaimAction::Cancel => "claim_cancelled",
+    };
+    log_plan_activity(
+        ctx,
+        &plan_record.plan.id,
+        review_event,
+        Some(&caller_id),
+        Some(&claim.member_user_id),
+        i64::try_from(claim.amount_cents).ok(),
+        None,
+    )
+    .await;
+
     let member_user = ctx
         .repo
         .get_user(&claim.member_user_id)
@@ -2133,6 +2197,17 @@ async fn handle_bulk_confirm_step2<E: SqlExecutor, A: TelegramApi, I: IdGenerato
         answer_callback(ctx, &cq.id, "No pending payments.", false, answered).await?;
         return Ok(());
     }
+
+    log_plan_activity(
+        ctx,
+        plan_id,
+        "bulk_confirmed",
+        Some(&caller_id),
+        None,
+        i64::try_from(total_confirmed_cents).ok(),
+        Some(confirmed_count.to_string()),
+    )
+    .await;
 
     let noun = if confirmed_count == 1 {
         "payment"
@@ -2507,75 +2582,180 @@ async fn handle_history_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
         return Ok(());
     }
 
-    let is_dm_plan_non_host =
-        !plan_record.plan.chat_id.starts_with('-') && user_id != plan_record.plan.host_user_id;
+    let is_host = user_id == plan_record.plan.host_user_id;
+    let is_dm_plan_non_host = !plan_record.plan.chat_id.starts_with('-') && !is_host;
+    let nicknames = ctx.repo.list_plan_member_nicknames(plan_id).await?;
 
-    let recent: Vec<_> = if is_dm_plan_non_host {
-        entries
-            .into_iter()
-            .rev()
-            .filter(|entry| entry.member_user_id == user_id)
-            .take(10)
-            .collect()
+    let fetch_limit = if is_dm_plan_non_host {
+        MAX_ACTIVITY_LOGS_PER_PLAN
     } else {
-        entries.into_iter().rev().take(10).collect()
+        MAX_ACTIVITY_DISPLAY_EVENTS
     };
+    let raw_activity = ctx.repo.list_recent_activity(plan_id, fetch_limit).await?;
 
-    let uid_refs: Vec<&str> = recent.iter().map(|e| e.member_user_id.as_str()).collect();
-    let users_by_id = ctx.repo.get_users_by_ids(&uid_refs).await?;
-
-    let mut lines = Vec::with_capacity(recent.len() + 2);
-    lines.push(format!(
+    let header = format!(
         "<b>📜 Recent Activity — {}</b>",
         escape_html(&plan_record.plan.name)
-    ));
-    if recent.is_empty() {
-        lines.push("No activity yet.".to_string());
-    } else {
-        for entry in &recent {
-            let date = entry.created_at.get(..10).unwrap_or(&entry.created_at);
-            let name = users_by_id
-                .get(&entry.member_user_id)
-                .map(|u| u.display_name.clone())
-                .unwrap_or_else(|| format!("User {}", entry.member_user_id));
-            let kind = match entry.kind {
-                LedgerEntryKind::Debit => "billed",
-                LedgerEntryKind::OneOffDebit => "one-off",
-                LedgerEntryKind::PaymentConfirmed => "paid",
-                LedgerEntryKind::CreditPrepay => "credited",
-                LedgerEntryKind::Adjustment => "adjusted",
-            };
-            lines.push(format!(
-                "• <code>{}</code> {}: {kind} <b>{}</b>",
-                escape_html(date),
-                escape_html(&name),
-                format_sgd(entry.amount_cents),
-            ));
+    );
+
+    let rendered_text = if !raw_activity.is_empty() {
+        let visible: Vec<ActivityLogRecord> = if is_dm_plan_non_host {
+            raw_activity
+                .into_iter()
+                .filter(|row| {
+                    row.target_user_id.as_deref() == Some(user_id.as_str())
+                        || row.actor_user_id.as_deref() == Some(user_id.as_str())
+                        || matches!(
+                            row.event_type.as_str(),
+                            "plan_created"
+                                | "cycle_billed"
+                                | "plan_paused"
+                                | "plan_resumed"
+                                | "bill_skipped"
+                                | "bill_rewound"
+                        )
+                })
+                .take(MAX_ACTIVITY_DISPLAY_EVENTS)
+                .collect()
+        } else {
+            raw_activity
+                .into_iter()
+                .take(MAX_ACTIVITY_DISPLAY_EVENTS)
+                .collect()
+        };
+
+        let mut uid_set: BTreeSet<&str> = BTreeSet::new();
+        for row in &visible {
+            if let Some(uid) = row.actor_user_id.as_deref() {
+                uid_set.insert(uid);
+            }
+            if let Some(uid) = row.target_user_id.as_deref() {
+                uid_set.insert(uid);
+            }
         }
-    }
+        let uid_refs: Vec<&str> = uid_set.into_iter().collect();
+        let users_by_id = ctx.repo.get_users_by_ids(&uid_refs).await?;
+
+        if visible.is_empty() {
+            format!("{header}\nNo activity yet.")
+        } else {
+            let mut body_lines = Vec::with_capacity(visible.len());
+            let mut total_chars = header.chars().count();
+            // Reserve space for the cut-off footer so final HTML stays <= MAX_ACTIVITY_HTML_CHARS.
+            let footer_reserve = 64usize;
+            for row in &visible {
+                let line = format_activity_log_line(row, &users_by_id, &nicknames);
+                let line_chars = line.chars().count() + 1;
+                if total_chars + line_chars + footer_reserve > MAX_ACTIVITY_HTML_CHARS
+                    && !body_lines.is_empty()
+                {
+                    break;
+                }
+                total_chars += line_chars;
+                body_lines.push(line);
+            }
+            let shown = body_lines.len();
+            format!(
+                "{header}\n{}\n\n<i>Showing latest {shown} events (SGT · capped at {MAX_ACTIVITY_LOGS_PER_PLAN})</i>",
+                body_lines.join("\n"),
+            )
+        }
+    } else {
+        // Legacy pre-0004 fallback: render latest 15 ledger_entries with SGT timestamps & nicknames.
+        let recent: Vec<_> = if is_dm_plan_non_host {
+            entries
+                .into_iter()
+                .rev()
+                .filter(|entry| entry.member_user_id == user_id)
+                .take(MAX_ACTIVITY_DISPLAY_EVENTS)
+                .collect()
+        } else {
+            entries
+                .into_iter()
+                .rev()
+                .take(MAX_ACTIVITY_DISPLAY_EVENTS)
+                .collect()
+        };
+
+        let uid_refs: Vec<&str> = recent.iter().map(|e| e.member_user_id.as_str()).collect();
+        let users_by_id = ctx.repo.get_users_by_ids(&uid_refs).await?;
+
+        if recent.is_empty() {
+            format!("{header}\nNo activity yet.")
+        } else {
+            let mut body_lines = Vec::with_capacity(recent.len());
+            let mut total_chars = header.chars().count();
+            let footer_reserve = 64usize;
+            for entry in &recent {
+                let ts = format_sgt_timestamp_from_iso(&entry.created_at);
+                let name = nicknames
+                    .get(&entry.member_user_id)
+                    .cloned()
+                    .or_else(|| {
+                        users_by_id
+                            .get(&entry.member_user_id)
+                            .map(|u| u.display_name.clone())
+                    })
+                    .unwrap_or_else(|| format!("User {}", entry.member_user_id));
+                let kind = match entry.kind {
+                    LedgerEntryKind::Debit => "billed",
+                    LedgerEntryKind::OneOffDebit => "one-off",
+                    LedgerEntryKind::PaymentConfirmed => "paid",
+                    LedgerEntryKind::CreditPrepay => "credited",
+                    LedgerEntryKind::Adjustment => "adjusted",
+                };
+                let line = format!(
+                    "• <code>{}</code> {}: {kind} <b>{}</b>",
+                    escape_html(&ts),
+                    escape_html(&name),
+                    format_sgd(entry.amount_cents),
+                );
+                let line_chars = line.chars().count() + 1;
+                if total_chars + line_chars + footer_reserve > MAX_ACTIVITY_HTML_CHARS
+                    && !body_lines.is_empty()
+                {
+                    break;
+                }
+                total_chars += line_chars;
+                body_lines.push(line);
+            }
+            let shown = body_lines.len();
+            format!(
+                "{header}\n{}\n\n<i>Showing latest {shown} events (SGT · capped at {MAX_ACTIVITY_LOGS_PER_PLAN})</i>",
+                body_lines.join("\n"),
+            )
+        }
+    };
 
     let (tap_chat_id, tap_is_private) = match &cq.message {
         Some(m) => (m.chat.id, m.chat.chat_type == "private"),
         None => (cq.from.id, true),
     };
-    let back_kb = callback_button(
+    let mut nav_row = Vec::with_capacity(2);
+    if is_host
+        && let Some(btn) = callback_button(
+            "⬅️ Manage",
+            &CallbackAction::Edit {
+                plan_id: plan_id.to_owned(),
+                field: "menu".to_string(),
+            },
+        )
+    {
+        nav_row.push(btn);
+    }
+    if let Some(btn) = callback_button(
         "📊 My Plans",
         &CallbackAction::Nav {
             target: "status".to_string(),
         },
-    )
-    .map(|btn| InlineKeyboardMarkup {
-        inline_keyboard: vec![vec![btn]],
+    ) {
+        nav_row.push(btn);
+    }
+    let back_kb = (!nav_row.is_empty()).then_some(InlineKeyboardMarkup {
+        inline_keyboard: vec![nav_row],
     });
     if let Some(mid) = edit_message_id.filter(|_| tap_is_private) {
-        edit_or_send(
-            ctx,
-            &tap_chat_id.to_string(),
-            mid,
-            lines.join("\n"),
-            back_kb,
-        )
-        .await?;
+        edit_or_send(ctx, &tap_chat_id.to_string(), mid, rendered_text, back_kb).await?;
     } else {
         send_private_reply_for_callback(
             ctx,
@@ -2583,7 +2763,7 @@ async fn handle_history_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
             tap_is_private,
             Some(cq.from.id),
             Some(&cq.id),
-            &lines.join("\n"),
+            &rendered_text,
             None,
             back_kb.map(ReplyMarkup::InlineKeyboard),
             true,
@@ -2591,6 +2771,131 @@ async fn handle_history_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
         .await?;
     }
     answer_callback(ctx, &cq.id, "Recent activity", false, answered).await
+}
+
+fn format_activity_log_line(
+    row: &ActivityLogRecord,
+    users_by_id: &BTreeMap<String, storage::UserRecord>,
+    nicknames: &BTreeMap<String, String>,
+) -> String {
+    let ts = escape_html(&format_sgt_timestamp_from_iso(&row.created_at));
+    let resolve = |uid: Option<&str>| -> String {
+        let Some(id) = uid else {
+            return "Member".to_string();
+        };
+        let raw = nicknames
+            .get(id)
+            .map(String::as_str)
+            .or_else(|| users_by_id.get(id).map(|u| u.display_name.as_str()));
+        match raw {
+            Some(name) => escape_html(name),
+            None => escape_html(&format!("User {id}")),
+        }
+    };
+    let target = || resolve(row.target_user_id.as_deref());
+    let amt = row.amount_cents.map(format_sgd);
+    let detail = row.detail.as_deref().map(escape_html);
+
+    let body = match row.event_type.as_str() {
+        "plan_created" => match amt {
+            Some(a) => format!("✨ Plan created (<b>{a}</b>)"),
+            None => "✨ Plan created".to_string(),
+        },
+        "plan_edited" => match (detail, amt) {
+            (Some(d), Some(a)) => format!("✏️ Edited {d} (<b>{a}</b>)"),
+            (Some(d), None) => format!("✏️ Edited {d}"),
+            (None, Some(a)) => format!("✏️ Plan edited (<b>{a}</b>)"),
+            (None, None) => "✏️ Plan edited".to_string(),
+        },
+        "plan_paused" => "⏸ Plan paused".to_string(),
+        "plan_resumed" => "▶️ Plan resumed".to_string(),
+        "plan_archived" => "🗄 Plan archived".to_string(),
+        "bill_skipped" => match detail {
+            Some(d) => format!("⏭ Skipped bill ({d})"),
+            None => "⏭ Skipped bill".to_string(),
+        },
+        "bill_rewound" => match detail {
+            Some(d) => format!("⏮ Rewound bill ({d})"),
+            None => "⏮ Rewound bill".to_string(),
+        },
+        "member_joined" => format!("🙋 {} joined", target()),
+        "member_added" => format!("👥 Added {}", target()),
+        "member_paused" => format!("⏸ Paused {}", target()),
+        "member_resumed" => format!("▶️ Resumed {}", target()),
+        "member_removed" => format!("❌ Removed {}", target()),
+        "member_left" => format!("🚪 {} left", target()),
+        "nickname_set" => {
+            if row.detail.as_deref() == Some("cleared") {
+                format!("🏷 Cleared nickname for {}", target())
+            } else {
+                format!("🏷 Updated nickname for {}", target())
+            }
+        }
+        "cycle_billed" => match (detail, amt) {
+            (Some(d), Some(a)) => format!("🧾 Billed {d} (<b>{a}</b>)"),
+            (Some(d), None) => format!("🧾 Billed {d}"),
+            (None, Some(a)) => format!("🧾 Billed (<b>{a}</b>)"),
+            (None, None) => "🧾 Billed cycle".to_string(),
+        },
+        "marked_paid" => match amt {
+            Some(a) => format!("✅ Marked {} paid <b>{a}</b>", target()),
+            None => format!("✅ Marked {} paid", target()),
+        },
+        "credited" => match amt {
+            Some(a) => format!("💳 Credited {} <b>{a}</b>", target()),
+            None => format!("💳 Credited {}", target()),
+        },
+        "charged" => match amt {
+            Some(a) => format!("➕ Charged {} <b>{a}</b>", target()),
+            None => format!("➕ Charged {}", target()),
+        },
+        "proof_attached" => format!("📸 {} attached proof", target()),
+        "claim_submitted" => match amt {
+            Some(a) => format!("💸 {} claimed <b>{a}</b>", target()),
+            None => format!("💸 {} submitted claim", target()),
+        },
+        "claim_cancelled" => match amt {
+            Some(a) => format!("↩️ {} cancelled claim (<b>{a}</b>)", target()),
+            None => format!("↩️ {} cancelled claim", target()),
+        },
+        "claim_confirmed" => {
+            let suffix = if row.detail.as_deref() == Some("adjusted") {
+                " (adjusted)"
+            } else {
+                ""
+            };
+            match amt {
+                Some(a) => format!("✅ {} paid <b>{a}</b>{suffix}", target()),
+                None => format!("✅ {} paid{suffix}", target()),
+            }
+        }
+        "claim_rejected" => match amt {
+            Some(a) => format!("✗ Rejected {} (<b>{a}</b>)", target()),
+            None => format!("✗ Rejected {}", target()),
+        },
+        "bulk_confirmed" => {
+            let count_str = row.detail.as_deref().unwrap_or("multiple");
+            let noun = if count_str == "1" {
+                "payment"
+            } else {
+                "payments"
+            };
+            match amt {
+                Some(a) => format!(
+                    "✓✓ Confirmed {} {noun} (<b>{a}</b>)",
+                    escape_html(count_str)
+                ),
+                None => format!("✓✓ Confirmed {} {noun}", escape_html(count_str)),
+            }
+        }
+        "reminder_sent" => match detail {
+            Some(d) => format!("🔔 Reminded ({d})"),
+            None => "🔔 Reminded".to_string(),
+        },
+        other => escape_html(other),
+    };
+
+    format!("• <code>{ts}</code> {body}")
 }
 
 async fn handle_remind_now_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
@@ -2670,12 +2975,14 @@ async fn handle_remind_now_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerat
 
     let uid_refs: Vec<&str> = eligible.iter().map(|(uid, _)| uid.as_str()).collect();
     let users_by_id = ctx.repo.get_users_by_ids(&uid_refs).await?;
+    let nicknames = ctx.repo.list_plan_member_nicknames(plan_id).await?;
     let display_names: Vec<String> = eligible
         .iter()
         .map(|(uid, _)| {
-            users_by_id
+            nicknames
                 .get(uid)
-                .map(|u| u.display_name.clone())
+                .cloned()
+                .or_else(|| users_by_id.get(uid).map(|u| u.display_name.clone()))
                 .unwrap_or_else(|| format!("User {uid}"))
         })
         .collect();
@@ -2686,79 +2993,57 @@ async fn handle_remind_now_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerat
         .map(|((uid, owed), name)| ReminderMember {
             user_id: uid,
             display_name: name,
+            username: users_by_id.get(uid).and_then(|u| u.username.as_deref()),
             amount_owed_cents: *owed,
         })
         .collect();
 
+    let fallback_cycle = format_short_month_year(today_sgt);
     let cycle_key = latest_cycle
         .as_ref()
         .map(|c| c.cycle_key.as_str())
-        .unwrap_or("current");
+        .unwrap_or(&fallback_cycle);
     let kb = reminder_keyboard(plan_id);
     let is_group_plan = plan_record.plan.chat_id.starts_with('-');
 
     if is_group_plan {
-        let group_text = format_reminder_text(
-            &plan_record.plan.name,
-            cycle_key,
-            ReminderTone::Gentle,
-            &reminder_members,
-            &plan_record.paynow_proxy_mask,
-        );
-        ctx.api
-            .send_message(SendMessageRequest {
-                chat_id: Some(plan_record.plan.chat_id.clone()),
-                text: group_text,
-                parse_mode: Some("HTML"),
-                reply_to_message_id: None,
-                reply_markup: Some(ReplyMarkup::InlineKeyboard(kb.clone())),
-                ephemeral: None,
-                link_preview_options: Some(LinkPreviewOptions::disabled()),
-            })
-            .await?;
-
-        for rm in &reminder_members {
-            if users_by_id.get(rm.user_id).is_some_and(|u| u.dm_enabled) {
-                let dm_text = format_reminder_text(
-                    &plan_record.plan.name,
-                    cycle_key,
-                    ReminderTone::Gentle,
-                    std::slice::from_ref(rm),
-                    &plan_record.paynow_proxy_mask,
-                );
-                if let Err(err) = ctx
-                    .api
-                    .send_message(SendMessageRequest {
-                        chat_id: Some(rm.user_id.to_owned()),
-                        text: dm_text,
-                        parse_mode: Some("HTML"),
-                        reply_to_message_id: None,
-                        reply_markup: Some(ReplyMarkup::InlineKeyboard(kb.clone())),
-                        ephemeral: None,
-                        link_preview_options: Some(LinkPreviewOptions::disabled()),
-                    })
-                    .await
-                    && err.is_forbidden()
-                {
-                    let _ = ctx
-                        .repo
-                        .set_user_dm_enabled(rm.user_id, false, ctx.now_iso)
-                        .await;
-                }
+        let mut in_group_members = Vec::new();
+        let mut in_group_ids: BTreeSet<&str> = BTreeSet::new();
+        for &rm in &reminder_members {
+            if is_user_in_group_chat(ctx, &plan_record.plan.chat_id, rm.user_id).await {
+                in_group_ids.insert(rm.user_id);
+                in_group_members.push(rm);
             }
         }
 
-        answer_callback(
-            ctx,
-            &cq.id,
-            &format!("Reminder sent to {} member(s).", reminder_members.len()),
-            false,
-            answered,
-        )
-        .await?;
-    } else {
-        let mut dm_sent = 0usize;
+        if !in_group_members.is_empty() {
+            let group_text = format_reminder_text(
+                &plan_record.plan.name,
+                cycle_key,
+                ReminderTone::Gentle,
+                &in_group_members,
+                &plan_record.paynow_proxy_mask,
+            );
+            ctx.api
+                .send_message(SendMessageRequest {
+                    chat_id: Some(plan_record.plan.chat_id.clone()),
+                    text: group_text,
+                    parse_mode: Some("HTML"),
+                    reply_to_message_id: None,
+                    reply_markup: Some(ReplyMarkup::InlineKeyboard(kb.clone())),
+                    ephemeral: None,
+                    link_preview_options: Some(LinkPreviewOptions::disabled()),
+                })
+                .await?;
+        }
+
+        let mut in_group_dm_sent = 0usize;
+        let mut dm_only_dm_sent = 0usize;
+        let mut unreachable_names: Vec<&str> = Vec::new();
+
         for rm in &reminder_members {
+            let is_in_group = in_group_ids.contains(rm.user_id);
+            let mut delivered_dm = false;
             if users_by_id.get(rm.user_id).is_some_and(|u| u.dm_enabled) {
                 let dm_text = format_reminder_text(
                     &plan_record.plan.name,
@@ -2780,7 +3065,7 @@ async fn handle_remind_now_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerat
                     })
                     .await
                 {
-                    Ok(_) => dm_sent += 1,
+                    Ok(_) => delivered_dm = true,
                     Err(err) if err.is_forbidden() => {
                         let _ = ctx
                             .repo
@@ -2790,22 +3075,241 @@ async fn handle_remind_now_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerat
                     Err(_) => {}
                 }
             }
+
+            if delivered_dm {
+                if is_in_group {
+                    in_group_dm_sent += 1;
+                } else {
+                    dm_only_dm_sent += 1;
+                }
+            } else if !is_in_group {
+                unreachable_names.push(rm.display_name);
+            }
         }
 
-        if dm_sent == 0 {
+        let group_count = in_group_members.len();
+        let dm_sent = in_group_dm_sent + dm_only_dm_sent;
+        let group_only_count = group_count.saturating_sub(in_group_dm_sent);
+        let unreach = unreachable_names.len();
+        let total = reminder_members.len();
+
+        if group_count == 0 && dm_sent == 0 {
+            let names = format_short_name_list(&unreachable_names);
+            let alert = truncate_label(
+                &format!(
+                    "⚠️ Can't reach {names} — not in the group and hasn't started @CenvyBot yet. Share the invite link first."
+                ),
+                MAX_CALLBACK_ALERT_CHARS,
+            );
+            answer_callback(ctx, &cq.id, &alert, true, answered).await?;
+        } else if group_count == 0 && unreach == 0 {
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "reminder_sent",
+                Some(&caller_id),
+                None,
+                None,
+                Some(format!("DM only: {dm_sent}")),
+            )
+            .await;
             answer_callback(
                 ctx,
                 &cq.id,
-                "No unpaid members have DM reminders enabled.",
+                &format!("🔔 Sent DM reminder to {dm_sent} member(s)."),
+                false,
+                answered,
+            )
+            .await?;
+        } else if unreach > 0 {
+            let mut detail_parts = Vec::new();
+            if group_count > 0 {
+                detail_parts.push(format!("group: {group_count}"));
+            }
+            if dm_sent > 0 {
+                detail_parts.push(format!("DM: {dm_sent}"));
+            }
+            detail_parts.push(format!("unreachable: {unreach}"));
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "reminder_sent",
+                Some(&caller_id),
+                None,
+                None,
+                Some(detail_parts.join(", ")),
+            )
+            .await;
+
+            let names = format_short_name_list(&unreachable_names);
+            let reached = total.saturating_sub(unreach);
+            let alert = if group_count > 0 {
+                format!(
+                    "🔔 Reminded {reached} ({group_count} in group, {dm_sent} via DM). ⚠️ Can't reach {names} — not in group or Bot DM."
+                )
+            } else {
+                format!(
+                    "🔔 Sent DM to {dm_sent} member(s). ⚠️ Can't reach {names} — not in group or Bot DM."
+                )
+            };
+            answer_callback(
+                ctx,
+                &cq.id,
+                &truncate_label(&alert, MAX_CALLBACK_ALERT_CHARS),
                 true,
                 answered,
             )
             .await?;
-        } else {
+        } else if group_only_count == 0 {
+            let detail = if dm_only_dm_sent == 0 {
+                format!("DM + group: {total}")
+            } else {
+                format!("DM + group: {group_count}, DM only: {dm_only_dm_sent}")
+            };
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "reminder_sent",
+                Some(&caller_id),
+                None,
+                None,
+                Some(detail),
+            )
+            .await;
             answer_callback(
                 ctx,
                 &cq.id,
-                &format!("Reminder sent to {dm_sent} member(s)."),
+                &format!("🔔 Reminded {total} member(s) (group + DM)."),
+                false,
+                answered,
+            )
+            .await?;
+        } else if dm_sent == 0 {
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "reminder_sent",
+                Some(&caller_id),
+                None,
+                None,
+                Some(format!("group only: {group_count}")),
+            )
+            .await;
+            let alert = truncate_label(
+                &format!(
+                    "🔔 Posted in group for {group_count} member(s). ⚠️ Not in Bot DM yet — share invite link if outside group."
+                ),
+                MAX_CALLBACK_ALERT_CHARS,
+            );
+            answer_callback(ctx, &cq.id, &alert, true, answered).await?;
+        } else {
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "reminder_sent",
+                Some(&caller_id),
+                None,
+                None,
+                Some(format!("{dm_sent} DM, {group_only_count} group only")),
+            )
+            .await;
+            let alert = truncate_label(
+                &format!(
+                    "🔔 Reminded {total}: {dm_sent} via DM + group, {group_only_count} in group only (⚠️ not in DM)."
+                ),
+                MAX_CALLBACK_ALERT_CHARS,
+            );
+            answer_callback(ctx, &cq.id, &alert, true, answered).await?;
+        }
+    } else {
+        let mut dm_sent = 0usize;
+        let mut unregistered_names: Vec<&str> = Vec::new();
+        for rm in &reminder_members {
+            let mut delivered = false;
+            if users_by_id.get(rm.user_id).is_some_and(|u| u.dm_enabled) {
+                let dm_text = format_reminder_text(
+                    &plan_record.plan.name,
+                    cycle_key,
+                    ReminderTone::Gentle,
+                    std::slice::from_ref(rm),
+                    &plan_record.paynow_proxy_mask,
+                );
+                match ctx
+                    .api
+                    .send_message(SendMessageRequest {
+                        chat_id: Some(rm.user_id.to_owned()),
+                        text: dm_text,
+                        parse_mode: Some("HTML"),
+                        reply_to_message_id: None,
+                        reply_markup: Some(ReplyMarkup::InlineKeyboard(kb.clone())),
+                        ephemeral: None,
+                        link_preview_options: Some(LinkPreviewOptions::disabled()),
+                    })
+                    .await
+                {
+                    Ok(_) => delivered = true,
+                    Err(err) if err.is_forbidden() => {
+                        let _ = ctx
+                            .repo
+                            .set_user_dm_enabled(rm.user_id, false, ctx.now_iso)
+                            .await;
+                    }
+                    Err(_) => {}
+                }
+            }
+            if delivered {
+                dm_sent += 1;
+            } else {
+                unregistered_names.push(rm.display_name);
+            }
+        }
+
+        if dm_sent == 0 {
+            let names = format_short_name_list(&unregistered_names);
+            let alert = truncate_label(
+                &format!(
+                    "⚠️ Couldn't DM {names} — not registered with @CenvyBot yet. Share the invite link first."
+                ),
+                MAX_CALLBACK_ALERT_CHARS,
+            );
+            answer_callback(ctx, &cq.id, &alert, true, answered).await?;
+        } else if !unregistered_names.is_empty() {
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "reminder_sent",
+                Some(&caller_id),
+                None,
+                None,
+                Some(format!(
+                    "DM: {dm_sent}, not registered: {}",
+                    unregistered_names.len()
+                )),
+            )
+            .await;
+            let names = format_short_name_list(&unregistered_names);
+            let alert = truncate_label(
+                &format!(
+                    "🔔 Sent DM to {dm_sent} member(s). ⚠️ {names} not registered with @CenvyBot yet."
+                ),
+                MAX_CALLBACK_ALERT_CHARS,
+            );
+            answer_callback(ctx, &cq.id, &alert, true, answered).await?;
+        } else {
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "reminder_sent",
+                Some(&caller_id),
+                None,
+                None,
+                Some(format!("DM: {dm_sent}")),
+            )
+            .await;
+            answer_callback(
+                ctx,
+                &cq.id,
+                &format!("🔔 Sent DM reminder to {dm_sent} member(s)."),
                 false,
                 answered,
             )
@@ -2814,6 +3318,49 @@ async fn handle_remind_now_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerat
     }
 
     Ok(())
+}
+
+async fn is_user_in_group_chat<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    chat_id: &str,
+    user_id: &str,
+) -> bool {
+    let Ok(uid) = user_id.parse::<i64>() else {
+        return false;
+    };
+    match ctx
+        .api
+        .raw_call(
+            "getChatMember",
+            &serde_json::json!({
+                "chat_id": chat_id,
+                "user_id": uid,
+            }),
+        )
+        .await
+    {
+        Ok(val) => match val.get("status").and_then(serde_json::Value::as_str) {
+            Some("left" | "kicked") => false,
+            Some("creator" | "administrator" | "member" | "restricted") | None => true,
+            Some(_) => true,
+        },
+        Err(err) if err.status_code == 400 => false,
+        Err(_) => true,
+    }
+}
+
+fn format_short_name_list(names: &[&str]) -> String {
+    match names {
+        [] => "member".to_string(),
+        [a] => truncate_label(a, 24),
+        [a, b] => format!("{}, {}", truncate_label(a, 20), truncate_label(b, 20)),
+        [a, b, rest @ ..] => format!(
+            "{}, {} +{} more",
+            truncate_label(a, 18),
+            truncate_label(b, 18),
+            rest.len()
+        ),
+    }
 }
 
 pub(crate) fn host_confirm_keyboard(claim_id: &str, plan_id: &str) -> InlineKeyboardMarkup {

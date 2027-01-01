@@ -2262,3 +2262,84 @@ async fn member_nickname_set_clear_list_and_forget_user_wipes_nickname() {
     assert_eq!(raw_nick.get_str(0).expect("status"), "removed");
     assert_eq!(raw_nick.get_opt_str(1).expect("nickname"), None);
 }
+
+#[tokio::test]
+async fn record_activity_enforces_100_row_rolling_cutoff_per_plan_without_affecting_other_plans() {
+    let repo = setup_repo().await;
+
+    // Seed 3 events on plan B to verify plan A pruning never touches plan B.
+    for i in 1..=3 {
+        repo.record_activity(&storage::ActivityLogInput {
+            id: format!("act-b-{i}"),
+            plan_id: "pln_b".to_owned(),
+            event_type: "plan_edited".to_owned(),
+            actor_user_id: Some("host_b".to_owned()),
+            target_user_id: None,
+            amount_cents: None,
+            detail: Some(format!("Field {i}")),
+            created_at: format!("2027-01-01T00:00:{i:02}Z"),
+        })
+        .await
+        .expect("record plan b activity");
+    }
+
+    // Insert 105 events on plan A; rolling cut-off must retain strictly the latest 100.
+    for i in 1..=105usize {
+        let mins = i / 60;
+        let secs = i % 60;
+        repo.record_activity(&storage::ActivityLogInput {
+            id: format!("act-a-{i:03}"),
+            plan_id: "pln_a".to_owned(),
+            event_type: "plan_edited".to_owned(),
+            actor_user_id: Some("host_a".to_owned()),
+            target_user_id: Some("member_a".to_owned()),
+            amount_cents: Some(i as i64 * 100),
+            detail: Some(format!("Step {i}")),
+            created_at: format!("2027-01-01T01:{mins:02}:{secs:02}Z"),
+        })
+        .await
+        .expect("record plan a activity");
+    }
+
+    // Requesting > 100 clamps to MAX_ACTIVITY_LOGS_PER_PLAN (100), ordered newest-first.
+    let plan_a_rows = repo
+        .list_recent_activity("pln_a", 250)
+        .await
+        .expect("list plan a");
+    assert_eq!(plan_a_rows.len(), storage::MAX_ACTIVITY_LOGS_PER_PLAN);
+    assert_eq!(plan_a_rows[0].id, "act-a-105");
+    assert_eq!(plan_a_rows[0].amount_cents, Some(10_500));
+    assert_eq!(plan_a_rows[0].detail.as_deref(), Some("Step 105"));
+    assert_eq!(plan_a_rows[99].id, "act-a-006");
+
+    // Verify raw DB count for plan A is strictly 100 (rows 1..=5 pruned).
+    let raw_count = repo
+        .executor()
+        .query_one(
+            "SELECT COUNT(*) FROM activity_logs WHERE plan_id = ?",
+            &[SqlValue::Text("pln_a".into())],
+        )
+        .await
+        .expect("count raw")
+        .expect("row")
+        .get_i64(0)
+        .expect("i64");
+    assert_eq!(raw_count, 100);
+
+    // Requesting 0 clamps to 1.
+    let single = repo
+        .list_recent_activity("pln_a", 0)
+        .await
+        .expect("clamp 0 -> 1");
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].id, "act-a-105");
+
+    // Plan B rows remain completely untouched.
+    let plan_b_rows = repo
+        .list_recent_activity("pln_b", 15)
+        .await
+        .expect("list plan b");
+    assert_eq!(plan_b_rows.len(), 3);
+    assert_eq!(plan_b_rows[0].id, "act-b-3");
+    assert_eq!(plan_b_rows[2].id, "act-b-1");
+}

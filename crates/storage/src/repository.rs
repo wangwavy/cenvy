@@ -27,6 +27,35 @@ const SELECT_CLAIM_COLUMNS: &str =
     status, reviewed_by, created_at, reviewed_at
 FROM payment_claims";
 
+/// Maximum number of rolling activity log rows retained per plan.
+pub const MAX_ACTIVITY_LOGS_PER_PLAN: usize = 100;
+
+/// Input payload for recording a single bounded plan activity log event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityLogInput {
+    pub id: String,
+    pub plan_id: String,
+    pub event_type: String,
+    pub actor_user_id: Option<String>,
+    pub target_user_id: Option<String>,
+    pub amount_cents: Option<i64>,
+    pub detail: Option<String>,
+    pub created_at: String,
+}
+
+/// Stored plan activity log event returned by [`CenvyRepository::list_recent_activity`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityLogRecord {
+    pub id: String,
+    pub plan_id: String,
+    pub event_type: String,
+    pub actor_user_id: Option<String>,
+    pub target_user_id: Option<String>,
+    pub amount_cents: Option<i64>,
+    pub detail: Option<String>,
+    pub created_at: String,
+}
+
 /// Stored Telegram user profile and DM opt-in state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserRecord {
@@ -1732,6 +1761,66 @@ impl<E: SqlExecutor> CenvyRepository<E> {
             .await
     }
 
+    /// Atomically inserts a plan activity log event and prunes older rows for that plan
+    /// beyond [`MAX_ACTIVITY_LOGS_PER_PLAN`].
+    pub async fn record_activity(&self, input: &ActivityLogInput) -> Result<(), StorageError> {
+        let insert_stmt = SqlStatement::new(
+            "INSERT INTO activity_logs (
+                id, plan_id, event_type, actor_user_id, target_user_id, amount_cents, detail, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                SqlValue::Text(input.id.clone()),
+                SqlValue::Text(input.plan_id.clone()),
+                SqlValue::Text(input.event_type.clone()),
+                opt_str_value(input.actor_user_id.as_deref()),
+                opt_str_value(input.target_user_id.as_deref()),
+                input.amount_cents.map_or(SqlValue::Null, SqlValue::Int),
+                opt_str_value(input.detail.as_deref()),
+                SqlValue::Text(input.created_at.clone()),
+            ],
+        );
+        let prune_stmt = SqlStatement::new(
+            "DELETE FROM activity_logs
+             WHERE plan_id = ?
+               AND id NOT IN (
+                   SELECT id FROM activity_logs
+                   WHERE plan_id = ?
+                   ORDER BY created_at DESC, rowid DESC
+                   LIMIT 100
+               )",
+            vec![
+                SqlValue::Text(input.plan_id.clone()),
+                SqlValue::Text(input.plan_id.clone()),
+            ],
+        );
+        self.exec.batch(&[insert_stmt, prune_stmt]).await?;
+        Ok(())
+    }
+
+    /// Lists the most recent activity log rows for a plan (newest first), with `limit` clamped
+    /// to `1..=MAX_ACTIVITY_LOGS_PER_PLAN`.
+    pub async fn list_recent_activity(
+        &self,
+        plan_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ActivityLogRecord>, StorageError> {
+        let clamped = i64::try_from(limit.clamp(1, MAX_ACTIVITY_LOGS_PER_PLAN))
+            .unwrap_or(MAX_ACTIVITY_LOGS_PER_PLAN as i64);
+        let rows = self
+            .exec
+            .query_all(
+                "SELECT id, plan_id, event_type, actor_user_id, target_user_id, amount_cents, detail, created_at
+                 FROM activity_logs
+                 WHERE plan_id = ?
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?",
+                &[SqlValue::Text(plan_id.to_owned()), SqlValue::Int(clamped)],
+            )
+            .await?;
+
+        rows.iter().map(parse_activity_log_row).collect()
+    }
+
     /// Exports all ledger entries for a chat using only masked PayNow proxies (never encrypted or plaintext).
     pub async fn export_chat_ledger(
         &self,
@@ -2016,6 +2105,19 @@ fn parse_setup_session_row(row: &SqlRow) -> Result<SetupSessionRecord, StorageEr
         flow: row.get_str(1)?.to_owned(),
         state_json: row.get_str(2)?.to_owned(),
         expires_at: row.get_str(3)?.to_owned(),
+    })
+}
+
+fn parse_activity_log_row(row: &SqlRow) -> Result<ActivityLogRecord, StorageError> {
+    Ok(ActivityLogRecord {
+        id: row.get_str(0)?.to_owned(),
+        plan_id: row.get_str(1)?.to_owned(),
+        event_type: row.get_str(2)?.to_owned(),
+        actor_user_id: row.get_opt_str(3)?.map(str::to_owned),
+        target_user_id: row.get_opt_str(4)?.map(str::to_owned),
+        amount_cents: row.get_opt_i64(5)?,
+        detail: row.get_opt_str(6)?.map(str::to_owned),
+        created_at: row.get_str(7)?.to_owned(),
     })
 }
 

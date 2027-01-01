@@ -11,7 +11,8 @@ use telegram_bot::{
     SendPhotoFileIdRequest, SharedUser, TelegramApiError, TelegramMessage, TelegramMessageEntity,
     TelegramUpdate, UsersShared, VisionError, build_paynow_reference, decode_callback,
     encode_callback, escape_html, format_billing_card, format_reminder_text, format_sgd,
-    format_status_text, parse_sgd_to_cents, percent_encode_url_component, telegram_share_url,
+    format_sgt_timestamp_from_iso, format_status_text, parse_sgd_to_cents,
+    percent_encode_url_component, telegram_share_url,
 };
 
 #[test]
@@ -278,11 +279,13 @@ fn format_reminder_text_varies_by_tone_and_escapes_html_with_mentions() {
         ReminderMember {
             user_id: "1001",
             display_name: "Alice <Bob>",
+            username: None,
             amount_owed_cents: 525,
         },
         ReminderMember {
             user_id: "1002",
             display_name: r#"Charlie & "Co""#,
+            username: None,
             amount_owed_cents: 1050,
         },
     ];
@@ -817,4 +820,65 @@ fn paynow_reference_embeds_plan_month_and_payer_within_25_ascii_bytes() {
     let host_preview = build_paynow_reference("Netflix 4K", jan, None);
     assert_valid_ref(&host_preview);
     assert_eq!(host_preview, "Netflix4K-Jan05");
+}
+
+#[test]
+fn format_sgt_timestamp_from_iso_handles_utc_midnight_month_end_leap_day_and_fallbacks() {
+    // UTC midnight rollover: 16:33Z + 8h = next day 00:33 SGT
+    assert_eq!(
+        format_sgt_timestamp_from_iso("2027-01-01T16:33:00Z"),
+        "2 Jan 00:33"
+    );
+    // Month-end rollover (non-leap Feb -> Mar)
+    assert_eq!(
+        format_sgt_timestamp_from_iso("2026-02-28T20:15:00Z"),
+        "1 Mar 04:15"
+    );
+    // Leap-year rollover (2028-02-28 20:00Z -> 29 Feb 04:00 SGT)
+    assert_eq!(
+        format_sgt_timestamp_from_iso("2028-02-28T20:00:00Z"),
+        "29 Feb 04:00"
+    );
+    // Year-end rollover (31 Dec 16:00Z -> 1 Jan 00:00 SGT)
+    assert_eq!(
+        format_sgt_timestamp_from_iso("2026-12-31T16:00:00Z"),
+        "1 Jan 00:00"
+    );
+    // Same-day morning SGT & 16-char prefix without seconds
+    assert_eq!(
+        format_sgt_timestamp_from_iso("2026-04-01T01:05:00Z"),
+        "1 Apr 09:05"
+    );
+    assert_eq!(
+        format_sgt_timestamp_from_iso("2026-04-01T01:05"),
+        "1 Apr 09:05"
+    );
+    // Malformed / short / non-ASCII inputs fall back cleanly with zero panics
+    assert_eq!(format_sgt_timestamp_from_iso("bad"), "bad");
+    assert_eq!(
+        format_sgt_timestamp_from_iso("2026-13-40T99:99:00Z"),
+        "2026-13-40T99:99"
+    );
+    assert_eq!(format_sgt_timestamp_from_iso("🎵🎵🎵🎵🎵🎵"), "🎵🎵🎵🎵");
+    assert_eq!(format_sgt_timestamp_from_iso("a🎵🎵🎵🎵🎵"), "a🎵🎵🎵🎵🎵");
+
+    // Reminder formatting also renders clickable @username link when username is present
+    let with_user = [ReminderMember {
+        user_id: "1001",
+        display_name: "Matty",
+        username: Some("matthew_sg"),
+        amount_owed_cents: 450,
+    }];
+    let reminder = format_reminder_text(
+        "Spotify",
+        "Jan 2027",
+        ReminderTone::Gentle,
+        &with_user,
+        "+65 **** 4567",
+    );
+    assert!(
+        reminder.contains(r#"<a href="https://t.me/matthew_sg">Matty</a>"#),
+        "{reminder}"
+    );
+    assert!(reminder.contains("<code>Jan 2027</code>"), "{reminder}");
 }

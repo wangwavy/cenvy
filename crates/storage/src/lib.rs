@@ -13,8 +13,9 @@ pub use error::StorageError;
 pub use executor::{SqlExecutor, SqlRow, SqlStatement, SqlValue};
 pub use migrations::{INITIAL_MIGRATION_SQL, INITIAL_MIGRATION_STATEMENTS, run_migrations};
 pub use repository::{
-    BillingCycleRecord, CenvyRepository, ChatLedgerExport, CreatePlanInput, ExportedLedgerRow,
-    ForgetResult, OutboxMessageRecord, OutboxOutcome, PlanPatch, PlanRecord, RecordCycleInput,
+    ActivityLogInput, ActivityLogRecord, BillingCycleRecord, CenvyRepository, ChatLedgerExport,
+    CreatePlanInput, ExportedLedgerRow, ForgetResult, MAX_ACTIVITY_LOGS_PER_PLAN,
+    OutboxMessageRecord, OutboxOutcome, PlanPatch, PlanRecord, RecordCycleInput,
     SetupSessionRecord, UserRecord,
 };
 #[cfg(feature = "sqlite")]

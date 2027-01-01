@@ -1567,3 +1567,53 @@ async fn dm_first_reminders_send_member_dm_only_and_never_ping_host_dm_with_paye
         "only Alice (unpaid member) should receive reminder DM; host DM must not receive payer card"
     );
 }
+
+#[tokio::test]
+async fn scheduled_reminders_use_member_nicknames_and_log_cycle_and_reminder_activity() {
+    let repo = setup_repo().await;
+    let api = MockRawApi::new();
+    let ids = SeqIdGen::new();
+
+    seed_plan_with_members(&repo, "pln-sched-nick", &[("2001", "Matthew Tan", true)]).await;
+    repo.set_member_nickname("pln-sched-nick", "2001", Some("Matty"), T_0900_SGT_ISO)
+        .await
+        .expect("set nickname");
+
+    // Bill on 2026-04-01 09:00 SGT.
+    let ctx_bill = make_ctx(&repo, &api, &ids, T_0900_SGT_UNIX, T_0900_SGT_ISO);
+    let stats_bill = run_scheduled_tick(&ctx_bill, ScheduledTickOptions::default())
+        .await
+        .expect("bill tick");
+    assert_eq!(stats_bill.cycles_created, 1);
+    api.take_calls();
+
+    // Day +3 (2026-04-04 09:00 SGT): reminder uses nickname `Matty` instead of `Matthew Tan`.
+    let ctx_rem = make_ctx(&repo, &api, &ids, T_DAY3_0900_UNIX, T_DAY3_0900_ISO);
+    let stats_rem = run_scheduled_tick(&ctx_rem, ScheduledTickOptions::default())
+        .await
+        .expect("reminder tick");
+    assert_eq!(stats_rem.reminders_enqueued, 1);
+    let calls = api.take_calls();
+    assert_eq!(calls.len(), 2, "group reminder + DM reminder");
+    for (_, payload) in &calls {
+        let text = payload.get("text").and_then(|v| v.as_str()).expect("text");
+        assert!(
+            text.contains("Matty"),
+            "expected nickname in reminder: {text}"
+        );
+        assert!(
+            !text.contains("Matthew Tan"),
+            "raw display_name leaked over nickname: {text}"
+        );
+    }
+
+    let activity = repo
+        .list_recent_activity("pln-sched-nick", 10)
+        .await
+        .expect("list activity");
+    assert_eq!(activity.len(), 2);
+    assert_eq!(activity[0].event_type, "reminder_sent");
+    assert_eq!(activity[0].detail.as_deref(), Some("auto · DM + group: 1"));
+    assert_eq!(activity[1].event_type, "cycle_billed");
+    assert_eq!(activity[1].detail.as_deref(), Some("2026-04"));
+}

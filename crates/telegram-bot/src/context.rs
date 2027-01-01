@@ -3,7 +3,7 @@ use std::fmt;
 
 use ledger_core::{CivilDate, LedgerError, format_utc_rfc3339, sgt_date_and_hour_from_unix_secs};
 use paynow_qr::PayNowError;
-use storage::{CenvyRepository, SqlExecutor, StorageError};
+use storage::{ActivityLogInput, CenvyRepository, SqlExecutor, StorageError};
 
 use crate::telegram_api::{TelegramApi, TelegramApiError};
 
@@ -49,6 +49,34 @@ impl<E: SqlExecutor, A: TelegramApi, I: IdGenerator> BotContext<'_, E, A, I> {
     pub fn iso_plus_secs(&self, delta_secs: i64) -> String {
         format_utc_rfc3339(self.now_unix_secs.saturating_add(delta_secs))
     }
+}
+
+/// Best-effort bounded activity logger for plan lifecycle events.
+///
+/// PDPA hygiene: never pass raw display names, usernames, or PayNow proxies in `detail` —
+/// store only Telegram user IDs in `actor_user_id`/`target_user_id` and non-PII labels in `detail`.
+pub(crate) async fn log_plan_activity<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    plan_id: &str,
+    event_type: &str,
+    actor_user_id: Option<&str>,
+    target_user_id: Option<&str>,
+    amount_cents: Option<i64>,
+    detail: Option<String>,
+) {
+    let _ = ctx
+        .repo
+        .record_activity(&ActivityLogInput {
+            id: ctx.ids.next_id("act"),
+            plan_id: plan_id.to_owned(),
+            event_type: event_type.to_owned(),
+            actor_user_id: actor_user_id.map(str::to_owned),
+            target_user_id: target_user_id.map(str::to_owned),
+            amount_cents,
+            detail,
+            created_at: ctx.now_iso.to_owned(),
+        })
+        .await;
 }
 
 /// Unified error type returned by bot handlers.

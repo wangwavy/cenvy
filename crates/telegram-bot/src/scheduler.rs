@@ -8,7 +8,7 @@ use ledger_core::{
 use storage::{OutboxOutcome, PlanPatch, RecordCycleInput, SqlExecutor, UserRecord};
 
 use crate::callbacks::CallbackAction;
-use crate::context::{BotContext, BotError, IdGenerator};
+use crate::context::{BotContext, BotError, IdGenerator, log_plan_activity};
 use crate::formatting::{
     MemberBalanceDisplay, ReminderMember, escape_html, format_billing_card, format_reminder_text,
     format_sgd,
@@ -164,6 +164,17 @@ async fn enqueue_due_cycles<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
             continue;
         }
         stats.cycles_created += 1;
+
+        log_plan_activity(
+            ctx,
+            &plan_rec.plan.id,
+            "cycle_billed",
+            None,
+            None,
+            i64::try_from(plan_rec.plan.total_cents).ok(),
+            Some(cycle_key.clone()),
+        )
+        .await;
 
         let entries = ctx.repo.list_ledger_entries(&plan_rec.plan.id).await?;
         let balances = compute_member_balances(&entries)?;
@@ -358,6 +369,10 @@ async fn enqueue_due_reminders<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
             .map(|action| action.member_user_id.clone())
             .collect();
         populate_user_cache(ctx, user_cache, &action_user_ids).await?;
+        let nicknames = ctx
+            .repo
+            .list_plan_member_nicknames(&plan_rec.plan.id)
+            .await?;
 
         let mut member_users: Vec<Option<UserRecord>> = Vec::with_capacity(actions.len());
         let mut display_names: Vec<String> = Vec::with_capacity(actions.len());
@@ -366,9 +381,10 @@ async fn enqueue_due_reminders<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 .get(&action.member_user_id)
                 .cloned()
                 .unwrap_or(None);
-            let display_name = user
-                .as_ref()
-                .map(|u| u.display_name.clone())
+            let display_name = nicknames
+                .get(&action.member_user_id)
+                .cloned()
+                .or_else(|| user.as_ref().map(|u| u.display_name.clone()))
                 .unwrap_or_else(|| format!("User {}", action.member_user_id));
             display_names.push(display_name);
             member_users.push(user);
@@ -376,10 +392,11 @@ async fn enqueue_due_reminders<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
 
         let reminder_members: Vec<ReminderMember<'_>> = actions
             .iter()
-            .zip(display_names.iter())
-            .map(|(action, name)| ReminderMember {
+            .zip(display_names.iter().zip(member_users.iter()))
+            .map(|(action, (name, user))| ReminderMember {
                 user_id: &action.member_user_id,
                 display_name: name,
+                username: user.as_ref().and_then(|u| u.username.as_deref()),
                 amount_owed_cents: action.amount_owed_cents,
             })
             .collect();
@@ -418,6 +435,7 @@ async fn enqueue_due_reminders<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 .await?;
         }
 
+        let mut dm_enqueued = 0usize;
         let mut sent_log_entries: Vec<(&str, &str, &str, u16, &str)> =
             Vec::with_capacity(actions.len());
         for (action, (user, rm)) in actions
@@ -449,6 +467,7 @@ async fn enqueue_due_reminders<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                         ctx.now_iso,
                     )
                     .await?;
+                dm_enqueued += 1;
             }
 
             sent_log_entries.push((
@@ -464,6 +483,31 @@ async fn enqueue_due_reminders<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
             .record_reminders_sent_batch(&sent_log_entries)
             .await?;
         stats.reminders_enqueued += sent_log_entries.len();
+
+        if is_group_plan || dm_enqueued > 0 {
+            let detail = if is_group_plan {
+                let group_only = actions.len().saturating_sub(dm_enqueued);
+                if group_only == 0 {
+                    format!("auto · DM + group: {}", actions.len())
+                } else if dm_enqueued == 0 {
+                    format!("auto · group only: {}", actions.len())
+                } else {
+                    format!("auto · {dm_enqueued} DM, {group_only} group only")
+                }
+            } else {
+                format!("auto · DM: {dm_enqueued}")
+            };
+            log_plan_activity(
+                ctx,
+                &plan_rec.plan.id,
+                "reminder_sent",
+                None,
+                None,
+                None,
+                Some(detail),
+            )
+            .await;
+        }
     }
 
     Ok(())

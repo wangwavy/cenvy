@@ -8238,7 +8238,7 @@ async fn skip_next_bill_advances_date_without_billing_and_enforces_guards() {
             .flatten()
             .map(|b| b.text.as_str())
             .collect();
-        assert!(labels.contains(&"⏭ Skip Next Bill"), "labels: {labels:?}");
+        assert!(labels.contains(&"⏭ Skip Bill"), "labels: {labels:?}");
         assert!(!labels.contains(&"⏮ Rewind Bill"), "labels: {labels:?}");
     }
 
@@ -8417,10 +8417,12 @@ async fn skip_next_bill_advances_date_without_billing_and_enforces_guards() {
         assert!(last_edit.text.contains("<b>Manage Plan</b>"));
         assert!(last_edit.text.contains("3 May 2026"));
         let kb = last_edit.reply_markup.as_ref().expect("kb");
-        assert_eq!(kb.inline_keyboard[0][0].text, "⏭ Skip Bill");
-        assert_eq!(kb.inline_keyboard[0][1].text, "⏮ Rewind Bill");
-        assert_eq!(kb.inline_keyboard[1][0].text, "🔔 Remind");
-        assert_eq!(kb.inline_keyboard[1][1].text, "📜 Activity");
+        assert_eq!(kb.inline_keyboard[0][0].text, "✏️ Edit Details");
+        assert_eq!(kb.inline_keyboard[0][1].text, "🔔 Remind");
+        assert_eq!(kb.inline_keyboard[2][0].text, "⏭ Skip Bill");
+        assert_eq!(kb.inline_keyboard[2][1].text, "⏮ Rewind Bill");
+        assert_eq!(kb.inline_keyboard[3][0].text, "📜 Activity");
+        assert_eq!(kb.inline_keyboard[3][1].text, "⏸ Pause");
     }
 
     // 5. Rewind steps next_bill_date back to 3 Apr 2026 (earliest) and hides `⏮ Rewind Bill` again!
@@ -9260,4 +9262,245 @@ async fn hybrid_location_label_distinguishes_dm_only_group_and_group_plus_dm() {
     }
 
     let _ = (dm_member, grp_member);
+}
+
+#[tokio::test]
+async fn manage_edit_details_and_member_menus_follow_frequency_first_grouping() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let host = user(8501, "Host", Some("host8501"));
+    let member = user(8502, "Jason", Some("jason8502"));
+    repo.upsert_user(
+        "8501",
+        "Host",
+        Some("host8501"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("seed host");
+    repo.upsert_user(
+        "8502",
+        "Jason",
+        Some("jason8502"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("seed jason");
+
+    let proxy = PayNowProxy::parse("+6591234567").expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-menus".to_string(),
+        chat_id: "8501".to_string(),
+        chat_title: None,
+        name: "Spotify Family".to_string(),
+        host_user_id: "8501".to_string(),
+        proxy,
+        total_cents: 1800,
+        cadence: Cadence::Monthly,
+        anchor_day: 3,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        split_seats: Some(3),
+        reminder_days: vec![3, 7, 14],
+        next_bill_date: CivilDate::new(2026, 4, 3).expect("earliest"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create plan");
+    repo.upsert_plan_member("pln-menus", "8501", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("host member");
+    repo.upsert_plan_member("pln-menus", "8502", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("jason member");
+    repo.append_ledger_entry(&LedgerEntry {
+        id: "led-menu-1".to_string(),
+        plan_id: "pln-menus".to_string(),
+        cycle_id: None,
+        member_user_id: "8502".to_string(),
+        kind: LedgerEntryKind::Debit,
+        amount_cents: 600,
+        note: None,
+        actor_user_id: "8501".to_string(),
+        created_at: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("debit jason");
+
+    let row_labels = |kb: &telegram_bot::InlineKeyboardMarkup| -> Vec<Vec<String>> {
+        kb.inline_keyboard
+            .iter()
+            .map(|r| r.iter().map(|b| b.text.clone()).collect())
+            .collect()
+    };
+
+    // 1. ⚙️ Manage Hub (Active, earliest bill date): frequency-first 5 rows, Rewind omitted.
+    handle_callback_query(
+        &callback_query(
+            "cb-m-1",
+            host.clone(),
+            host.id,
+            70,
+            &CallbackAction::Edit {
+                plan_id: "pln-menus".to_string(),
+                field: "menu".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("manage earliest");
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        let kb = edits
+            .last()
+            .expect("edit")
+            .reply_markup
+            .as_ref()
+            .expect("kb");
+        assert_eq!(
+            row_labels(kb),
+            vec![
+                vec!["✏️ Edit Details", "🔔 Remind"],
+                vec!["📋 Copy Invite", "📤 Share"],
+                vec!["⏭ Skip Bill"],
+                vec!["📜 Activity", "⏸ Pause"],
+                vec!["🗄 Archive", "⬅️ Back"],
+            ]
+        );
+    }
+
+    // 2. ⚙️ Manage Hub (Active, skipped ahead): Row 3 gains `⏮ Rewind Bill`, Row 1 stays `✏️ Edit Details` + `🔔 Remind`!
+    repo.update_plan(
+        "pln-menus",
+        &PlanPatch {
+            next_bill_date: Some(CivilDate::new(2026, 5, 3).expect("may 3")),
+            ..PlanPatch::default()
+        },
+        NOW_ISO,
+    )
+    .await
+    .expect("advance date");
+    handle_callback_query(
+        &callback_query(
+            "cb-m-2",
+            host.clone(),
+            host.id,
+            70,
+            &CallbackAction::Edit {
+                plan_id: "pln-menus".to_string(),
+                field: "menu".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("manage rewoundable");
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        let kb = edits
+            .last()
+            .expect("edit")
+            .reply_markup
+            .as_ref()
+            .expect("kb");
+        assert_eq!(
+            row_labels(kb),
+            vec![
+                vec!["✏️ Edit Details", "🔔 Remind"],
+                vec!["📋 Copy Invite", "📤 Share"],
+                vec!["⏭ Skip Bill", "⏮ Rewind Bill"],
+                vec!["📜 Activity", "⏸ Pause"],
+                vec!["🗄 Archive", "⬅️ Back"],
+            ]
+        );
+    }
+
+    // 3. ✏️ Edit Details sub-menu: logically grouped 5 rows.
+    handle_callback_query(
+        &callback_query(
+            "cb-m-3",
+            host.clone(),
+            host.id,
+            70,
+            &CallbackAction::Edit {
+                plan_id: "pln-menus".to_string(),
+                field: "fields".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("edit details");
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        let kb = edits
+            .last()
+            .expect("edit")
+            .reply_markup
+            .as_ref()
+            .expect("kb");
+        assert_eq!(
+            row_labels(kb),
+            vec![
+                vec!["✏️ Name", "💰 Price"],
+                vec!["📅 Bill Day", "🔁 Cadence"],
+                vec!["🎯 Split Seats", "👤 Host Split"],
+                vec!["⚖️ Odd Cents", "🔔 Reminders"],
+                vec!["💳 PayNow", "⬅️ Manage"],
+            ]
+        );
+    }
+
+    // 4. 👥 Members -> Single Member View: logically grouped 4 rows.
+    handle_callback_query(
+        &callback_query(
+            "cb-m-4",
+            host.clone(),
+            host.id,
+            70,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-menus".to_string(),
+                action: "v".to_string(),
+                user_id: "8502".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("member view");
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        let kb = edits
+            .last()
+            .expect("edit")
+            .reply_markup
+            .as_ref()
+            .expect("kb");
+        assert_eq!(
+            row_labels(kb),
+            vec![
+                vec!["✅ Mark Paid (S$6.00)", "➕ Charge (S$6.00)"],
+                vec!["💳 Credit", "➕ Custom Charge"],
+                vec!["🏷 Nickname", "⏸ Pause"],
+                vec!["❌ Remove", "⬅️ Members"],
+            ]
+        );
+    }
+
+    let _ = member;
 }

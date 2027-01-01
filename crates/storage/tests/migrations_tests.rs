@@ -40,6 +40,7 @@ async fn run_migrations_is_idempotent_and_creates_all_tables_and_indexes() {
         "reminder_logs",
         "outbox_messages",
         "setup_sessions",
+        "activity_logs",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -70,6 +71,7 @@ async fn run_migrations_is_idempotent_and_creates_all_tables_and_indexes() {
         "idx_plan_members_user",
         "idx_billing_cycles_plan_idx",
         "idx_setup_sessions_expires",
+        "idx_activity_logs_plan_time",
     ] {
         assert!(
             indexes.contains(expected_idx),
@@ -428,4 +430,60 @@ async fn migrations_upgrade_legacy_v1_plans_table_idempotently_and_preserve_rows
     assert_eq!(record.plan.cycle_count, 2);
     assert_eq!(record.chat_title, None);
     assert_eq!(record.plan.split_seats, None);
+}
+
+#[tokio::test]
+async fn migration_0004_creates_activity_logs_table_and_index_idempotently() {
+    let exec = SqliteExecutor::open_in_memory().expect("open in-memory sqlite");
+    let sql_0004 = include_str!("../migrations/0004_activity_logs.sql");
+    assert!(sql_0004.contains("CREATE TABLE IF NOT EXISTS activity_logs"));
+    assert!(sql_0004.contains("CREATE INDEX IF NOT EXISTS idx_activity_logs_plan_time"));
+
+    // Simulate an existing pre-0004 database (only v1 tables), then upgrade twice via run_migrations.
+    let initial_stmts: Vec<SqlStatement> = INITIAL_MIGRATION_STATEMENTS
+        .iter()
+        .map(|&sql| SqlStatement::new(sql, Vec::new()))
+        .collect();
+    exec.batch(&initial_stmts)
+        .await
+        .expect("seed v1 base schema");
+
+    run_migrations(&exec)
+        .await
+        .expect("first upgrade run should create activity_logs");
+    run_migrations(&exec)
+        .await
+        .expect("second upgrade run must be idempotent");
+
+    let cols = exec
+        .query_all("PRAGMA table_info(activity_logs)", &[])
+        .await
+        .expect("pragma table_info(activity_logs)");
+    let col_names: BTreeSet<String> = cols
+        .iter()
+        .map(|r| r.get_str(1).expect("col name").to_owned())
+        .collect();
+    let expected_cols: BTreeSet<String> = [
+        "id",
+        "plan_id",
+        "event_type",
+        "actor_user_id",
+        "target_user_id",
+        "amount_cents",
+        "detail",
+        "created_at",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(col_names, expected_cols);
+
+    let idx = exec
+        .query_one(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_activity_logs_plan_time'",
+            &[],
+        )
+        .await
+        .expect("query index");
+    assert!(idx.is_some(), "expected idx_activity_logs_plan_time index");
 }

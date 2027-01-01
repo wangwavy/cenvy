@@ -13,6 +13,55 @@ pub(crate) fn format_short_date(date: CivilDate) -> String {
     format!("{} {month} {}", date.day(), date.year())
 }
 
+/// Formats a [`CivilDate`] as a concise month + year label (e.g., `2027-01-03` -> `"Jan 2027"`).
+pub(crate) fn format_short_month_year(date: CivilDate) -> String {
+    let month = SHORT_MONTHS[usize::from(date.month().saturating_sub(1)).min(11)];
+    format!("{month} {}", date.year())
+}
+
+/// Parses an RFC-3339 UTC timestamp (`"YYYY-MM-DDTHH:MM:SSZ"` or `"YYYY-MM-DDTHH:MM"` prefix),
+/// converts to `Asia/Singapore` (UTC+8), and formats crisply as `"2 Jan 00:33"`.
+///
+/// Falls back safely to `iso.get(..16).unwrap_or(iso)` without panicking if unparseable.
+pub fn format_sgt_timestamp_from_iso(iso: &str) -> String {
+    let fallback = || iso.get(..16).unwrap_or(iso).to_owned();
+    let bytes = iso.as_bytes();
+    if bytes.len() < 16 || bytes[10] != b'T' || bytes[13] != b':' {
+        return fallback();
+    }
+    let (Some(date_str), Some(hour_str), Some(min_str)) =
+        (iso.get(..10), iso.get(11..13), iso.get(14..16))
+    else {
+        return fallback();
+    };
+    if !hour_str.bytes().all(|b| b.is_ascii_digit()) || !min_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return fallback();
+    }
+    let (Ok(date), Ok(utc_hour), Ok(utc_min)) = (
+        CivilDate::parse(date_str),
+        hour_str.parse::<u8>(),
+        min_str.parse::<u8>(),
+    ) else {
+        return fallback();
+    };
+    if utc_hour > 23 || utc_min > 59 {
+        return fallback();
+    }
+
+    let total_hour = u16::from(utc_hour) + 8;
+    let (sgt_date, sgt_hour) = if total_hour >= 24 {
+        match date.add_days(1) {
+            Ok(next) => (next, (total_hour - 24) as u8),
+            Err(_) => return fallback(),
+        }
+    } else {
+        (date, total_hour as u8)
+    };
+    let month = SHORT_MONTHS[usize::from(sgt_date.month().saturating_sub(1)).min(11)];
+    format!("{} {month} {:02}:{:02}", sgt_date.day(), sgt_hour, utc_min)
+}
+
 /// Member balance row rendered inside billing and status cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemberBalanceDisplay<'a> {
@@ -31,6 +80,7 @@ pub struct MemberBalanceDisplay<'a> {
 pub struct ReminderMember<'a> {
     pub user_id: &'a str,
     pub display_name: &'a str,
+    pub username: Option<&'a str>,
     pub amount_owed_cents: u64,
 }
 
@@ -313,7 +363,8 @@ pub fn format_reminder_text(
     }
 
     for member in members {
-        let mention = format_user_mention(member.user_id, member.display_name);
+        let mention =
+            format_user_mention_with_username(member.user_id, member.display_name, member.username);
         let _ = writeln!(
             out,
             "• {mention}: <b>{}</b>",

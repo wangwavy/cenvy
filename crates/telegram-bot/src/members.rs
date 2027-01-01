@@ -14,7 +14,7 @@ use crate::commands::{
     count_active_slots, format_balance_summary, invite_button_row, refresh_cycle_summary_card,
     send_private_reply, send_private_reply_for_callback,
 };
-use crate::context::{BotContext, BotError, IdGenerator};
+use crate::context::{BotContext, BotError, IdGenerator, log_plan_activity};
 use crate::formatting::{
     escape_html, format_sgd, format_sgd_abs, format_sgd_u64, format_user_mention,
     format_user_mention_with_username, parse_sgd_to_cents, truncate_label,
@@ -172,7 +172,8 @@ pub async fn handle_addmember_command<E: SqlExecutor, A: TelegramApi, I: IdGener
     };
 
     if extracted.had_explicit_target_input {
-        let reply_text = enroll_targets_and_format_summary(ctx, selected, extracted).await?;
+        let reply_text =
+            enroll_targets_and_format_summary(ctx, selected, &caller_id, extracted).await?;
         send_private_reply(
             ctx,
             chat_id,
@@ -374,6 +375,17 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
                 return Ok(());
             }
 
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "marked_paid",
+                Some(&caller_id),
+                Some(target_uid),
+                Some(bal),
+                None,
+            )
+            .await;
+
             let _ = refresh_cycle_summary_card(ctx, &plan_record).await;
 
             // Best-effort DM notification to member when dm_enabled (auto-disabling on 403).
@@ -449,6 +461,16 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
                 created_at: ctx.now_iso.to_owned(),
             };
             ctx.repo.append_ledger_entry(&entry).await?;
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "charged",
+                Some(&caller_id),
+                Some(target_uid),
+                Some(share_i64),
+                None,
+            )
+            .await;
             let _ = refresh_cycle_summary_card(ctx, &plan_record).await;
 
             if let Some((text, kb)) =
@@ -653,6 +675,16 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
             ctx.repo
                 .upsert_plan_member(plan_id, target_uid, MemberStatus::Paused, ctx.now_iso)
                 .await?;
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "member_paused",
+                Some(&caller_id),
+                Some(target_uid),
+                None,
+                None,
+            )
+            .await;
             let (text, kb) = render_members_list(ctx, &plan_record).await?;
             edit_or_send_private(
                 ctx,
@@ -687,6 +719,16 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
             ctx.repo
                 .upsert_plan_member(plan_id, target_uid, MemberStatus::Active, ctx.now_iso)
                 .await?;
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "member_resumed",
+                Some(&caller_id),
+                Some(target_uid),
+                None,
+                None,
+            )
+            .await;
             let (text, kb) = render_members_list(ctx, &plan_record).await?;
             edit_or_send_private(
                 ctx,
@@ -721,6 +763,16 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
             ctx.repo
                 .upsert_plan_member(plan_id, target_uid, MemberStatus::Removed, ctx.now_iso)
                 .await?;
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "member_removed",
+                Some(&caller_id),
+                Some(target_uid),
+                None,
+                None,
+            )
+            .await;
             let (text, kb) = render_members_list(ctx, &plan_record).await?;
             edit_or_send_private(
                 ctx,
@@ -806,6 +858,16 @@ pub async fn handle_leave_plan_callback<E: SqlExecutor, A: TelegramApi, I: IdGen
     ctx.repo
         .upsert_plan_member(plan_id, &caller_id, MemberStatus::Removed, ctx.now_iso)
         .await?;
+    log_plan_activity(
+        ctx,
+        plan_id,
+        "member_left",
+        Some(&caller_id),
+        Some(&caller_id),
+        None,
+        None,
+    )
+    .await;
 
     let entries = ctx.repo.list_ledger_entries(plan_id).await?;
     let balances = compute_member_balances(&entries)?;
@@ -961,6 +1023,16 @@ pub async fn handle_users_shared<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
                 ctx.now_iso,
             )
             .await?;
+        log_plan_activity(
+            ctx,
+            &plan_record.plan.id,
+            "member_added",
+            Some(&caller_id),
+            Some(&uid_str),
+            None,
+            None,
+        )
+        .await;
         added_names.push(display_name);
     }
 
@@ -1159,7 +1231,8 @@ async fn handle_add_member_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenera
     }
 
     ctx.repo.delete_setup_session(session_key).await?;
-    let summary = enroll_targets_and_format_summary(ctx, &plan_record, extracted).await?;
+    let summary =
+        enroll_targets_and_format_summary(ctx, &plan_record, &caller_id, extracted).await?;
     send_remove_keyboard_message(ctx, &chat_id_str, &summary, Some(msg.message_id), remove_kb)
         .await?;
     Ok(true)
@@ -1281,11 +1354,21 @@ async fn handle_member_credit_text_step<E: SqlExecutor, A: TelegramApi, I: IdGen
         kind: LedgerEntryKind::CreditPrepay,
         amount_cents: amount_i64,
         note: Some("Host credit/prepayment".to_string()),
-        actor_user_id: caller_id,
+        actor_user_id: caller_id.clone(),
         created_at: ctx.now_iso.to_owned(),
     };
     ctx.repo.append_ledger_entry(&entry).await?;
     ctx.repo.delete_setup_session(session_key).await?;
+    log_plan_activity(
+        ctx,
+        &plan_record.plan.id,
+        "credited",
+        Some(&caller_id),
+        Some(&session.target_user_id),
+        Some(amount_i64),
+        None,
+    )
+    .await;
 
     let _ = refresh_cycle_summary_card(ctx, &plan_record).await;
 
@@ -1439,11 +1522,21 @@ async fn handle_member_charge_text_step<E: SqlExecutor, A: TelegramApi, I: IdGen
         kind: LedgerEntryKind::Adjustment,
         amount_cents: amount_i64,
         note: Some("Charged by host".to_string()),
-        actor_user_id: caller_id,
+        actor_user_id: caller_id.clone(),
         created_at: ctx.now_iso.to_owned(),
     };
     ctx.repo.append_ledger_entry(&entry).await?;
     ctx.repo.delete_setup_session(session_key).await?;
+    log_plan_activity(
+        ctx,
+        &plan_record.plan.id,
+        "charged",
+        Some(&caller_id),
+        Some(&session.target_user_id),
+        Some(amount_i64),
+        None,
+    )
+    .await;
 
     let _ = refresh_cycle_summary_card(ctx, &plan_record).await;
 
@@ -1576,6 +1669,16 @@ async fn handle_member_nickname_text_step<E: SqlExecutor, A: TelegramApi, I: IdG
             .await?;
         ctx.repo.delete_setup_session(session_key).await?;
         if updated {
+            log_plan_activity(
+                ctx,
+                &plan_record.plan.id,
+                "nickname_set",
+                Some(&caller_id),
+                Some(&session.target_user_id),
+                None,
+                Some("cleared".to_string()),
+            )
+            .await;
             let _ = refresh_cycle_summary_card(ctx, &plan_record).await;
             send_private_reply(
                 ctx,
@@ -1631,6 +1734,16 @@ async fn handle_member_nickname_text_step<E: SqlExecutor, A: TelegramApi, I: IdG
         .await?;
     ctx.repo.delete_setup_session(session_key).await?;
     if updated {
+        log_plan_activity(
+            ctx,
+            &plan_record.plan.id,
+            "nickname_set",
+            Some(&caller_id),
+            Some(&session.target_user_id),
+            None,
+            Some("set".to_string()),
+        )
+        .await;
         let _ = refresh_cycle_summary_card(ctx, &plan_record).await;
         send_private_reply(
             ctx,
@@ -2187,6 +2300,7 @@ async fn extract_targets_from_message<E: SqlExecutor, A: TelegramApi, I: IdGener
 async fn enroll_targets_and_format_summary<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     plan_record: &PlanRecord,
+    actor_user_id: &str,
     extracted: ExtractedTargets,
 ) -> Result<String, BotError> {
     let mut added_names = Vec::new();
@@ -2214,6 +2328,16 @@ async fn enroll_targets_and_format_summary<E: SqlExecutor, A: TelegramApi, I: Id
                 ctx.now_iso,
             )
             .await?;
+        log_plan_activity(
+            ctx,
+            &plan_record.plan.id,
+            "member_added",
+            Some(actor_user_id),
+            Some(&target.user_id),
+            None,
+            None,
+        )
+        .await;
         added_names.push(target.display_name);
     }
 

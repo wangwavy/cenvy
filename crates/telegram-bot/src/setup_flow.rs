@@ -8,7 +8,7 @@ use storage::{CreatePlanInput, PlanRecord, SqlExecutor};
 use crate::callbacks::{CallbackAction, encode_callback};
 use crate::callbacks_handler::{FLOW_CONFIRM_CUSTOM_AMT, handle_confirm_custom_amt_text_reply};
 use crate::commands::{invite_button_row, send_private_reply, send_private_reply_for_callback};
-use crate::context::{BotContext, BotError, IdGenerator};
+use crate::context::{BotContext, BotError, IdGenerator, log_plan_activity};
 use crate::edit_flow::{
     EditPlanSession, FLOW_EDITPLAN, handle_edit_callback_with_answered, handle_editplan_text_step,
 };
@@ -472,6 +472,17 @@ async fn handle_newplan_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerator
                     .upsert_plan_member(&plan_id, &user_id_str, MemberStatus::Active, ctx.now_iso)
                     .await?;
             }
+
+            log_plan_activity(
+                ctx,
+                &plan_id,
+                "plan_created",
+                Some(&user_id_str),
+                None,
+                i64::try_from(total_cents).ok(),
+                None,
+            )
+            .await;
 
             ctx.repo.delete_setup_session(session_key).await?;
 

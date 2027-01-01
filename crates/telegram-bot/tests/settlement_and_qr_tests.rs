@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -62,6 +63,8 @@ struct MockTelegramApi {
     fail_dm_send_message_403: AtomicBool,
     next_message_id: AtomicU64,
     sent_message_ids: Mutex<Vec<i64>>,
+    /// Optional per-(chat_id, user_id) mock responses for `getChatMember` (`Ok(status)` or `Err(http_status)`).
+    chat_member_statuses: Mutex<BTreeMap<(String, i64), Result<String, u16>>>,
 }
 
 impl MockTelegramApi {
@@ -287,9 +290,30 @@ impl TelegramApi for MockTelegramApi {
 
     async fn raw_call(
         &self,
-        _method: &str,
-        _payload: &serde_json::Value,
+        method: &str,
+        payload: &serde_json::Value,
     ) -> Result<serde_json::Value, TelegramApiError> {
+        if method == "getChatMember"
+            && let (Some(chat_id), Some(user_id)) = (
+                payload.get("chat_id").and_then(serde_json::Value::as_str),
+                payload.get("user_id").and_then(serde_json::Value::as_i64),
+            )
+            && let Some(entry) = self
+                .chat_member_statuses
+                .lock()
+                .expect("lock")
+                .get(&(chat_id.to_owned(), user_id))
+                .cloned()
+        {
+            return match entry {
+                Ok(status) => Ok(serde_json::json!({ "status": status })),
+                Err(code) => Err(TelegramApiError {
+                    status_code: code,
+                    description: format!("mock getChatMember error {code}"),
+                    retry_after_sec: None,
+                }),
+            };
+        }
         Ok(serde_json::json!({}))
     }
 }
@@ -3247,7 +3271,7 @@ async fn history_callback_shows_recent_activity_and_enforces_dm_first_privacy_an
             "{}",
             edits[0].text
         );
-        assert!(edits[0].text.contains("2026-04-01"), "{}", edits[0].text);
+        assert!(edits[0].text.contains("1 Apr 09:00"), "{}", edits[0].text);
         assert!(edits[0].text.contains("Alice"), "{}", edits[0].text);
         assert!(edits[0].text.contains("S$10.00"), "{}", edits[0].text);
         assert!(
@@ -3281,8 +3305,8 @@ async fn history_callback_shows_recent_activity_and_enforces_dm_first_privacy_an
         assert_eq!(edits.len(), 1);
         assert!(edits[0].text.contains("Alice"), "{}", edits[0].text);
         assert!(edits[0].text.contains("Bob Secret"), "{}", edits[0].text);
-        assert!(edits[0].text.contains("2026-04-14"), "{}", edits[0].text);
-        assert!(edits[0].text.contains("2026-04-13"), "{}", edits[0].text);
+        assert!(edits[0].text.contains("14 Apr 09:00"), "{}", edits[0].text);
+        assert!(edits[0].text.contains("13 Apr 09:00"), "{}", edits[0].text);
     }
     let _ = bob;
 }
@@ -4779,4 +4803,672 @@ async fn mark_paid_double_tap_is_atomic_and_cancels_pending_claim() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn remind_now_reports_truthful_delivery_uses_nicknames_and_human_month_label() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    let host = user(710, "Host", Some("host710"));
+    repo.upsert_user(
+        "710",
+        "Host",
+        Some("host710"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("seed host");
+    repo.upsert_user(
+        "720",
+        "Matthew Tan",
+        Some("matthew_sg"),
+        Some(false),
+        None,
+        NOW_ISO,
+    )
+    .await
+    .expect("seed matthew unregistered");
+    repo.upsert_user(
+        "721",
+        "Jason",
+        Some("jason_sg"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("seed jason registered");
+
+    // 1. Group plan with NO billing cycle yet and 1 in-group unregistered member ("Matty" nickname).
+    seed_plan(&repo, "pln-rmd-truth", 710).await;
+    repo.upsert_plan_member("pln-rmd-truth", "720", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("add matthew");
+    repo.set_member_nickname("pln-rmd-truth", "720", Some("Matty"), NOW_ISO)
+        .await
+        .expect("set nickname");
+    add_debit(&repo, "led-rt-1", "pln-rmd-truth", 720, 350).await;
+
+    handle_telegram_update(
+        &callback_update(
+            1501,
+            "cq-rt-grponly",
+            host.clone(),
+            GROUP_CHAT_ID,
+            90,
+            &CallbackAction::RemindNow {
+                plan_id: "pln-rmd-truth".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("remind group only");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert_eq!(msgs.len(), 1, "only group message sent");
+        assert_eq!(msgs[0].chat_id.as_deref(), Some("-1001234567890"));
+        assert!(
+            msgs[0].text.contains("<code>Apr 2026</code>"),
+            "must use human month label instead of 'current': {}",
+            msgs[0].text
+        );
+        assert!(!msgs[0].text.contains("(<code>current</code>)"));
+        assert!(
+            msgs[0]
+                .text
+                .contains(r#"<a href="https://t.me/matthew_sg">Matty</a>"#),
+            "must use nickname + @username link: {}",
+            msgs[0].text
+        );
+        assert!(!msgs[0].text.contains("Matthew Tan"));
+
+        let ans = api.answered_callbacks.lock().expect("lock");
+        assert_eq!(ans[0].show_alert, Some(true));
+        let alert = ans[0].text.as_deref().unwrap_or("");
+        assert!(
+            alert.contains("Posted in group for 1 member(s)")
+                && alert.contains("Not in Bot DM yet"),
+            "unexpected alert: {alert}"
+        );
+    }
+    let act_1 = repo
+        .list_recent_activity("pln-rmd-truth", 5)
+        .await
+        .expect("activity");
+    assert_eq!(act_1.len(), 1);
+    assert_eq!(act_1[0].event_type, "reminder_sent");
+    assert_eq!(act_1[0].detail.as_deref(), Some("group only: 1"));
+
+    // 2. Add registered Jason -> mixed group + DM delivery!
+    api.clear_records();
+    repo.upsert_plan_member("pln-rmd-truth", "721", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("add jason");
+    add_debit(&repo, "led-rt-2", "pln-rmd-truth", 721, 350).await;
+
+    handle_telegram_update(
+        &callback_update(
+            1502,
+            "cq-rt-mixed",
+            host.clone(),
+            GROUP_CHAT_ID,
+            90,
+            &CallbackAction::RemindNow {
+                plan_id: "pln-rmd-truth".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("remind mixed");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert_eq!(msgs.len(), 2, "group message + Jason DM");
+        assert_eq!(msgs[0].chat_id.as_deref(), Some("-1001234567890"));
+        assert_eq!(msgs[1].chat_id.as_deref(), Some("721"));
+        let ans = api.answered_callbacks.lock().expect("lock");
+        assert_eq!(ans[0].show_alert, Some(true));
+        let alert = ans[0].text.as_deref().unwrap_or("");
+        assert!(
+            alert.contains("1 via DM + group, 1 in group only"),
+            "unexpected mixed alert: {alert}"
+        );
+    }
+
+    // 3. DM-hosted plan with unregistered Matthew -> 0 sent, show_alert: true, NO bogus reminder activity!
+    api.clear_records();
+    let proxy = PayNowProxy::parse(RAW_MOBILE).expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-rmd-dm-unreg".to_string(),
+        chat_id: "710".to_string(),
+        chat_title: None,
+        name: "Private DM Plan".to_string(),
+        host_user_id: "710".to_string(),
+        proxy,
+        total_cents: 1000,
+        cadence: Cadence::Monthly,
+        anchor_day: 1,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: false,
+        split_seats: None,
+        reminder_days: vec![3, 7, 14],
+        next_bill_date: CivilDate::new(2026, 4, 1).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create dm plan");
+    repo.upsert_plan_member("pln-rmd-dm-unreg", "720", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("add matthew");
+    repo.set_member_nickname("pln-rmd-dm-unreg", "720", Some("Matty"), NOW_ISO)
+        .await
+        .expect("nickname matty");
+    add_debit(&repo, "led-rt-dm1", "pln-rmd-dm-unreg", 720, 500).await;
+
+    let dm_remind = TelegramUpdate {
+        update_id: 1503,
+        message: None,
+        callback_query: Some(TelegramCallbackQuery {
+            id: "cq-rt-dm-unreg".to_string(),
+            from: host.clone(),
+            message: Some(TelegramMessage {
+                message_id: 91,
+                ephemeral_message_id: None,
+                from: None,
+                chat: TelegramChat {
+                    id: host.id,
+                    chat_type: "private".to_string(),
+                    title: None,
+                    username: host.username.clone(),
+                },
+                text: Some("Manage Plan".to_string()),
+                caption: None,
+                photo: Vec::new(),
+                reply_to_message: None,
+                entities: Vec::new(),
+                users_shared: None,
+            }),
+            data: Some(
+                encode_callback(&CallbackAction::RemindNow {
+                    plan_id: "pln-rmd-dm-unreg".to_string(),
+                })
+                .expect("encode"),
+            ),
+        }),
+    };
+    handle_telegram_update(&dm_remind, &ctx)
+        .await
+        .expect("dm remind unreg");
+    assert!(api.sent_messages.lock().expect("lock").is_empty());
+    {
+        let ans = api.answered_callbacks.lock().expect("lock");
+        assert_eq!(ans[0].show_alert, Some(true));
+        let alert = ans[0].text.as_deref().unwrap_or("");
+        assert!(
+            alert.contains("Couldn't DM Matty") && alert.contains("not registered with @CenvyBot"),
+            "unexpected DM unreg alert: {alert}"
+        );
+    }
+    assert!(
+        repo.list_recent_activity("pln-rmd-dm-unreg", 10)
+            .await
+            .expect("activity")
+            .is_empty(),
+        "must NOT record reminder_sent when 0 DMs delivered"
+    );
+}
+
+#[tokio::test]
+async fn remind_now_group_plan_handles_external_dm_only_member_via_get_chat_member() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    let host = user(730, "Host", Some("host730"));
+    repo.upsert_user(
+        "730",
+        "Host",
+        Some("host730"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("seed host");
+    repo.upsert_user(
+        "740",
+        "Matthew",
+        Some("matt_ext"),
+        Some(false),
+        None,
+        NOW_ISO,
+    )
+    .await
+    .expect("seed matthew");
+    repo.upsert_user(
+        "741",
+        "Jason",
+        Some("jason_in"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("seed jason");
+
+    seed_plan(&repo, "pln-ext", 730).await;
+    repo.upsert_plan_member("pln-ext", "740", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("add matthew");
+    add_debit(&repo, "led-ext-m", "pln-ext", 740, 350).await;
+
+    // Mark Matthew (740) as NOT in the group chat (`status: "left"`).
+    api.chat_member_statuses
+        .lock()
+        .expect("lock")
+        .insert((GROUP_CHAT_ID.to_string(), 740), Ok("left".to_string()));
+
+    // 1. External member with dm_enabled == false: 0 group msgs, 0 DMs, 0 activity, show_alert: true!
+    handle_telegram_update(
+        &callback_update(
+            1510,
+            "cq-ext-unreach",
+            host.clone(),
+            GROUP_CHAT_ID,
+            92,
+            &CallbackAction::RemindNow {
+                plan_id: "pln-ext".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("remind unreachable external");
+    assert!(
+        api.sent_messages.lock().expect("lock").is_empty(),
+        "must send 0 group and 0 DM messages for unreachable external member"
+    );
+    {
+        let ans = api.answered_callbacks.lock().expect("lock");
+        assert_eq!(ans[0].show_alert, Some(true));
+        let alert = ans[0].text.as_deref().unwrap_or("");
+        assert!(
+            alert.contains("Can't reach Matthew") && alert.contains("not in the group"),
+            "unexpected unreachable alert: {alert}"
+        );
+    }
+    assert!(
+        repo.list_recent_activity("pln-ext", 10)
+            .await
+            .expect("activity")
+            .is_empty(),
+        "must log 0 reminder_sent when 0 channels delivered"
+    );
+
+    // 2. Enable DM on Matthew -> 0 group msgs, 1 private DM reminder, logs "DM only: 1"!
+    api.clear_records();
+    repo.set_user_dm_enabled("740", true, NOW_ISO)
+        .await
+        .expect("enable dm");
+    handle_telegram_update(
+        &callback_update(
+            1511,
+            "cq-ext-dm",
+            host.clone(),
+            GROUP_CHAT_ID,
+            92,
+            &CallbackAction::RemindNow {
+                plan_id: "pln-ext".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("remind external via dm");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert_eq!(msgs.len(), 1, "only 1 private DM, 0 group msgs");
+        assert_eq!(msgs[0].chat_id.as_deref(), Some("740"));
+        assert!(msgs[0].text.contains("Matthew"), "{}", msgs[0].text);
+        let ans = api.answered_callbacks.lock().expect("lock");
+        assert_eq!(ans[0].show_alert, Some(false));
+        assert_eq!(
+            ans[0].text.as_deref(),
+            Some("🔔 Sent DM reminder to 1 member(s).")
+        );
+    }
+    let acts = repo
+        .list_recent_activity("pln-ext", 5)
+        .await
+        .expect("activity");
+    assert_eq!(acts.len(), 1);
+    assert_eq!(acts[0].detail.as_deref(), Some("DM only: 1"));
+
+    // 3. Mixed: Jason IS in group (`member`), Matthew returns HTTP 400 (`PARTICIPANT_ID_INVALID`) with dm_enabled == false.
+    //    Group message must mention ONLY Jason (never leak Matthew into the group!).
+    api.clear_records();
+    repo.set_user_dm_enabled("740", false, NOW_ISO)
+        .await
+        .expect("disable matthew dm");
+    repo.upsert_plan_member("pln-ext", "741", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("add jason");
+    add_debit(&repo, "led-ext-j", "pln-ext", 741, 350).await;
+    {
+        let mut map = api.chat_member_statuses.lock().expect("lock");
+        map.insert((GROUP_CHAT_ID.to_string(), 740), Err(400));
+        map.insert((GROUP_CHAT_ID.to_string(), 741), Ok("member".to_string()));
+    }
+
+    handle_telegram_update(
+        &callback_update(
+            1512,
+            "cq-ext-mixed",
+            host,
+            GROUP_CHAT_ID,
+            92,
+            &CallbackAction::RemindNow {
+                plan_id: "pln-ext".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("remind mixed external + in-group");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        assert_eq!(msgs.len(), 2, "group msg for Jason + DM for Jason");
+        assert_eq!(msgs[0].chat_id.as_deref(), Some("-1001234567890"));
+        assert!(msgs[0].text.contains("Jason"), "{}", msgs[0].text);
+        assert!(
+            !msgs[0].text.contains("Matthew"),
+            "must NEVER post external friend's debt in group: {}",
+            msgs[0].text
+        );
+        assert_eq!(msgs[1].chat_id.as_deref(), Some("741"));
+        let ans = api.answered_callbacks.lock().expect("lock");
+        assert_eq!(ans[0].show_alert, Some(true));
+        let alert = ans[0].text.as_deref().unwrap_or("");
+        assert!(
+            alert.contains("Can't reach Matthew"),
+            "expected unreachable warning for Matthew: {alert}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn activity_log_records_events_renders_sgt_nicknames_privacy_and_caps_at_15_and_100() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = make_ctx(&repo, &api, &ids);
+
+    let host = user(750, "Host", Some("host750"));
+    let alice = user(760, "Alice RealName", Some("alice760"));
+    let bob = user(761, "Bob SecretName", Some("bob761"));
+
+    for (id, name, un) in [
+        ("750", "Host", Some("host750")),
+        ("760", "Alice RealName", Some("alice760")),
+        ("761", "Bob SecretName", Some("bob761")),
+    ] {
+        repo.upsert_user(id, name, un, Some(true), Some(NOW_ISO), NOW_ISO)
+            .await
+            .expect("seed user");
+    }
+
+    let proxy = PayNowProxy::parse(RAW_MOBILE).expect("proxy");
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-act".to_string(),
+        chat_id: "750".to_string(), // DM plan to test non-host privacy too
+        chat_title: None,
+        name: "Spotify Family".to_string(),
+        host_user_id: "750".to_string(),
+        proxy,
+        total_cents: 2100,
+        cadence: Cadence::Monthly,
+        anchor_day: 3,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: false,
+        split_seats: Some(3),
+        reminder_days: vec![3, 7, 14],
+        next_bill_date: CivilDate::new(2026, 4, 3).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create plan");
+    repo.upsert_plan_member("pln-act", "760", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("add alice");
+    repo.upsert_plan_member("pln-act", "761", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("add bob");
+    repo.set_member_nickname("pln-act", "760", Some("AliNick"), NOW_ISO)
+        .await
+        .expect("nickname alice");
+
+    // Seed 90 older filler events + trigger real events (skip bill, mark paid, remind) to test >100 rolling cap!
+    for i in 1..=95usize {
+        let mins = i / 60;
+        let secs = i % 60;
+        repo.record_activity(&storage::ActivityLogInput {
+            id: format!("act-seed-{i:03}"),
+            plan_id: "pln-act".to_string(),
+            event_type: "plan_edited".to_string(),
+            actor_user_id: Some("750".to_string()),
+            target_user_id: None,
+            amount_cents: None,
+            detail: Some("Reminders".to_string()),
+            created_at: format!("2026-03-01T00:{mins:02}:{secs:02}Z"),
+        })
+        .await
+        .expect("seed old activity");
+    }
+
+    // Add an Alice event and several Bob events using real UTC rollover timestamp `2027-01-01T16:33:00Z` -> `2 Jan 00:33`.
+    repo.record_activity(&storage::ActivityLogInput {
+        id: "act-plan-created".to_string(),
+        plan_id: "pln-act".to_string(),
+        event_type: "plan_created".to_string(),
+        actor_user_id: Some("750".to_string()),
+        target_user_id: None,
+        amount_cents: Some(2100),
+        detail: None,
+        created_at: "2027-01-01T16:30:00Z".to_string(),
+    })
+    .await
+    .expect("plan_created");
+    repo.record_activity(&storage::ActivityLogInput {
+        id: "act-alice-paid".to_string(),
+        plan_id: "pln-act".to_string(),
+        event_type: "claim_confirmed".to_string(),
+        actor_user_id: Some("750".to_string()),
+        target_user_id: Some("760".to_string()),
+        amount_cents: Some(700),
+        detail: None,
+        created_at: "2027-01-01T16:31:00Z".to_string(),
+    })
+    .await
+    .expect("alice paid");
+    for j in 1..=6 {
+        repo.record_activity(&storage::ActivityLogInput {
+            id: format!("act-bob-paid-{j}"),
+            plan_id: "pln-act".to_string(),
+            event_type: "marked_paid".to_string(),
+            actor_user_id: Some("750".to_string()),
+            target_user_id: Some("761".to_string()),
+            amount_cents: Some(700),
+            detail: None,
+            created_at: format!("2027-01-01T16:32:{j:02}Z"),
+        })
+        .await
+        .expect("bob paid");
+    }
+
+    // Trigger real `skipok` flow via callback to verify live activity recording too!
+    let dm_cb =
+        |upd_id: i64, cq_id: &str, from: TelegramUser, action: &CallbackAction| TelegramUpdate {
+            update_id: upd_id,
+            message: None,
+            callback_query: Some(TelegramCallbackQuery {
+                id: cq_id.to_string(),
+                from: from.clone(),
+                message: Some(TelegramMessage {
+                    message_id: 50,
+                    ephemeral_message_id: None,
+                    from: None,
+                    chat: TelegramChat {
+                        id: from.id,
+                        chat_type: "private".to_string(),
+                        title: None,
+                        username: from.username.clone(),
+                    },
+                    text: Some("Manage Plan".to_string()),
+                    caption: None,
+                    photo: Vec::new(),
+                    reply_to_message: None,
+                    entities: Vec::new(),
+                    users_shared: None,
+                }),
+                data: Some(encode_callback(action).expect("encode")),
+            }),
+        };
+
+    handle_telegram_update(
+        &dm_cb(
+            1520,
+            "cq-act-skip",
+            host.clone(),
+            &CallbackAction::Edit {
+                plan_id: "pln-act".to_string(),
+                field: "skipok".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("skipok");
+
+    // 95 + 1 + 1 + 6 + 1 = 104 inserts -> rolling cut-off MUST cap raw table at strictly 100!
+    let stored = repo
+        .list_recent_activity("pln-act", 200)
+        .await
+        .expect("list all");
+    assert_eq!(stored.len(), storage::MAX_ACTIVITY_LOGS_PER_PLAN);
+    // PDPA hygiene: NO display names or nicknames persisted in `detail`!
+    for row in &stored {
+        if let Some(d) = &row.detail {
+            assert!(!d.contains("Alice"));
+            assert!(!d.contains("AliNick"));
+            assert!(!d.contains("Bob"));
+            assert!(!d.contains(RAW_MOBILE_DIGITS));
+        }
+    }
+
+    // 1. Host taps 📜 Activity -> sees latest 15 events, SGT timestamps (`2 Jan 00:31`), nickname `AliNick`,
+    //    cut-off footer, and `[ ⬅️ Manage ]` + `[ 📊 My Plans ]` buttons!
+    api.clear_records();
+    handle_telegram_update(
+        &dm_cb(
+            1521,
+            "cq-act-host",
+            host.clone(),
+            &CallbackAction::History {
+                plan_id: "pln-act".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("host history");
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        assert_eq!(edits.len(), 1);
+        let text = &edits[0].text;
+        assert!(
+            text.contains("2 Jan 00:31"),
+            "expected SGT rollover: {text}"
+        );
+        assert!(
+            text.contains("AliNick"),
+            "expected nickname applied: {text}"
+        );
+        assert!(!text.contains("Alice RealName"), "{text}");
+        assert!(text.contains("Bob SecretName"), "{text}");
+        assert!(
+            text.contains("Skipped bill (3 Apr 2026 → 3 May 2026)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Showing latest 15 events (SGT · capped at 100)"),
+            "{text}"
+        );
+        let kb = edits[0].reply_markup.as_ref().expect("kb");
+        assert_eq!(kb.inline_keyboard.len(), 1);
+        assert_eq!(kb.inline_keyboard[0][0].text, "⬅️ Manage");
+        assert_eq!(kb.inline_keyboard[0][1].text, "📊 My Plans");
+    }
+
+    // 2. Non-host DM member (Alice) sees her own event + plan-wide events, NEVER Bob SecretName,
+    //    and gets ONLY `[ 📊 My Plans ]`!
+    api.clear_records();
+    handle_telegram_update(
+        &dm_cb(
+            1522,
+            "cq-act-alice",
+            alice,
+            &CallbackAction::History {
+                plan_id: "pln-act".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("alice history");
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        assert_eq!(edits.len(), 1);
+        let text = &edits[0].text;
+        assert!(text.contains("AliNick"), "{text}");
+        assert!(text.contains("Plan created"), "{text}");
+        assert!(text.contains("Skipped bill"), "{text}");
+        assert!(
+            !text.contains("Bob SecretName"),
+            "DM-plan non-host activity leaked Bob: {text}"
+        );
+        let kb = edits[0].reply_markup.as_ref().expect("kb");
+        assert_eq!(kb.inline_keyboard[0].len(), 1);
+        assert_eq!(kb.inline_keyboard[0][0].text, "📊 My Plans");
+    }
+
+    // 3. PDPA `/forget` on Bob automatically anonymizes Bob's past activity to `Former Member`!
+    let _ = repo.forget_user("761", NOW_ISO).await.expect("forget bob");
+    api.clear_records();
+    handle_telegram_update(
+        &dm_cb(
+            1523,
+            "cq-act-host-after-forget",
+            host,
+            &CallbackAction::History {
+                plan_id: "pln-act".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("host history after forget");
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        let text = &edits[0].text;
+        assert!(text.contains("Former Member"), "{text}");
+        assert!(!text.contains("Bob SecretName"), "{text}");
+    }
+    let _ = bob;
 }

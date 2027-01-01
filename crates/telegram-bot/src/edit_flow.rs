@@ -13,7 +13,7 @@ use crate::commands::{
     count_active_slots, invite_button_row, plan_has_dm_members, plan_location_label,
     send_private_reply, send_private_reply_for_callback,
 };
-use crate::context::{BotContext, BotError, IdGenerator};
+use crate::context::{BotContext, BotError, IdGenerator, log_plan_activity};
 use crate::formatting::{
     cadence_label, escape_html, format_sgd_u64, format_short_date, format_user_mention,
     parse_sgd_to_cents, plan_status_label, truncate_label,
@@ -106,14 +106,14 @@ pub fn render_edit_plan_menu(
     )
 }
 
-/// Builds the decluttered `⚙️ Manage` hub inline keyboard for a single plan.
+/// Builds the frequency-first, logically grouped `⚙️ Manage` hub inline keyboard for a single plan.
 pub fn build_single_plan_edit_keyboard(
     record: &PlanRecord,
     bot_username: &str,
     today_sgt: CivilDate,
 ) -> InlineKeyboardMarkup {
     let plan_id = &record.plan.id;
-    let mut rows = Vec::with_capacity(6);
+    let mut rows = Vec::with_capacity(5);
 
     let edit_btn = |label: &str, field: &str| {
         callback_button(
@@ -125,88 +125,26 @@ pub fn build_single_plan_edit_keyboard(
         )
     };
 
-    let can_rewind = record.plan.status == PlanStatus::Active
-        && initial_next_bill_date(today_sgt, record.plan.anchor_day)
-            .is_ok_and(|earliest| record.plan.next_bill_date > earliest);
-
-    if can_rewind {
-        // Row 1: Skip Bill + Rewind Bill
-        let mut row1 = Vec::new();
-        if let Some(btn) = edit_btn("⏭ Skip Bill", "skip") {
-            row1.push(btn);
-        }
-        if let Some(btn) = edit_btn("⏮ Rewind Bill", "rewind") {
-            row1.push(btn);
-        }
-        if !row1.is_empty() {
-            rows.push(row1);
-        }
-
-        // Row 2: Remind + Activity
-        let mut row2 = Vec::new();
-        if let Some(btn) = callback_button(
+    // Row 1 (Most used — Edit & Nudge): Edit Details + Remind (when Active or Paused)
+    let mut row1 = Vec::with_capacity(2);
+    if let Some(btn) = edit_btn("✏️ Edit Details", "fields") {
+        row1.push(btn);
+    }
+    if matches!(record.plan.status, PlanStatus::Active | PlanStatus::Paused)
+        && let Some(btn) = callback_button(
             "🔔 Remind",
             &CallbackAction::RemindNow {
                 plan_id: plan_id.clone(),
             },
-        ) {
-            row2.push(btn);
-        }
-        if let Some(btn) = callback_button(
-            "📜 Activity",
-            &CallbackAction::History {
-                plan_id: plan_id.clone(),
-            },
-        ) {
-            row2.push(btn);
-        }
-        if !row2.is_empty() {
-            rows.push(row2);
-        }
-
-        // Row 3: Edit Details
-        if let Some(btn) = edit_btn("✏️ Edit Details", "fields") {
-            rows.push(vec![btn]);
-        }
-    } else {
-        // Row 1: Skip Next Bill (Active only) + Remind
-        let mut row1 = Vec::new();
-        if record.plan.status == PlanStatus::Active
-            && let Some(btn) = edit_btn("⏭ Skip Next Bill", "skip")
-        {
-            row1.push(btn);
-        }
-        if let Some(btn) = callback_button(
-            "🔔 Remind",
-            &CallbackAction::RemindNow {
-                plan_id: plan_id.clone(),
-            },
-        ) {
-            row1.push(btn);
-        }
-        if !row1.is_empty() {
-            rows.push(row1);
-        }
-
-        // Row 2: Edit Details + Activity
-        let mut row2 = Vec::new();
-        if let Some(btn) = edit_btn("✏️ Edit Details", "fields") {
-            row2.push(btn);
-        }
-        if let Some(btn) = callback_button(
-            "📜 Activity",
-            &CallbackAction::History {
-                plan_id: plan_id.clone(),
-            },
-        ) {
-            row2.push(btn);
-        }
-        if !row2.is_empty() {
-            rows.push(row2);
-        }
+        )
+    {
+        row1.push(btn);
+    }
+    if !row1.is_empty() {
+        rows.push(row1);
     }
 
-    // Copy Invite + Share
+    // Row 2 (Invite pair): Copy Invite + Share
     if record.plan.status != PlanStatus::Archived {
         rows.push(invite_button_row(
             bot_username,
@@ -217,31 +155,59 @@ pub fn build_single_plan_edit_keyboard(
         ));
     }
 
-    // Pause/Resume + Archive
-    let mut row_toggle = Vec::new();
+    // Row 3 (Schedule pair, when Active): Skip Bill + optional Rewind Bill
+    if record.plan.status == PlanStatus::Active {
+        let can_rewind = initial_next_bill_date(today_sgt, record.plan.anchor_day)
+            .is_ok_and(|earliest| record.plan.next_bill_date > earliest);
+        let mut row3 = Vec::with_capacity(2);
+        if let Some(btn) = edit_btn("⏭ Skip Bill", "skip") {
+            row3.push(btn);
+        }
+        if can_rewind && let Some(btn) = edit_btn("⏮ Rewind Bill", "rewind") {
+            row3.push(btn);
+        }
+        if !row3.is_empty() {
+            rows.push(row3);
+        }
+    }
+
+    // Row 4 (Audit & Lifecycle): Activity + Pause/Resume
+    let mut row4 = Vec::with_capacity(2);
+    if let Some(btn) = callback_button(
+        "📜 Activity",
+        &CallbackAction::History {
+            plan_id: plan_id.clone(),
+        },
+    ) {
+        row4.push(btn);
+    }
     let (toggle_label, toggle_field) = if record.plan.status == PlanStatus::Paused {
         ("▶️ Resume", "resume")
     } else {
         ("⏸ Pause", "pause")
     };
     if let Some(btn) = edit_btn(toggle_label, toggle_field) {
-        row_toggle.push(btn);
+        row4.push(btn);
     }
-    if let Some(btn) = edit_btn("🗄 Archive", "arch") {
-        row_toggle.push(btn);
-    }
-    if !row_toggle.is_empty() {
-        rows.push(row_toggle);
+    if !row4.is_empty() {
+        rows.push(row4);
     }
 
-    // Back
+    // Row 5 (Destructive & Nav): Archive + Back
+    let mut row5 = Vec::with_capacity(2);
+    if let Some(btn) = edit_btn("🗄 Archive", "arch") {
+        row5.push(btn);
+    }
     if let Some(btn) = callback_button(
         "⬅️ Back",
         &CallbackAction::Nav {
             target: "status".to_string(),
         },
     ) {
-        rows.push(vec![btn]);
+        row5.push(btn);
+    }
+    if !row5.is_empty() {
+        rows.push(row5);
     }
 
     InlineKeyboardMarkup {
@@ -249,7 +215,7 @@ pub fn build_single_plan_edit_keyboard(
     }
 }
 
-/// Builds the 2-column `✏️ Edit Details` sub-menu keyboard for a single plan.
+/// Builds the 2-column logically grouped `✏️ Edit Details` sub-menu keyboard for a single plan.
 fn build_edit_details_keyboard(plan_id: &str) -> InlineKeyboardMarkup {
     let edit_btn = |label: &str, field: &str| {
         callback_button(
@@ -264,9 +230,9 @@ fn build_edit_details_keyboard(plan_id: &str) -> InlineKeyboardMarkup {
     let pairs = [
         ("✏️ Name", "name", "💰 Price", "price"),
         ("📅 Bill Day", "day", "🔁 Cadence", "cad"),
-        ("🎯 Split Seats", "seats", "💳 PayNow", "paynow"),
-        ("👤 Host Split", "seat", "⚖️ Odd Cents", "rnd"),
-        ("🔔 Reminders", "rem", "⬅️ Manage", "menu"),
+        ("🎯 Split Seats", "seats", "👤 Host Split", "seat"),
+        ("⚖️ Odd Cents", "rnd", "🔔 Reminders", "rem"),
+        ("💳 PayNow", "paynow", "⬅️ Manage", "menu"),
     ];
 
     let mut rows = Vec::with_capacity(pairs.len());
@@ -416,6 +382,7 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                     t.contains("Manage Plan")
                         || t.contains("Edit Plan")
                         || t.contains("Edit Details")
+                        || t.contains("Recent Activity")
                         || t.contains("Skip Next Bill?")
                         || t.contains("Cadence for ")
                         || t.contains("Split Seats for ")
@@ -552,9 +519,10 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                 .await?;
                 return Ok(());
             }
+            let old_date = plan_record.plan.next_bill_date;
             let new_date = advance_cycle_date(
                 plan_record.plan.anchor_day,
-                plan_record.plan.next_bill_date,
+                old_date,
                 plan_record.plan.cadence,
             )?;
             ctx.repo
@@ -567,6 +535,20 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                     ctx.now_iso,
                 )
                 .await?;
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "bill_skipped",
+                Some(&caller_id),
+                None,
+                None,
+                Some(format!(
+                    "{} → {}",
+                    format_short_date(old_date),
+                    format_short_date(new_date)
+                )),
+            )
+            .await;
             let toast = format!("Skipped → next bill {}.", format_short_date(new_date));
             rerender_single_plan_edit(
                 ctx,
@@ -605,9 +587,10 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                 .await?;
                 return Ok(());
             }
+            let old_date = plan_record.plan.next_bill_date;
             let rewound = rewind_cycle_date(
                 plan_record.plan.anchor_day,
-                plan_record.plan.next_bill_date,
+                old_date,
                 plan_record.plan.cadence,
             )?
             .max(earliest);
@@ -621,6 +604,20 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                     ctx.now_iso,
                 )
                 .await?;
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "bill_rewound",
+                Some(&caller_id),
+                None,
+                None,
+                Some(format!(
+                    "{} → {}",
+                    format_short_date(old_date),
+                    format_short_date(rewound)
+                )),
+            )
+            .await;
             let toast = format!("Rewound → next bill {}.", format_short_date(rewound));
             rerender_single_plan_edit(
                 ctx,
@@ -748,6 +745,16 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                     ctx.now_iso,
                 )
                 .await?;
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "plan_edited",
+                Some(&caller_id),
+                None,
+                None,
+                Some("Cadence".to_string()),
+            )
+            .await;
             rerender_single_plan_edit(
                 ctx,
                 chat_id,
@@ -794,6 +801,16 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                     ctx.now_iso,
                 )
                 .await?;
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "plan_edited",
+                Some(&caller_id),
+                None,
+                None,
+                Some("Seats".to_string()),
+            )
+            .await;
             rerender_single_plan_edit(
                 ctx,
                 chat_id,
@@ -855,6 +872,16 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                     ctx.now_iso,
                 )
                 .await?;
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "plan_edited",
+                Some(&caller_id),
+                None,
+                None,
+                Some("Seats".to_string()),
+            )
+            .await;
             let toast = format!("Split seats: {seats}");
             rerender_single_plan_edit(
                 ctx,
@@ -922,6 +949,16 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                     ctx.now_iso,
                 )
                 .await?;
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "plan_edited",
+                Some(&caller_id),
+                None,
+                None,
+                Some("Host split".to_string()),
+            )
+            .await;
             let toast = if new_host_participates {
                 "Host split: ON"
             } else {
@@ -955,6 +992,16 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                     ctx.now_iso,
                 )
                 .await?;
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "plan_edited",
+                Some(&caller_id),
+                None,
+                None,
+                Some("Odd cents".to_string()),
+            )
+            .await;
             let toast = match new_rounding {
                 RoundingMode::HostSafeCeil => "Round up (+1¢)",
                 RoundingMode::FairRotation => "Rotate 1¢ each cycle",
@@ -1013,6 +1060,16 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                     ctx.now_iso,
                 )
                 .await?;
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "plan_paused",
+                Some(&caller_id),
+                None,
+                None,
+                None,
+            )
+            .await;
             let remaining =
                 reload_hosted_plans_in_scope(ctx, &chat_id_str, is_private, &caller_id).await?;
             let from_single_menu = msg.text.as_deref().is_some_and(|t| t.contains("PayNow:"));
@@ -1068,6 +1125,16 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                     ctx.now_iso,
                 )
                 .await?;
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "plan_resumed",
+                Some(&caller_id),
+                None,
+                None,
+                None,
+            )
+            .await;
 
             let remaining =
                 reload_hosted_plans_in_scope(ctx, &chat_id_str, is_private, &caller_id).await?;
@@ -1158,6 +1225,16 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                     ctx.now_iso,
                 )
                 .await?;
+            log_plan_activity(
+                ctx,
+                plan_id,
+                "plan_archived",
+                Some(&caller_id),
+                None,
+                None,
+                None,
+            )
+            .await;
             delete_editplan_session_for_plan(ctx, &sess_key, plan_id).await?;
 
             let remaining =
@@ -1317,6 +1394,16 @@ pub(crate) async fn handle_editplan_text_step<E: SqlExecutor, A: TelegramApi, I:
                     ctx.now_iso,
                 )
                 .await?;
+            log_plan_activity(
+                ctx,
+                &plan_id,
+                "plan_edited",
+                Some(&user_id_str),
+                None,
+                None,
+                Some("Name".to_string()),
+            )
+            .await;
             format!("✅ Renamed to <b>{}</b>.", escape_html(text))
         }
         EditTextField::Price => {
@@ -1342,6 +1429,16 @@ pub(crate) async fn handle_editplan_text_step<E: SqlExecutor, A: TelegramApi, I:
                     ctx.now_iso,
                 )
                 .await?;
+            log_plan_activity(
+                ctx,
+                &plan_id,
+                "plan_edited",
+                Some(&user_id_str),
+                None,
+                i64::try_from(cents).ok(),
+                Some("Price".to_string()),
+            )
+            .await;
             format!(
                 "✅ <b>{}</b> updated to <b>{}</b>.",
                 escape_html(&plan_record.plan.name),
@@ -1374,6 +1471,16 @@ pub(crate) async fn handle_editplan_text_step<E: SqlExecutor, A: TelegramApi, I:
                     ctx.now_iso,
                 )
                 .await?;
+            log_plan_activity(
+                ctx,
+                &plan_id,
+                "plan_edited",
+                Some(&user_id_str),
+                None,
+                None,
+                Some("Bill day".to_string()),
+            )
+            .await;
             format!(
                 "✅ Bill day set to <b>Day {day}</b> (next bill <code>{next_bill_date}</code>)."
             )
@@ -1411,6 +1518,16 @@ pub(crate) async fn handle_editplan_text_step<E: SqlExecutor, A: TelegramApi, I:
                     ctx.now_iso,
                 )
                 .await?;
+            log_plan_activity(
+                ctx,
+                &plan_id,
+                "plan_edited",
+                Some(&user_id_str),
+                None,
+                None,
+                Some("Seats".to_string()),
+            )
+            .await;
             match split_seats {
                 Some(n) => format!("✅ Split seats set to <b>{n}</b>."),
                 None => "✅ Split seats set to <b>Auto (joined)</b>.".to_string(),
@@ -1442,6 +1559,16 @@ pub(crate) async fn handle_editplan_text_step<E: SqlExecutor, A: TelegramApi, I:
                     ctx.now_iso,
                 )
                 .await?;
+            log_plan_activity(
+                ctx,
+                &plan_id,
+                "plan_edited",
+                Some(&user_id_str),
+                None,
+                None,
+                Some("PayNow".to_string()),
+            )
+            .await;
             format!(
                 "✅ PayNow updated to <code>{}</code>.{manual_delete_note}",
                 escape_html(&masked)
@@ -1473,6 +1600,16 @@ pub(crate) async fn handle_editplan_text_step<E: SqlExecutor, A: TelegramApi, I:
                     ctx.now_iso,
                 )
                 .await?;
+            log_plan_activity(
+                ctx,
+                &plan_id,
+                "plan_edited",
+                Some(&user_id_str),
+                None,
+                None,
+                Some("Reminders".to_string()),
+            )
+            .await;
             format!("✅ Reminders updated to <b>{summary}</b>.")
         }
     };

@@ -4,7 +4,7 @@ use storage::SqlExecutor;
 
 use crate::callbacks_handler::host_confirm_keyboard;
 use crate::commands::send_private_reply;
-use crate::context::{BotContext, BotError, IdGenerator};
+use crate::context::{BotContext, BotError, IdGenerator, log_plan_activity};
 use crate::formatting::{escape_html, format_sgd_u64, format_user_mention};
 use crate::router::upsert_sender;
 use crate::setup_flow::{
@@ -174,6 +174,17 @@ pub async fn handle_proof_photo_upload<E: SqlExecutor, A: TelegramApi, I: IdGene
         .await?;
         return Ok(true);
     }
+
+    log_plan_activity(
+        ctx,
+        &plan_record.plan.id,
+        "proof_attached",
+        Some(&caller_id),
+        Some(&caller_id),
+        i64::try_from(claim.amount_cents).ok(),
+        None,
+    )
+    .await;
 
     let member_mention = format_user_mention(&caller_id, &from.display_name());
     let caption = format!(

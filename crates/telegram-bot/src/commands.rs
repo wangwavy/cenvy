@@ -8,7 +8,7 @@ use storage::{ForgetResult, PlanPatch, PlanRecord, RecordCycleInput, SqlExecutor
 
 use crate::callbacks::CallbackAction;
 use crate::callbacks_handler::{MemberQrOutcome, build_member_qr_artifact, prepare_member_qr};
-use crate::context::{BotContext, BotError, IdGenerator};
+use crate::context::{BotContext, BotError, IdGenerator, log_plan_activity};
 use crate::edit_flow::{
     build_edit_plan_keyboard, build_single_plan_edit_keyboard, render_edit_plan_menu,
 };
@@ -355,6 +355,18 @@ async fn handle_start_join_deeplink<E: SqlExecutor, A: TelegramApi, I: IdGenerat
     ctx.repo
         .upsert_plan_member(plan_id, user_id_str, MemberStatus::Active, ctx.now_iso)
         .await?;
+    if !already_active {
+        log_plan_activity(
+            ctx,
+            plan_id,
+            "member_joined",
+            Some(user_id_str),
+            Some(user_id_str),
+            None,
+            None,
+        )
+        .await;
+    }
 
     let entries = ctx.repo.list_ledger_entries(plan_id).await?;
     let balances = compute_member_balances(&entries)?;
@@ -962,6 +974,17 @@ pub(crate) async fn execute_billnow_for_plan<E: SqlExecutor, A: TelegramApi, I: 
     if !created {
         return Ok(BillNowOutcome::AlreadyBilled { cycle_key });
     }
+
+    log_plan_activity(
+        ctx,
+        &selected.plan.id,
+        "cycle_billed",
+        Some(&selected.plan.host_user_id),
+        None,
+        i64::try_from(selected.plan.total_cents).ok(),
+        Some(cycle_key.clone()),
+    )
+    .await;
 
     let (summary_text, summary_kb, members, balances, users_by_id) =
         build_billing_card_bundle(ctx, selected, &cycle_key).await?;
@@ -1868,10 +1891,20 @@ async fn handle_credit<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         kind: LedgerEntryKind::CreditPrepay,
         amount_cents: amount_i64,
         note: Some("Host credit/prepayment".to_string()),
-        actor_user_id: caller_id_str,
+        actor_user_id: caller_id_str.clone(),
         created_at: ctx.now_iso.to_owned(),
     };
     ctx.repo.append_ledger_entry(&entry).await?;
+    log_plan_activity(
+        ctx,
+        &selected.plan.id,
+        "credited",
+        Some(&caller_id_str),
+        Some(&target_id_str),
+        Some(amount_i64),
+        None,
+    )
+    .await;
     let _ = refresh_cycle_summary_card(ctx, selected).await;
 
     let entries = ctx.repo.list_ledger_entries(&selected.plan.id).await?;

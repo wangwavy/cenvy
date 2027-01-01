@@ -20,7 +20,8 @@ pub use commands::{handle_command, parse_command};
 pub use context::{BotContext, BotError, IdGenerator};
 pub use formatting::{
     MemberBalanceDisplay, PlanStatusSummary, ReminderMember, escape_html, format_billing_card,
-    format_reminder_text, format_sgd, format_status_text, parse_sgd_to_cents,
+    format_reminder_text, format_sgd, format_sgt_timestamp_from_iso, format_status_text,
+    parse_sgd_to_cents,
 };
 pub use router::handle_telegram_update;
 pub use scheduler::{ScheduledTickOptions, TickStats, run_scheduled_tick};
