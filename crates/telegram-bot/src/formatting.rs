@@ -205,7 +205,7 @@ fn append_member_balance_line(
         format_user_mention_with_username(member.user_id, member.display_name, member.username);
     let paused_tag = if member.is_paused { " ⏸" } else { "" };
     if host_user_id_for_dm_badge == Some(member.user_id) {
-        let _ = writeln!(out, "• {mention} — host{paused_tag}");
+        let _ = writeln!(out, "• {mention} — Host{paused_tag}");
         return;
     }
 
@@ -213,9 +213,9 @@ fn append_member_balance_line(
     let reg_badge = match host_user_id_for_dm_badge {
         Some(host_id) if member.user_id != host_id => {
             if member.dm_enabled {
-                " ✓"
+                " ✅"
             } else {
-                " ⚠"
+                " ⚠️"
             }
         }
         _ => "",
@@ -224,24 +224,24 @@ fn append_member_balance_line(
     if member.balance_cents > 0 {
         let _ = writeln!(
             out,
-            "• {mention} — <b>{}</b>{paused_tag}{pending_tag}{reg_badge}",
+            "• {mention} — Owes <b>{}</b>{paused_tag}{pending_tag}{reg_badge}",
             format_sgd(member.balance_cents)
         );
     } else if member.balance_cents < 0 {
         let _ = writeln!(
             out,
-            "• {mention} — +{}{paused_tag}{pending_tag}{reg_badge}",
+            "• {mention} — Credit <b>{}</b>{paused_tag}{pending_tag}{reg_badge}",
             format_sgd_abs(member.balance_cents)
         );
     } else if !member.has_ledger_activity {
         let _ = writeln!(
             out,
-            "• {mention} — unbilled{paused_tag}{pending_tag}{reg_badge}"
+            "• {mention} — Unbilled{paused_tag}{pending_tag}{reg_badge}"
         );
     } else {
         let _ = writeln!(
             out,
-            "• {mention} — paid{paused_tag}{pending_tag}{reg_badge}"
+            "• {mention} — Paid{paused_tag}{pending_tag}{reg_badge}"
         );
     }
 }
@@ -407,7 +407,7 @@ pub fn format_status_text(plans: &[PlanStatusSummary<'_>]) -> String {
 
     let mut result = out.trim_end().to_string();
     if show_reg_legend {
-        result.push_str("\n\n<i>✓ Bot DM on · ⚠ Not registered</i>");
+        result.push_str("\n\n<i>✅ Bot DM on · ⚠️ Not registered</i>");
     }
     result
 }

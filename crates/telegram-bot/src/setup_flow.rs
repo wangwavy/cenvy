@@ -22,8 +22,8 @@ use crate::members::{
 use crate::router::upsert_sender;
 use crate::telegram_api::{
     AnswerCallbackQueryRequest, EditMessageTextRequest, ForceReply, InlineKeyboardButton,
-    InlineKeyboardMarkup, ReplyMarkup, SendMessageRequest, TelegramApi, TelegramApiError,
-    TelegramCallbackQuery, TelegramMessage, TelegramUser,
+    InlineKeyboardMarkup, LinkPreviewOptions, ReplyMarkup, SendMessageRequest, TelegramApi,
+    TelegramApiError, TelegramCallbackQuery, TelegramMessage, TelegramUser,
 };
 
 /// TTL (15 minutes) for interactive `/newplan` and `/editplan` sessions.
@@ -490,6 +490,7 @@ async fn handle_newplan_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerator
                     reply_to_message_id: None,
                     reply_markup: Some(ReplyMarkup::InlineKeyboard(card_kb)),
                     ephemeral: None,
+                    link_preview_options: Some(LinkPreviewOptions::disabled()),
                 })
                 .await?;
             Ok(true)
@@ -736,6 +737,7 @@ pub(crate) async fn send_force_reply_prompt<E: SqlExecutor, A: TelegramApi, I: I
             reply_to_message_id,
             reply_markup: Some(force_reply()),
             ephemeral: None,
+            link_preview_options: Some(LinkPreviewOptions::disabled()),
         })
         .await?;
     Ok(sent)
@@ -772,6 +774,7 @@ pub(crate) async fn edit_or_send_private<E: SqlExecutor, A: TelegramApi, I: IdGe
                 text: text.clone(),
                 parse_mode: Some("HTML"),
                 reply_markup: reply_markup.clone(),
+                link_preview_options: Some(LinkPreviewOptions::disabled()),
             })
             .await
         {
@@ -812,6 +815,7 @@ pub(crate) async fn edit_or_send<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
             text: text.clone(),
             parse_mode: Some("HTML"),
             reply_markup: reply_markup.clone(),
+            link_preview_options: Some(LinkPreviewOptions::disabled()),
         })
         .await;
 
@@ -827,6 +831,7 @@ pub(crate) async fn edit_or_send<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
                     reply_to_message_id: None,
                     reply_markup: reply_markup.map(ReplyMarkup::InlineKeyboard),
                     ephemeral: None,
+                    link_preview_options: Some(LinkPreviewOptions::disabled()),
                 })
                 .await?;
             Ok(())

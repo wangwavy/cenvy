@@ -409,6 +409,7 @@ async fn billing_skips_before_0900_sgt_and_bills_at_0900_sgt() {
         .expect("group billing card");
     assert_eq!(group_call.0, "sendMessage");
     let payload = &group_call.1;
+    assert_eq!(payload["link_preview_options"]["is_disabled"], true);
     let text = payload.get("text").and_then(|v| v.as_str()).expect("text");
     assert!(text.contains("Spotify Family"));
     assert!(text.contains("2026-04"));

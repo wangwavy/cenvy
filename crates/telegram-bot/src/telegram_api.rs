@@ -359,6 +359,19 @@ pub enum ReplyMarkup {
     ForceReply(ForceReply),
 }
 
+/// Bot API 7.0+ link preview configuration for `sendMessage` and `editMessageText`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkPreviewOptions {
+    pub is_disabled: bool,
+}
+
+impl LinkPreviewOptions {
+    /// Returns options that disable automatic link preview cards.
+    pub const fn disabled() -> Self {
+        Self { is_disabled: true }
+    }
+}
+
 /// Request payload for Telegram `sendMessage`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct SendMessageRequest {
@@ -376,6 +389,8 @@ pub struct SendMessageRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub ephemeral: Option<EphemeralMessageParameters>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_preview_options: Option<LinkPreviewOptions>,
 }
 
 /// Request payload for Telegram `sendPhoto` (supports ephemeral Bot API 10.5 delivery).
@@ -426,6 +441,8 @@ pub struct EditMessageTextRequest {
     pub parse_mode: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_markup: Option<InlineKeyboardMarkup>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_preview_options: Option<LinkPreviewOptions>,
 }
 
 /// Request payload for Telegram `answerCallbackQuery`.

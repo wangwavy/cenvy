@@ -15,7 +15,8 @@ use crate::formatting::{
 };
 use crate::setup_flow::callback_button;
 use crate::telegram_api::{
-    InlineKeyboardButton, InlineKeyboardMarkup, ReplyMarkup, SendMessageRequest, TelegramApi,
+    InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, ReplyMarkup,
+    SendMessageRequest, TelegramApi,
 };
 
 const MIN_OUTBOX_BATCH: usize = 1;
@@ -750,6 +751,7 @@ fn serialize_send_message(
         reply_to_message_id: None,
         reply_markup: Some(ReplyMarkup::InlineKeyboard(keyboard)),
         ephemeral: None,
+        link_preview_options: Some(LinkPreviewOptions::disabled()),
     };
     Ok(serde_json::to_string(&req)?)
 }

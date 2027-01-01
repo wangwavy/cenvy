@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use ledger_core::{
-    Cadence, MemberStatus, PlanMember, PlanStatus, RoundingMode, advance_cycle_date,
-    preview_member_share_cents,
+    Cadence, CivilDate, MemberStatus, PlanMember, PlanStatus, RoundingMode, advance_cycle_date,
+    preview_member_share_cents, rewind_cycle_date,
 };
 use paynow_qr::PayNowProxy;
 use serde::{Deserialize, Serialize};
@@ -10,8 +10,8 @@ use storage::{PlanPatch, PlanRecord, SqlExecutor};
 
 use crate::callbacks::CallbackAction;
 use crate::commands::{
-    count_active_slots, invite_button_row, plan_location_label, send_private_reply,
-    send_private_reply_for_callback,
+    count_active_slots, invite_button_row, plan_has_dm_members, plan_location_label,
+    send_private_reply, send_private_reply_for_callback,
 };
 use crate::context::{BotContext, BotError, IdGenerator};
 use crate::formatting::{
@@ -56,9 +56,13 @@ pub(crate) struct EditPlanSession {
 }
 
 /// Renders the compact single-plan `⚙️ Manage` hub summary card in Telegram HTML.
-pub fn render_edit_plan_menu(plan_record: &PlanRecord, members: &[PlanMember]) -> String {
+pub fn render_edit_plan_menu(
+    plan_record: &PlanRecord,
+    members: &[PlanMember],
+    has_dm_members: bool,
+) -> String {
     let plan = &plan_record.plan;
-    let location = plan_location_label(plan_record);
+    let location = plan_location_label(plan_record, has_dm_members);
     let active_slots = count_active_slots(plan, members);
     let share_and_seats = match (preview_member_share_cents(plan, members), plan.split_seats) {
         (Some(share), Some(target)) => format!(
@@ -106,9 +110,10 @@ pub fn render_edit_plan_menu(plan_record: &PlanRecord, members: &[PlanMember]) -
 pub fn build_single_plan_edit_keyboard(
     record: &PlanRecord,
     bot_username: &str,
+    today_sgt: CivilDate,
 ) -> InlineKeyboardMarkup {
     let plan_id = &record.plan.id;
-    let mut rows = Vec::with_capacity(5);
+    let mut rows = Vec::with_capacity(6);
 
     let edit_btn = |label: &str, field: &str| {
         callback_button(
@@ -120,43 +125,88 @@ pub fn build_single_plan_edit_keyboard(
         )
     };
 
-    // Row 1: Skip Next Bill (Active only) + Remind
-    let mut row1 = Vec::new();
-    if record.plan.status == PlanStatus::Active
-        && let Some(btn) = edit_btn("⏭ Skip Next Bill", "skip")
-    {
-        row1.push(btn);
-    }
-    if let Some(btn) = callback_button(
-        "🔔 Remind",
-        &CallbackAction::RemindNow {
-            plan_id: plan_id.clone(),
-        },
-    ) {
-        row1.push(btn);
-    }
-    if !row1.is_empty() {
-        rows.push(row1);
+    let can_rewind = record.plan.status == PlanStatus::Active
+        && initial_next_bill_date(today_sgt, record.plan.anchor_day)
+            .is_ok_and(|earliest| record.plan.next_bill_date > earliest);
+
+    if can_rewind {
+        // Row 1: Skip Bill + Rewind Bill
+        let mut row1 = Vec::new();
+        if let Some(btn) = edit_btn("⏭ Skip Bill", "skip") {
+            row1.push(btn);
+        }
+        if let Some(btn) = edit_btn("⏮ Rewind Bill", "rewind") {
+            row1.push(btn);
+        }
+        if !row1.is_empty() {
+            rows.push(row1);
+        }
+
+        // Row 2: Remind + Activity
+        let mut row2 = Vec::new();
+        if let Some(btn) = callback_button(
+            "🔔 Remind",
+            &CallbackAction::RemindNow {
+                plan_id: plan_id.clone(),
+            },
+        ) {
+            row2.push(btn);
+        }
+        if let Some(btn) = callback_button(
+            "📜 Activity",
+            &CallbackAction::History {
+                plan_id: plan_id.clone(),
+            },
+        ) {
+            row2.push(btn);
+        }
+        if !row2.is_empty() {
+            rows.push(row2);
+        }
+
+        // Row 3: Edit Details
+        if let Some(btn) = edit_btn("✏️ Edit Details", "fields") {
+            rows.push(vec![btn]);
+        }
+    } else {
+        // Row 1: Skip Next Bill (Active only) + Remind
+        let mut row1 = Vec::new();
+        if record.plan.status == PlanStatus::Active
+            && let Some(btn) = edit_btn("⏭ Skip Next Bill", "skip")
+        {
+            row1.push(btn);
+        }
+        if let Some(btn) = callback_button(
+            "🔔 Remind",
+            &CallbackAction::RemindNow {
+                plan_id: plan_id.clone(),
+            },
+        ) {
+            row1.push(btn);
+        }
+        if !row1.is_empty() {
+            rows.push(row1);
+        }
+
+        // Row 2: Edit Details + Activity
+        let mut row2 = Vec::new();
+        if let Some(btn) = edit_btn("✏️ Edit Details", "fields") {
+            row2.push(btn);
+        }
+        if let Some(btn) = callback_button(
+            "📜 Activity",
+            &CallbackAction::History {
+                plan_id: plan_id.clone(),
+            },
+        ) {
+            row2.push(btn);
+        }
+        if !row2.is_empty() {
+            rows.push(row2);
+        }
     }
 
-    // Row 2: Edit Details + Activity
-    let mut row2 = Vec::new();
-    if let Some(btn) = edit_btn("✏️ Edit Details", "fields") {
-        row2.push(btn);
-    }
-    if let Some(btn) = callback_button(
-        "📜 Activity",
-        &CallbackAction::History {
-            plan_id: plan_id.clone(),
-        },
-    ) {
-        row2.push(btn);
-    }
-    if !row2.is_empty() {
-        rows.push(row2);
-    }
-
-    // Row 3: Copy Invite + Share
+    // Copy Invite + Share
     if record.plan.status != PlanStatus::Archived {
         rows.push(invite_button_row(
             bot_username,
@@ -167,24 +217,24 @@ pub fn build_single_plan_edit_keyboard(
         ));
     }
 
-    // Row 4: Pause/Resume + Archive
-    let mut row4 = Vec::new();
+    // Pause/Resume + Archive
+    let mut row_toggle = Vec::new();
     let (toggle_label, toggle_field) = if record.plan.status == PlanStatus::Paused {
         ("▶️ Resume", "resume")
     } else {
         ("⏸ Pause", "pause")
     };
     if let Some(btn) = edit_btn(toggle_label, toggle_field) {
-        row4.push(btn);
+        row_toggle.push(btn);
     }
     if let Some(btn) = edit_btn("🗄 Archive", "arch") {
-        row4.push(btn);
+        row_toggle.push(btn);
     }
-    if !row4.is_empty() {
-        rows.push(row4);
+    if !row_toggle.is_empty() {
+        rows.push(row_toggle);
     }
 
-    // Row 5: Back
+    // Back
     if let Some(btn) = callback_button(
         "⬅️ Back",
         &CallbackAction::Nav {
@@ -240,9 +290,13 @@ fn build_edit_details_keyboard(plan_id: &str) -> InlineKeyboardMarkup {
 
 /// Builds the `/editplan` inline keyboard: full 12-control menu when 1 plan is in scope, or a
 /// clean picker with per-plan `⚙️ Edit` + Pause/Resume shortcuts when multiple plans are in scope.
-pub fn build_edit_plan_keyboard(plans: &[PlanRecord], bot_username: &str) -> InlineKeyboardMarkup {
+pub fn build_edit_plan_keyboard(
+    plans: &[PlanRecord],
+    bot_username: &str,
+    today_sgt: CivilDate,
+) -> InlineKeyboardMarkup {
     if plans.len() == 1 {
-        return build_single_plan_edit_keyboard(&plans[0], bot_username);
+        return build_single_plan_edit_keyboard(&plans[0], bot_username, today_sgt);
     }
 
     let mut rows = Vec::with_capacity(plans.len() + 1);
@@ -351,8 +405,10 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
     match field {
         "menu" => {
             let members = ctx.repo.list_plan_members(plan_id).await?;
-            let text = render_edit_plan_menu(&plan_record, &members);
-            let kb = build_single_plan_edit_keyboard(&plan_record, ctx.bot_username);
+            let has_dm_members = plan_has_dm_members(ctx, &plan_record.plan, &members).await?;
+            let text = render_edit_plan_menu(&plan_record, &members, has_dm_members);
+            let kb =
+                build_single_plan_edit_keyboard(&plan_record, ctx.bot_username, ctx.today_sgt());
             if let Some(mid) = dm_edit_message_id(msg) {
                 edit_or_send(ctx, &chat_id_str, mid, text, Some(kb)).await?;
             } else {
@@ -360,6 +416,7 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                     t.contains("Manage Plan")
                         || t.contains("Edit Plan")
                         || t.contains("Edit Details")
+                        || t.contains("Skip Next Bill?")
                         || t.contains("Cadence for ")
                         || t.contains("Split Seats for ")
                         || t.contains("Archive ")
@@ -435,6 +492,71 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                 old_date,
                 plan_record.plan.cadence,
             )?;
+            let old_short = format_short_date(old_date);
+            let new_short = format_short_date(new_date);
+            let text = format!(
+                "⏭ <b>Skip Next Bill?</b>\n<b>{escaped_name}</b>: <code>{old_short}</code> → <code>{new_short}</code>\nNo one will be billed for {old_short}."
+            );
+            let mut row = Vec::new();
+            if let Some(btn) = callback_button(
+                "✅ Yes, Skip",
+                &CallbackAction::Edit {
+                    plan_id: plan_id.to_owned(),
+                    field: "skipok".to_string(),
+                },
+            ) {
+                row.push(btn);
+            }
+            if let Some(btn) = callback_button(
+                "↩️ Cancel",
+                &CallbackAction::Edit {
+                    plan_id: plan_id.to_owned(),
+                    field: "menu".to_string(),
+                },
+            ) {
+                row.push(btn);
+            }
+            let kb = InlineKeyboardMarkup {
+                inline_keyboard: if row.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![row]
+                },
+            };
+            if let Some(mid) = dm_edit_message_id(msg) {
+                edit_or_send(ctx, &chat_id_str, mid, text, Some(kb)).await?;
+            } else {
+                edit_or_send_private(
+                    ctx,
+                    chat_id,
+                    is_private,
+                    query.from.id,
+                    Some(&query.id),
+                    msg.message_id,
+                    text,
+                    Some(kb),
+                )
+                .await?;
+            }
+            answer_callback(ctx, &query.id, "Confirm skip", false, answered).await?;
+        }
+        "skipok" => {
+            if plan_record.plan.status != PlanStatus::Active {
+                answer_callback(
+                    ctx,
+                    &query.id,
+                    "Only active plans can skip the next bill.",
+                    true,
+                    answered,
+                )
+                .await?;
+                return Ok(());
+            }
+            let new_date = advance_cycle_date(
+                plan_record.plan.anchor_day,
+                plan_record.plan.next_bill_date,
+                plan_record.plan.cadence,
+            )?;
             ctx.repo
                 .update_plan(
                     plan_id,
@@ -445,11 +567,61 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                     ctx.now_iso,
                 )
                 .await?;
-            let toast = format!(
-                "Skipped {} → next bill {}.",
-                format_short_date(old_date),
-                format_short_date(new_date),
-            );
+            let toast = format!("Skipped → next bill {}.", format_short_date(new_date));
+            rerender_single_plan_edit(
+                ctx,
+                chat_id,
+                is_private,
+                query.from.id,
+                &query.id,
+                msg.message_id,
+                plan_id,
+                &toast,
+                answered,
+            )
+            .await?;
+        }
+        "rewind" => {
+            if plan_record.plan.status != PlanStatus::Active {
+                answer_callback(
+                    ctx,
+                    &query.id,
+                    "Only active plans can rewind the bill date.",
+                    true,
+                    answered,
+                )
+                .await?;
+                return Ok(());
+            }
+            let earliest = initial_next_bill_date(ctx.today_sgt(), plan_record.plan.anchor_day)?;
+            if plan_record.plan.next_bill_date <= earliest {
+                answer_callback(
+                    ctx,
+                    &query.id,
+                    "Already on the earliest upcoming bill date.",
+                    true,
+                    answered,
+                )
+                .await?;
+                return Ok(());
+            }
+            let rewound = rewind_cycle_date(
+                plan_record.plan.anchor_day,
+                plan_record.plan.next_bill_date,
+                plan_record.plan.cadence,
+            )?
+            .max(earliest);
+            ctx.repo
+                .update_plan(
+                    plan_id,
+                    &PlanPatch {
+                        next_bill_date: Some(rewound),
+                        ..PlanPatch::default()
+                    },
+                    ctx.now_iso,
+                )
+                .await?;
+            let toast = format!("Rewound → next bill {}.", format_short_date(rewound));
             rerender_single_plan_edit(
                 ctx,
                 chat_id,
@@ -846,7 +1018,7 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
             let from_single_menu = msg.text.as_deref().is_some_and(|t| t.contains("PayNow:"));
             if remaining.len() > 1 && !from_single_menu {
                 let text = format!("<b>Edit Plan</b>\n⏸ <b>{escaped_name}</b> paused.");
-                let kb = build_edit_plan_keyboard(&remaining, ctx.bot_username);
+                let kb = build_edit_plan_keyboard(&remaining, ctx.bot_username, ctx.today_sgt());
                 edit_or_send_private(
                     ctx,
                     chat_id,
@@ -904,7 +1076,7 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                 let text = format!(
                     "<b>Edit Plan</b>\n▶️ <b>{escaped_name}</b> resumed. Next bill: <code>{next_bill_date}</code>."
                 );
-                let kb = build_edit_plan_keyboard(&remaining, ctx.bot_username);
+                let kb = build_edit_plan_keyboard(&remaining, ctx.bot_username, ctx.today_sgt());
                 edit_or_send_private(
                     ctx,
                     chat_id,
@@ -992,16 +1164,17 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
                 reload_hosted_plans_in_scope(ctx, &chat_id_str, is_private, &caller_id).await?;
             let text = if remaining.len() == 1 {
                 let members = ctx.repo.list_plan_members(&remaining[0].plan.id).await?;
+                let has_dm_members = plan_has_dm_members(ctx, &remaining[0].plan, &members).await?;
                 format!(
                     "🗄 <b>{escaped_name}</b> archived.\n\n{}",
-                    render_edit_plan_menu(&remaining[0], &members)
+                    render_edit_plan_menu(&remaining[0], &members, has_dm_members)
                 )
             } else if remaining.len() > 1 {
                 format!("<b>Edit Plan</b>\n🗄 <b>{escaped_name}</b> archived.")
             } else {
                 format!("🗄 <b>{escaped_name}</b> archived.")
             };
-            let kb = build_edit_plan_keyboard(&remaining, ctx.bot_username);
+            let kb = build_edit_plan_keyboard(&remaining, ctx.bot_username, ctx.today_sgt());
             edit_or_send_private(
                 ctx,
                 chat_id,
@@ -1308,8 +1481,9 @@ pub(crate) async fn handle_editplan_text_step<E: SqlExecutor, A: TelegramApi, I:
 
     if let Some(updated) = ctx.repo.get_plan(&plan_id).await? {
         let members = ctx.repo.list_plan_members(&plan_id).await?;
-        let menu_text = render_edit_plan_menu(&updated, &members);
-        let kb = build_single_plan_edit_keyboard(&updated, ctx.bot_username);
+        let has_dm_members = plan_has_dm_members(ctx, &updated.plan, &members).await?;
+        let menu_text = render_edit_plan_menu(&updated, &members, has_dm_members);
+        let kb = build_single_plan_edit_keyboard(&updated, ctx.bot_username, ctx.today_sgt());
         send_private_reply(
             ctx,
             chat_id,
@@ -1352,8 +1526,9 @@ async fn rerender_single_plan_edit<E: SqlExecutor, A: TelegramApi, I: IdGenerato
 ) -> Result<(), BotError> {
     if let Some(updated) = ctx.repo.get_plan(plan_id).await? {
         let members = ctx.repo.list_plan_members(plan_id).await?;
-        let text = render_edit_plan_menu(&updated, &members);
-        let kb = build_single_plan_edit_keyboard(&updated, ctx.bot_username);
+        let has_dm_members = plan_has_dm_members(ctx, &updated.plan, &members).await?;
+        let text = render_edit_plan_menu(&updated, &members, has_dm_members);
+        let kb = build_single_plan_edit_keyboard(&updated, ctx.bot_username, ctx.today_sgt());
         edit_or_send_private(
             ctx,
             chat_id,

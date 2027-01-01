@@ -9,7 +9,7 @@ mod types;
 
 pub use calendar::{
     Cadence, CivilDate, advance_cycle_date, days_in_month, format_utc_rfc3339, is_leap_year,
-    sgt_date_and_hour_from_unix_secs,
+    rewind_cycle_date, sgt_date_and_hour_from_unix_secs,
 };
 pub use error::LedgerError;
 pub use ledger::{

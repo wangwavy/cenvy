@@ -4,14 +4,14 @@ use ledger_core::{
 #[cfg(feature = "http-client")]
 use telegram_bot::ReqwestTelegramClient;
 use telegram_bot::{
-    CallbackAction, CopyTextButton, EphemeralMessageParameters, ForceReply, InlineKeyboardButton,
-    InlineKeyboardMarkup, KeyboardButton, KeyboardButtonRequestUsers, MemberBalanceDisplay,
-    PlanStatusSummary, ReceiptVisionProvider, ReminderMember, ReplyKeyboardMarkup,
-    ReplyKeyboardRemove, ReplyMarkup, SendMessageRequest, SendPhotoFileIdRequest, SharedUser,
-    TelegramApiError, TelegramMessage, TelegramMessageEntity, TelegramUpdate, UsersShared,
-    VisionError, build_paynow_reference, decode_callback, encode_callback, escape_html,
-    format_billing_card, format_reminder_text, format_sgd, format_status_text, parse_sgd_to_cents,
-    percent_encode_url_component, telegram_share_url,
+    CallbackAction, CopyTextButton, EditMessageTextRequest, EphemeralMessageParameters, ForceReply,
+    InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, KeyboardButtonRequestUsers,
+    LinkPreviewOptions, MemberBalanceDisplay, PlanStatusSummary, ReceiptVisionProvider,
+    ReminderMember, ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyMarkup, SendMessageRequest,
+    SendPhotoFileIdRequest, SharedUser, TelegramApiError, TelegramMessage, TelegramMessageEntity,
+    TelegramUpdate, UsersShared, VisionError, build_paynow_reference, decode_callback,
+    encode_callback, escape_html, format_billing_card, format_reminder_text, format_sgd,
+    format_status_text, parse_sgd_to_cents, percent_encode_url_component, telegram_share_url,
 };
 
 #[test]
@@ -360,6 +360,26 @@ fn billing_card_and_status_text_escape_html_and_render_masked_proxy() {
             dm_enabled: false,
             is_paused: true,
         },
+        MemberBalanceDisplay {
+            user_id: "1004",
+            display_name: "Dan",
+            username: None,
+            balance_cents: 0,
+            has_pending_claim: false,
+            has_ledger_activity: true,
+            dm_enabled: true,
+            is_paused: false,
+        },
+        MemberBalanceDisplay {
+            user_id: "1005",
+            display_name: "Eve",
+            username: None,
+            balance_cents: 0,
+            has_pending_claim: false,
+            has_ledger_activity: false,
+            dm_enabled: false,
+            is_paused: false,
+        },
     ];
 
     let card = format_billing_card("Family <Plan>", "2026-04", 2100, "+65 **** 4567", &members);
@@ -367,9 +387,12 @@ fn billing_card_and_status_text_escape_html_and_render_masked_proxy() {
     assert!(card.contains("S$21.00"));
     assert!(card.contains("Alice &lt;Host&gt;"));
     assert!(card.contains("Bob &amp; Co"));
-    assert!(card.contains("S$7.00"));
+    assert!(card.contains("— Owes <b>S$7.00</b> ⏳"));
+    assert!(card.contains("— Credit <b>S$3.50</b> ⏸"));
+    assert!(card.contains("Dan</a> — Paid"));
+    assert!(card.contains("Eve</a> — Unbilled"));
     assert!(card.contains("+65 **** 4567"));
-    assert!(!card.contains("✓"));
+    assert!(!card.contains("✅"));
     assert!(!card.contains("⚠"));
 
     let host_status = format_status_text(&[PlanStatusSummary {
@@ -379,7 +402,7 @@ fn billing_card_and_status_text_escape_html_and_render_masked_proxy() {
         total_cents: 2100,
         next_bill_date: CivilDate::new(2026, 5, 1).expect("valid date"),
         proxy_mask: "+65 **** 4567",
-        location_label: "Group: Flatmates & Co",
+        location_label: "Flatmates & Co + DM",
         per_person_cents: Some(700),
         active_slots: 2,
         split_seats: Some(3),
@@ -389,23 +412,25 @@ fn billing_card_and_status_text_escape_html_and_render_masked_proxy() {
     }]);
     assert!(host_status.contains("<b>Family &lt;Plan&gt;</b> · Monthly"));
     assert!(host_status.contains("<b>S$21.00</b> (S$7.00 ea · 2/3 seats)"));
-    assert!(host_status.contains("Next: 1 May 2026 · 📍 Group: Flatmates &amp; Co"));
+    assert!(host_status.contains("Next: 1 May 2026 · 📍 Flatmates &amp; Co + DM"));
     assert!(host_status.contains("Last bill: 2026-04 (2 billed)"));
     assert!(
         !host_status.contains("+65 **** 4567"),
         "/status omits PayNow mask (lives in Manage & QRs): {host_status}"
     );
     assert!(host_status.contains("Bob &amp; Co"));
-    assert!(host_status.contains("<b>S$7.00</b> ⏳ ✓"));
-    assert!(host_status.contains("+S$3.50 ⏸ ⚠"));
-    assert!(host_status.contains("<i>✓ Bot DM on · ⚠ Not registered</i>"));
-    // Host's own row should show `host` and not carry a registration badge.
+    assert!(host_status.contains("— Owes <b>S$7.00</b> ⏳ ✅"));
+    assert!(host_status.contains("— Credit <b>S$3.50</b> ⏸ ⚠️"));
+    assert!(host_status.contains("Dan</a> — Paid ✅"));
+    assert!(host_status.contains("Eve</a> — Unbilled ⚠️"));
+    assert!(host_status.contains("<i>✅ Bot DM on · ⚠️ Not registered</i>"));
+    // Host's own row should show `Host` and not carry a registration badge.
     let alice_line = host_status
         .lines()
         .find(|l| l.contains("Alice &lt;Host&gt;"))
         .expect("alice line");
-    assert!(alice_line.contains("— host"));
-    assert!(!alice_line.contains('✓') && !alice_line.contains('⚠'));
+    assert!(alice_line.contains("— Host"));
+    assert!(!alice_line.contains("✅") && !alice_line.contains('⚠'));
 
     // Non-host view omits registration badges and legend.
     let member_status = format_status_text(&[PlanStatusSummary {
@@ -424,7 +449,7 @@ fn billing_card_and_status_text_escape_html_and_render_masked_proxy() {
         members: &members,
     }]);
     assert!(member_status.contains("Next: 1 May 2026 · 📍 DM only"));
-    assert!(!member_status.contains("✓"));
+    assert!(!member_status.contains("✅"));
     assert!(!member_status.contains("⚠"));
     assert!(!member_status.contains("Bot DM on"));
 }
@@ -491,10 +516,27 @@ fn telegram_api_models_and_errors_serialize() {
             callback_query_id: Some("cq-1".to_string()),
             replace_callback_query_message: Some(false),
         }),
+        link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
     };
     let json = serde_json::to_value(&req).expect("serialize request");
     assert_eq!(json["ephemeral_message_parameters"]["receiver_user_id"], 7);
     assert_eq!(json["reply_markup"]["inline_keyboard"][0][0]["text"], "Pay");
+    assert_eq!(json["link_preview_options"]["is_disabled"], true);
+
+    let edit_req = EditMessageTextRequest {
+        chat_id: "-100123".to_string(),
+        message_id: 42,
+        text: "Updated".to_string(),
+        parse_mode: Some("HTML"),
+        reply_markup: None,
+        link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+    };
+    let edit_json = serde_json::to_value(&edit_req).expect("serialize edit request");
+    assert_eq!(edit_json["link_preview_options"]["is_disabled"], true);
+
+    let default_req = SendMessageRequest::default();
+    let default_json = serde_json::to_value(&default_req).expect("serialize default request");
+    assert!(default_json.get("link_preview_options").is_none());
 
     let force_reply = ReplyMarkup::ForceReply(ForceReply {
         force_reply: true,

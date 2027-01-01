@@ -23,8 +23,8 @@ use crate::scheduler::{billing_card_keyboard, enqueue_dm_billing_card};
 use crate::setup_flow::{callback_button, edit_or_send, setup_session_key, start_new_plan_flow};
 use crate::telegram_api::{
     EditMessageTextRequest, EphemeralMessageParameters, InlineKeyboardButton, InlineKeyboardMarkup,
-    ReplyKeyboardRemove, ReplyMarkup, SendDocumentRequest, SendMessageRequest, SendPhotoRequest,
-    TelegramApi, TelegramMessage, TelegramUser, telegram_share_url,
+    LinkPreviewOptions, ReplyKeyboardRemove, ReplyMarkup, SendDocumentRequest, SendMessageRequest,
+    SendPhotoRequest, TelegramApi, TelegramMessage, TelegramUser, telegram_share_url,
 };
 
 const MAX_SYNC_BILLNOW_DM_PHOTOS: usize = 10;
@@ -44,19 +44,41 @@ pub(crate) fn count_active_slots(plan: &Plan, members: &[PlanMember]) -> u64 {
     (unique_billable.len() as u64).saturating_add(u64::from(plan.host_participates))
 }
 
-pub(crate) fn plan_location_label(record: &PlanRecord) -> String {
+pub(crate) fn plan_location_label(record: &PlanRecord, has_dm_members: bool) -> String {
     if !record.plan.chat_id.starts_with('-') {
-        "DM only".to_string()
-    } else if let Some(title) = record
+        return "DM only".to_string();
+    }
+    let title = record
         .chat_title
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        format!("Group: {title}")
-    } else {
-        "Group".to_string()
+        .filter(|s| !s.is_empty());
+    match (title, has_dm_members) {
+        (Some(t), true) => format!("{t} + DM"),
+        (None, true) => "Group + DM".to_string(),
+        (Some(t), false) => t.to_string(),
+        (None, false) => "Group".to_string(),
     }
+}
+
+pub(crate) async fn plan_has_dm_members<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    plan: &Plan,
+    members: &[PlanMember],
+) -> Result<bool, BotError> {
+    if !plan.chat_id.starts_with('-') {
+        return Ok(false);
+    }
+    let non_host_ids: Vec<&str> = members
+        .iter()
+        .filter(|m| m.status != MemberStatus::Removed && m.user_id != plan.host_user_id)
+        .map(|m| m.user_id.as_str())
+        .collect();
+    if non_host_ids.is_empty() {
+        return Ok(false);
+    }
+    let users = ctx.repo.get_users_by_ids(&non_host_ids).await?;
+    Ok(users.values().any(|u| u.dm_enabled))
 }
 
 /// Parses a Telegram slash command, stripping an optional `@bot_username` suffix.
@@ -416,6 +438,7 @@ async fn handle_start_join_deeplink<E: SqlExecutor, A: TelegramApi, I: IdGenerat
                 reply_to_message_id: None,
                 reply_markup: None,
                 ephemeral: None,
+                link_preview_options: Some(LinkPreviewOptions::disabled()),
             })
             .await
             && err.is_forbidden()
@@ -760,6 +783,7 @@ pub(crate) async fn refresh_cycle_summary_card<E: SqlExecutor, A: TelegramApi, I
             text: summary_text,
             parse_mode: Some("HTML"),
             reply_markup: Some(summary_kb),
+            link_preview_options: Some(LinkPreviewOptions::disabled()),
         })
         .await;
 
@@ -1050,6 +1074,7 @@ struct OwnedMemberDisplay {
 
 struct PlanStatusInputs {
     user_ids: Vec<String>,
+    non_host_member_ids: Vec<String>,
     nicknames: BTreeMap<String, String>,
     paused_users: BTreeSet<String>,
     balances: BTreeMap<String, i64>,
@@ -1058,7 +1083,6 @@ struct PlanStatusInputs {
     pending_count: usize,
     caller_balance_cents: i64,
     caller_pending_claim_id: Option<String>,
-    location_label: String,
     per_person_cents: Option<u64>,
     active_slots: u64,
     latest_cycle_key: Option<String>,
@@ -1209,7 +1233,13 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
         let mut seen = BTreeSet::new();
         let mut paused_users = BTreeSet::new();
         let mut user_ids = Vec::new();
+        let mut non_host_member_ids = Vec::new();
         for member in &members {
+            if member.status != MemberStatus::Removed
+                && member.user_id != plan_rec.plan.host_user_id
+            {
+                non_host_member_ids.push(member.user_id.clone());
+            }
             if is_dm_plan_non_host && Some(member.user_id.as_str()) != caller_id_str.as_deref() {
                 continue;
             }
@@ -1245,10 +1275,10 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
 
         let active_slots = count_active_slots(&plan_rec.plan, &members);
         let per_person_cents = preview_member_share_cents(&plan_rec.plan, &members);
-        let location_label = plan_location_label(plan_rec);
 
         per_plan_inputs.push(PlanStatusInputs {
             user_ids,
+            non_host_member_ids,
             nicknames,
             paused_users,
             balances,
@@ -1257,7 +1287,6 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
             pending_count,
             caller_balance_cents,
             caller_pending_claim_id,
-            location_label,
             per_person_cents,
             active_slots,
             latest_cycle_key,
@@ -1271,10 +1300,16 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
 
     let mut owned_members_per_plan: Vec<Vec<OwnedMemberDisplay>> =
         Vec::with_capacity(per_plan_inputs.len());
+    let mut location_labels: Vec<String> = Vec::with_capacity(per_plan_inputs.len());
     let mut cycle_summaries: Vec<Option<String>> = Vec::with_capacity(per_plan_inputs.len());
     let mut kb_meta: Vec<PlanKeyboardMeta> = Vec::with_capacity(per_plan_inputs.len());
 
-    for inputs in &per_plan_inputs {
+    for (rec, inputs) in visible_plans.iter().zip(per_plan_inputs.iter()) {
+        let has_dm_members = inputs
+            .non_host_member_ids
+            .iter()
+            .any(|uid| users_by_id.get(uid).is_some_and(|u| u.dm_enabled));
+        location_labels.push(plan_location_label(rec, has_dm_members));
         let rows: Vec<OwnedMemberDisplay> = inputs
             .user_ids
             .iter()
@@ -1357,7 +1392,7 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
                 total_cents: rec.plan.total_cents,
                 next_bill_date: rec.plan.next_bill_date,
                 proxy_mask: &rec.paynow_proxy_mask,
-                location_label: &per_plan_inputs[idx].location_label,
+                location_label: &location_labels[idx],
                 per_person_cents: per_plan_inputs[idx].per_person_cents,
                 active_slots: per_plan_inputs[idx].active_slots,
                 split_seats: rec.plan.split_seats,
@@ -1936,8 +1971,9 @@ pub(crate) async fn send_editplan_view<E: SqlExecutor, A: TelegramApi, I: IdGene
     if hosted.len() == 1 {
         let single = &hosted[0];
         let members = ctx.repo.list_plan_members(&single.plan.id).await?;
-        let text = render_edit_plan_menu(single, &members);
-        let kb = build_single_plan_edit_keyboard(single, ctx.bot_username);
+        let has_dm_members = plan_has_dm_members(ctx, &single.plan, &members).await?;
+        let text = render_edit_plan_menu(single, &members, has_dm_members);
+        let kb = build_single_plan_edit_keyboard(single, ctx.bot_username, ctx.today_sgt());
         if let Some(mid) = edit_message_id.filter(|_| is_private) {
             edit_or_send(ctx, &chat_id_str, mid, text, Some(kb)).await?;
         } else {
@@ -1973,7 +2009,7 @@ pub(crate) async fn send_editplan_view<E: SqlExecutor, A: TelegramApi, I: IdGene
         ));
     }
 
-    let kb = build_edit_plan_keyboard(&hosted, ctx.bot_username);
+    let kb = build_edit_plan_keyboard(&hosted, ctx.bot_username, ctx.today_sgt());
     if let Some(mid) = edit_message_id.filter(|_| is_private) {
         edit_or_send(ctx, &chat_id_str, mid, lines.join("\n"), Some(kb)).await?;
     } else {
@@ -2285,6 +2321,7 @@ pub(crate) async fn cancel_setup_for_user<E: SqlExecutor, A: TelegramApi, I: IdG
                 reply_to_message_id,
                 reply_markup,
                 ephemeral: None,
+                link_preview_options: Some(LinkPreviewOptions::disabled()),
             })
             .await?;
         return Ok(());
@@ -2481,6 +2518,7 @@ pub(crate) async fn send_private_reply_for_callback<
                 reply_to_message_id,
                 reply_markup,
                 ephemeral: None,
+                link_preview_options: Some(LinkPreviewOptions::disabled()),
             })
             .await?;
         return Ok(sent);
@@ -2499,6 +2537,7 @@ pub(crate) async fn send_private_reply_for_callback<
                     callback_query_id: Some(cq_id.to_owned()),
                     replace_callback_query_message: None,
                 }),
+                link_preview_options: Some(LinkPreviewOptions::disabled()),
             }
         } else {
             SendMessageRequest {
@@ -2512,6 +2551,7 @@ pub(crate) async fn send_private_reply_for_callback<
                     callback_query_id: None,
                     replace_callback_query_message: None,
                 }),
+                link_preview_options: Some(LinkPreviewOptions::disabled()),
             }
         };
 
@@ -2535,6 +2575,7 @@ pub(crate) async fn send_private_reply_for_callback<
                         reply_to_message_id: None,
                         reply_markup: reply_markup.clone(),
                         ephemeral: None,
+                        link_preview_options: Some(LinkPreviewOptions::disabled()),
                     })
                     .await
                 {
@@ -2560,6 +2601,7 @@ pub(crate) async fn send_private_reply_for_callback<
             reply_to_message_id,
             reply_markup,
             ephemeral: None,
+            link_preview_options: Some(LinkPreviewOptions::disabled()),
         })
         .await?;
     Ok(sent)
@@ -2581,6 +2623,7 @@ async fn send_html<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
             reply_to_message_id,
             reply_markup,
             ephemeral: None,
+            link_preview_options: Some(LinkPreviewOptions::disabled()),
         })
         .await?;
     Ok(sent)

@@ -1,6 +1,6 @@
 use ledger_core::{
     Cadence, CivilDate, LedgerError, advance_cycle_date, days_in_month, format_utc_rfc3339,
-    is_leap_year, sgt_date_and_hour_from_unix_secs,
+    is_leap_year, rewind_cycle_date, sgt_date_and_hour_from_unix_secs,
 };
 
 #[test]
@@ -147,6 +147,82 @@ fn advance_cycle_date_clamps_and_snaps_back() {
     let dec_2099 = CivilDate::new(9999, 12, 1).unwrap();
     assert_eq!(
         advance_cycle_date(1, dec_2099, Cadence::Monthly),
+        Err(LedgerError::InvalidDate)
+    );
+}
+
+#[test]
+fn rewind_cycle_date_clamps_snaps_back_and_rejects_underflow() {
+    // Monthly anchor_day = 31: 2027-03-31 -> 2027-02-28 -> 2027-01-31 -> 2026-12-31
+    let mar_31_2027 = CivilDate::new(2027, 3, 31).unwrap();
+    let feb_28_2027 = rewind_cycle_date(31, mar_31_2027, Cadence::Monthly).unwrap();
+    assert_eq!(feb_28_2027, CivilDate::new(2027, 2, 28).unwrap());
+    let jan_31_2027 = rewind_cycle_date(31, feb_28_2027, Cadence::Monthly).unwrap();
+    assert_eq!(jan_31_2027, CivilDate::new(2027, 1, 31).unwrap());
+    let dec_31_2026 = rewind_cycle_date(31, jan_31_2027, Cadence::Monthly).unwrap();
+    assert_eq!(dec_31_2026, CivilDate::new(2026, 12, 31).unwrap());
+
+    // Leap year monthly anchor_day = 31: 2028-03-31 -> 2028-02-29 -> 2028-01-31
+    let mar_31_2028 = CivilDate::new(2028, 3, 31).unwrap();
+    let feb_29_2028 = rewind_cycle_date(31, mar_31_2028, Cadence::Monthly).unwrap();
+    assert_eq!(feb_29_2028, CivilDate::new(2028, 2, 29).unwrap());
+    assert_eq!(
+        rewind_cycle_date(31, feb_29_2028, Cadence::Monthly).unwrap(),
+        CivilDate::new(2028, 1, 31).unwrap()
+    );
+
+    // Quarterly: 2027-04-30 -> 2027-01-31, 2027-02-28 -> 2026-11-30
+    assert_eq!(
+        rewind_cycle_date(31, CivilDate::new(2027, 4, 30).unwrap(), Cadence::Quarterly).unwrap(),
+        CivilDate::new(2027, 1, 31).unwrap()
+    );
+    assert_eq!(
+        rewind_cycle_date(31, feb_28_2027, Cadence::Quarterly).unwrap(),
+        CivilDate::new(2026, 11, 30).unwrap()
+    );
+
+    // Semiannual: 2028-02-29 -> 2027-08-31
+    assert_eq!(
+        rewind_cycle_date(31, feb_29_2028, Cadence::Semiannual).unwrap(),
+        CivilDate::new(2027, 8, 31).unwrap()
+    );
+
+    // Yearly: 2029-02-28 (anchor 31) -> 2028-02-29 -> 2027-02-28
+    let feb_28_2029 = CivilDate::new(2029, 2, 28).unwrap();
+    assert_eq!(
+        rewind_cycle_date(31, feb_28_2029, Cadence::Yearly).unwrap(),
+        feb_29_2028
+    );
+    assert_eq!(
+        rewind_cycle_date(31, feb_29_2028, Cadence::Yearly).unwrap(),
+        feb_28_2027
+    );
+
+    // Reject invalid anchor_day
+    assert_eq!(
+        rewind_cycle_date(0, mar_31_2027, Cadence::Monthly),
+        Err(LedgerError::InvalidAnchorDay)
+    );
+    assert_eq!(
+        rewind_cycle_date(32, mar_31_2027, Cadence::Monthly),
+        Err(LedgerError::InvalidAnchorDay)
+    );
+
+    // Reject year underflow below 1970, while allowing 1970-02 -> 1970-01
+    assert_eq!(
+        rewind_cycle_date(15, CivilDate::new(1970, 2, 15).unwrap(), Cadence::Monthly),
+        Ok(CivilDate::new(1970, 1, 15).unwrap())
+    );
+    assert_eq!(
+        rewind_cycle_date(15, CivilDate::new(1970, 1, 15).unwrap(), Cadence::Monthly),
+        Err(LedgerError::InvalidDate)
+    );
+    assert_eq!(
+        rewind_cycle_date(15, CivilDate::new(1970, 3, 15).unwrap(), Cadence::Quarterly),
+        Err(LedgerError::InvalidDate)
+    );
+    assert_eq!(
+        rewind_cycle_date(15, CivilDate::new(1970, 12, 15).unwrap(), Cadence::Yearly),
         Err(LedgerError::InvalidDate)
     );
 }

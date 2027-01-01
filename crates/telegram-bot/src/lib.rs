@@ -33,10 +33,10 @@ pub use telegram_api::ReqwestTelegramClient;
 pub use telegram_api::{
     AnswerCallbackQueryRequest, CopyTextButton, EditMessageTextRequest, EphemeralMessageParameters,
     ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
-    KeyboardButtonRequestUsers, ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyMarkup,
-    SendDocumentRequest, SendMessageRequest, SendPhotoFileIdRequest, SendPhotoRequest, SharedUser,
-    TelegramApi, TelegramApiError, TelegramCallbackQuery, TelegramChat, TelegramMessage,
-    TelegramMessageEntity, TelegramPhotoSize, TelegramUpdate, TelegramUser, UsersShared,
-    percent_encode_url_component, telegram_share_url,
+    KeyboardButtonRequestUsers, LinkPreviewOptions, ReplyKeyboardMarkup, ReplyKeyboardRemove,
+    ReplyMarkup, SendDocumentRequest, SendMessageRequest, SendPhotoFileIdRequest, SendPhotoRequest,
+    SharedUser, TelegramApi, TelegramApiError, TelegramCallbackQuery, TelegramChat,
+    TelegramMessage, TelegramMessageEntity, TelegramPhotoSize, TelegramUpdate, TelegramUser,
+    UsersShared, percent_encode_url_component, telegram_share_url,
 };
 pub use vision::{ReceiptVisionProvider, VisionError};

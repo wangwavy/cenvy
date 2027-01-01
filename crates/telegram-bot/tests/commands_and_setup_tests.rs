@@ -11,11 +11,11 @@ use storage::{
 };
 use telegram_bot::{
     AnswerCallbackQueryRequest, BotContext, CallbackAction, CopyTextButton, EditMessageTextRequest,
-    EphemeralMessageParameters, ForceReply, IdGenerator, ReplyKeyboardRemove, ReplyMarkup,
-    SendDocumentRequest, SendMessageRequest, SendPhotoFileIdRequest, SendPhotoRequest, SharedUser,
-    TelegramApi, TelegramApiError, TelegramCallbackQuery, TelegramChat, TelegramMessage,
-    TelegramMessageEntity, TelegramUpdate, TelegramUser, UsersShared, decode_callback,
-    encode_callback, handle_callback_query, handle_command, handle_edit_callback,
+    EphemeralMessageParameters, ForceReply, IdGenerator, LinkPreviewOptions, ReplyKeyboardRemove,
+    ReplyMarkup, SendDocumentRequest, SendMessageRequest, SendPhotoFileIdRequest, SendPhotoRequest,
+    SharedUser, TelegramApi, TelegramApiError, TelegramCallbackQuery, TelegramChat,
+    TelegramMessage, TelegramMessageEntity, TelegramUpdate, TelegramUser, UsersShared,
+    decode_callback, encode_callback, handle_callback_query, handle_command, handle_edit_callback,
     handle_setup_callback, handle_setup_text_reply, handle_telegram_update, parse_command,
     setup_session_key,
 };
@@ -2860,12 +2860,12 @@ async fn dm_status_snooze_and_billnow_multi_plan_guards() {
         assert!(
             status
                 .text
-                .contains(r#"<a href="https://t.me/alice3001">Alice</a> — host"#)
+                .contains(r#"<a href="https://t.me/alice3001">Alice</a> — Host"#)
         );
         assert!(
             status
                 .text
-                .contains(r#"<a href="https://t.me/bob3002">Bob</a> — unbilled"#)
+                .contains(r#"<a href="https://t.me/bob3002">Bob</a> — Unbilled"#)
         );
         let Some(ReplyMarkup::InlineKeyboard(kb)) = &status.reply_markup else {
             panic!("expected keyboard on dm /status");
@@ -4968,7 +4968,12 @@ async fn rich_status_renders_location_share_seats_cycle_summary_dm_badges_and_ac
     {
         let msgs = api.sent_messages.lock().expect("lock");
         let last = msgs.last().expect("msg");
-        assert!(last.text.contains("📍 Group: Flatmates"), "{}", last.text);
+        assert_eq!(
+            last.link_preview_options,
+            Some(LinkPreviewOptions { is_disabled: true }),
+            "send_status_view must disable link previews"
+        );
+        assert!(last.text.contains("📍 Flatmates + DM"), "{}", last.text);
         assert!(
             last.text.contains("<b>S$21.00</b> (S$5.25 ea · 3/4 seats)"),
             "{}",
@@ -4979,11 +4984,12 @@ async fn rich_status_renders_location_share_seats_cycle_summary_dm_badges_and_ac
             "{}",
             last.text
         );
-        assert!(last.text.contains(" ✓"), "{}", last.text);
-        assert!(last.text.contains(" ⚠"), "{}", last.text);
+        assert!(last.text.contains(" ✅"), "{}", last.text);
+        assert!(last.text.contains(" ⚠️"), "{}", last.text);
         assert!(last.text.contains("⏸"), "{}", last.text);
         assert!(
-            last.text.contains("<i>✓ Bot DM on · ⚠ Not registered</i>"),
+            last.text
+                .contains("<i>✅ Bot DM on · ⚠️ Not registered</i>"),
             "{}",
             last.text
         );
@@ -5024,8 +5030,8 @@ async fn rich_status_renders_location_share_seats_cycle_summary_dm_badges_and_ac
     {
         let msgs = api.sent_messages.lock().expect("lock");
         let last = msgs.last().expect("msg");
-        assert!(!last.text.contains(" ✓"));
-        assert!(!last.text.contains(" ⚠"));
+        assert!(!last.text.contains(" ✅"));
+        assert!(!last.text.contains(" ⚠️"));
         let Some(ReplyMarkup::InlineKeyboard(kb)) = &last.reply_markup else {
             panic!("expected inline keyboard");
         };
@@ -5133,7 +5139,7 @@ async fn full_twelve_control_edit_plan_hub_from_group_and_dm_blocks_cross_group(
     {
         let msgs = api.sent_messages.lock().expect("lock");
         let hub = msgs.last().expect("hub");
-        assert!(hub.text.contains("📍 Group: Flatmates"), "{}", hub.text);
+        assert!(hub.text.contains("📍 Flatmates\n"), "{}", hub.text);
         assert!(hub.text.contains("PayNow: <code>"), "{}", hub.text);
         let Some(ReplyMarkup::InlineKeyboard(kb)) = &hub.reply_markup else {
             panic!("expected manage hub keyboard");
@@ -5894,7 +5900,7 @@ async fn billnow_unfilled_seats_warning_billnow_confirm_and_live_billing_card_re
         .find(|e| e.message_id == saved_msg_id)
         .expect("expected live billing card edit on summary_message_id");
     assert!(
-        live_edit.text.contains("Alice") && live_edit.text.contains("paid"),
+        live_edit.text.contains("Alice") && live_edit.text.contains("— Paid"),
         "live billing card should reflect paid balance: {}",
         live_edit.text
     );
@@ -7332,24 +7338,24 @@ async fn status_and_members_render_host_not_billed_yet_settled_and_username_link
         let msgs = api.sent_messages.lock().expect("lock");
         let text = &msgs.last().expect("status").text;
         assert!(
-            text.contains(r#"• <a href="https://t.me/host_one">HostOne</a> — host"#),
+            text.contains(r#"• <a href="https://t.me/host_one">HostOne</a> — Host"#),
             "expected host label: {text}"
         );
         assert!(
-            !text.contains("HostOne</a> — paid"),
+            !text.contains("HostOne</a> — Paid"),
             "host must not be labelled paid: {text}"
         );
         assert!(
-            text.contains(r#"• <a href="https://t.me/alice_u">Alice</a> — unbilled ✓"#),
+            text.contains(r#"• <a href="https://t.me/alice_u">Alice</a> — Unbilled ✅"#),
             "expected Alice unbilled with t.me link: {text}"
         );
         assert!(
-            text.contains(r#"• <a href="tg://user?id=7103">Bob NoHandle</a> — unbilled ⚠"#),
+            text.contains(r#"• <a href="tg://user?id=7103">Bob NoHandle</a> — Unbilled ⚠️"#),
             "expected Bob unbilled with tg:// fallback: {text}"
         );
     }
 
-    // 2. Members list & single member view also show `host` / `unbilled` and @username links.
+    // 2. Members list & single member view also show `Host` / `Unbilled` and @username links.
     handle_callback_query(
         &callback_query(
             "cb-lbl-list",
@@ -7369,14 +7375,14 @@ async fn status_and_members_render_host_not_billed_yet_settled_and_username_link
     {
         let edits = api.edited_messages.lock().expect("lock");
         let list_text = &edits.last().expect("list edit").text;
-        assert!(list_text.contains(r#"• <a href="https://t.me/host_one">HostOne</a> — host"#));
-        assert!(list_text.contains(r#"• <a href="https://t.me/alice_u">Alice</a> — unbilled ✓"#));
+        assert!(list_text.contains(r#"• <a href="https://t.me/host_one">HostOne</a> — Host"#));
+        assert!(list_text.contains(r#"• <a href="https://t.me/alice_u">Alice</a> — Unbilled ✅"#));
         assert!(
-            list_text.contains(r#"• <a href="tg://user?id=7103">Bob NoHandle</a> — unbilled ⚠"#)
+            list_text.contains(r#"• <a href="tg://user?id=7103">Bob NoHandle</a> — Unbilled ⚠️"#)
         );
     }
 
-    // 3. After billing Alice and confirming her payment, Alice shows `paid` while Bob still shows `unbilled`!
+    // 3. After billing Alice and confirming her payment, Alice shows `Paid` while Bob still shows `Unbilled`!
     repo.append_ledger_entry(&LedgerEntry {
         id: "led-lbl-1".to_string(),
         plan_id: "pln-ux-lbl".to_string(),
@@ -7411,14 +7417,14 @@ async fn status_and_members_render_host_not_billed_yet_settled_and_username_link
         let msgs = api.sent_messages.lock().expect("lock");
         let text = &msgs.last().expect("status").text;
         assert!(
-            text.contains(r#"• <a href="https://t.me/alice_u">Alice</a> — paid ✓"#),
+            text.contains(r#"• <a href="https://t.me/alice_u">Alice</a> — Paid ✅"#),
             "expected Alice paid after payment: {text}"
         );
         assert!(
-            text.contains(r#"• <a href="tg://user?id=7103">Bob NoHandle</a> — unbilled ⚠"#),
+            text.contains(r#"• <a href="tg://user?id=7103">Bob NoHandle</a> — Unbilled ⚠️"#),
             "expected Bob still unbilled: {text}"
         );
-        assert!(text.contains(r#"• <a href="https://t.me/host_one">HostOne</a> — host"#));
+        assert!(text.contains(r#"• <a href="https://t.me/host_one">HostOne</a> — Host"#));
     }
 
     handle_callback_query(
@@ -7441,8 +7447,8 @@ async fn status_and_members_render_host_not_billed_yet_settled_and_username_link
         let edits = api.edited_messages.lock().expect("lock");
         let text = &edits.last().expect("view edit").text;
         assert!(text.contains(r#"<a href="https://t.me/alice_u">Alice</a>"#));
-        assert!(text.contains("Balance: paid"), "got: {text}");
-        assert!(text.contains("Bot DM: ✓ Registered"), "got: {text}");
+        assert!(text.contains("Balance: Paid"), "got: {text}");
+        assert!(text.contains("Bot DM: ✅ Registered"), "got: {text}");
     }
     let _ = (alice, bob);
 }
@@ -7737,7 +7743,7 @@ async fn member_charge_share_and_custom_charge_unsettle_with_guards_and_card_ref
         assert!(
             edits.iter().any(|e| e.chat_id == host.id.to_string()
                 && e.message_id == 80
-                && e.text.contains("owes <b>S$5.00</b>")),
+                && e.text.contains("Owes <b>S$5.00</b>")),
             "expected in-place member view refresh: {edits:?}"
         );
     }
@@ -8150,7 +8156,7 @@ async fn skip_next_bill_advances_date_without_billing_and_enforces_guards() {
         host_participates: true,
         split_seats: Some(2),
         reminder_days: vec![3, 7],
-        next_bill_date: CivilDate::new(2027, 1, 3).expect("date"),
+        next_bill_date: CivilDate::new(2026, 4, 3).expect("date"),
         now_iso: NOW_ISO.to_string(),
     })
     .await
@@ -8162,10 +8168,14 @@ async fn skip_next_bill_advances_date_without_billing_and_enforces_guards() {
         .await
         .expect("alice member");
 
-    // 1. Guards: non-host and cross-group are rejected without advancing next_bill_date.
-    for (cq_id, caller, chat_id) in [
-        ("cb-skip-nonhost", member.clone(), group_a),
-        ("cb-skip-xgrp", host.clone(), group_b),
+    // 1. Guards: non-host and cross-group are rejected for skip, skipok, and rewind without mutating DB.
+    for (cq_id, caller, chat_id, field) in [
+        ("cb-skip-nonhost", member.clone(), group_a, "skip"),
+        ("cb-skip-xgrp", host.clone(), group_b, "skip"),
+        ("cb-skipok-nonhost", member.clone(), group_a, "skipok"),
+        ("cb-skipok-xgrp", host.clone(), group_b, "skipok"),
+        ("cb-rewind-nonhost", member.clone(), group_a, "rewind"),
+        ("cb-rewind-xgrp", host.clone(), group_b, "rewind"),
     ] {
         handle_callback_query(
             &callback_query(
@@ -8175,7 +8185,7 @@ async fn skip_next_bill_advances_date_without_billing_and_enforces_guards() {
                 50,
                 &CallbackAction::Edit {
                     plan_id: "pln-skip".to_string(),
-                    field: "skip".to_string(),
+                    field: field.to_string(),
                 },
             ),
             &ctx,
@@ -8197,15 +8207,84 @@ async fn skip_next_bill_advances_date_without_billing_and_enforces_guards() {
                 .expect("plan")
                 .plan
                 .next_bill_date,
-            CivilDate::new(2027, 1, 3).expect("unchanged")
+            CivilDate::new(2026, 4, 3).expect("unchanged")
         );
     }
 
-    // 2. Host taps Skip Next Bill in DM -> advances next_bill_date by 1 cycle, NO cycle/debits,
-    //    answers "Skipped 3 Jan 2027 → next bill 3 Feb 2027.", and refreshes Manage hub in-place!
+    // 2. At earliest upcoming bill date (2026-04-03 for today 2026-04-01, anchor_day 3):
+    //    Manage hub omits Rewind Bill, and direct `rewind` refuses to move into the past!
     handle_callback_query(
         &callback_query(
-            "cb-skip-ok",
+            "cb-menu-earliest",
+            host.clone(),
+            host.id,
+            77,
+            &CallbackAction::Edit {
+                plan_id: "pln-skip".to_string(),
+                field: "menu".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("menu at earliest");
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        let menu = edits.last().expect("menu edit");
+        let kb = menu.reply_markup.as_ref().expect("kb");
+        let labels: Vec<&str> = kb
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .map(|b| b.text.as_str())
+            .collect();
+        assert!(labels.contains(&"⏭ Skip Next Bill"), "labels: {labels:?}");
+        assert!(!labels.contains(&"⏮ Rewind Bill"), "labels: {labels:?}");
+    }
+
+    handle_callback_query(
+        &callback_query(
+            "cb-rewind-earliest",
+            host.clone(),
+            host.id,
+            77,
+            &CallbackAction::Edit {
+                plan_id: "pln-skip".to_string(),
+                field: "rewind".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("rewind blocked at earliest");
+    {
+        let ans = api
+            .answered_callbacks
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("ans")
+            .clone();
+        assert_eq!(
+            ans.text.as_deref(),
+            Some("Already on the earliest upcoming bill date.")
+        );
+        assert_eq!(ans.show_alert, Some(true));
+        assert_eq!(
+            repo.get_plan("pln-skip")
+                .await
+                .expect("get")
+                .expect("plan")
+                .plan
+                .next_bill_date,
+            CivilDate::new(2026, 4, 3).expect("still earliest")
+        );
+    }
+
+    // 3. Step 1: Host taps `skip` -> does NOT mutate DB, shows confirmation card with Yes, Skip & Cancel!
+    handle_callback_query(
+        &callback_query(
+            "cb-skip-step1",
             host.clone(),
             host.id,
             77,
@@ -8217,12 +8296,96 @@ async fn skip_next_bill_advances_date_without_billing_and_enforces_guards() {
         &ctx,
     )
     .await
-    .expect("host skip");
+    .expect("host skip step 1");
+
+    assert_eq!(
+        repo.get_plan("pln-skip")
+            .await
+            .expect("get")
+            .expect("plan")
+            .plan
+            .next_bill_date,
+        CivilDate::new(2026, 4, 3).expect("step 1 must not mutate DB")
+    );
+    {
+        let ans = api
+            .answered_callbacks
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("ans")
+            .clone();
+        assert_eq!(ans.text.as_deref(), Some("Confirm skip"));
+        assert_eq!(ans.show_alert, Some(false));
+        let edits = api.edited_messages.lock().expect("lock");
+        let confirm = edits.last().expect("confirm card");
+        assert_eq!(confirm.message_id, 77);
+        assert_eq!(
+            confirm.link_preview_options,
+            Some(LinkPreviewOptions { is_disabled: true })
+        );
+        assert!(confirm.text.contains("⏭ <b>Skip Next Bill?</b>"));
+        assert!(
+            confirm.text.contains(
+                "<b>Cloud Storage</b>: <code>3 Apr 2026</code> → <code>3 May 2026</code>"
+            ),
+            "{}",
+            confirm.text
+        );
+        assert!(
+            confirm
+                .text
+                .contains("No one will be billed for 3 Apr 2026.")
+        );
+        let kb = confirm.reply_markup.as_ref().expect("confirm kb");
+        assert_eq!(kb.inline_keyboard.len(), 1);
+        assert_eq!(kb.inline_keyboard[0].len(), 2);
+        assert_eq!(kb.inline_keyboard[0][0].text, "✅ Yes, Skip");
+        assert_eq!(
+            kb.inline_keyboard[0][0]
+                .callback_data
+                .as_deref()
+                .and_then(decode_callback),
+            Some(CallbackAction::Edit {
+                plan_id: "pln-skip".to_string(),
+                field: "skipok".to_string(),
+            })
+        );
+        assert_eq!(kb.inline_keyboard[0][1].text, "↩️ Cancel");
+        assert_eq!(
+            kb.inline_keyboard[0][1]
+                .callback_data
+                .as_deref()
+                .and_then(decode_callback),
+            Some(CallbackAction::Edit {
+                plan_id: "pln-skip".to_string(),
+                field: "menu".to_string(),
+            })
+        );
+    }
+
+    // 4. Step 2: Host confirms `skipok` -> advances next_bill_date to 3 May 2026, NO cycle/debits,
+    //    answers "Skipped → next bill 3 May 2026.", refreshes Manage hub in-place WITH `⏮ Rewind Bill`!
+    handle_callback_query(
+        &callback_query(
+            "cb-skip-step2",
+            host.clone(),
+            host.id,
+            77,
+            &CallbackAction::Edit {
+                plan_id: "pln-skip".to_string(),
+                field: "skipok".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("host skip step 2");
 
     let updated = repo.get_plan("pln-skip").await.expect("get").expect("plan");
     assert_eq!(
         updated.plan.next_bill_date,
-        CivilDate::new(2027, 2, 3).expect("feb 3")
+        CivilDate::new(2026, 5, 3).expect("may 3")
     );
     assert_eq!(updated.plan.cycle_count, 0);
     assert!(
@@ -8246,25 +8409,88 @@ async fn skip_next_bill_advances_date_without_billing_and_enforces_guards() {
             .last()
             .expect("ans")
             .clone();
-        assert_eq!(
-            ans.text.as_deref(),
-            Some("Skipped 3 Jan 2027 → next bill 3 Feb 2027.")
-        );
+        assert_eq!(ans.text.as_deref(), Some("Skipped → next bill 3 May 2026."));
         assert_eq!(ans.show_alert, Some(false));
         let edits = api.edited_messages.lock().expect("lock");
         let last_edit = edits.last().expect("manage hub refreshed");
         assert_eq!(last_edit.message_id, 77);
         assert!(last_edit.text.contains("<b>Manage Plan</b>"));
-        assert!(last_edit.text.contains("3 Feb 2027"));
+        assert!(last_edit.text.contains("3 May 2026"));
+        let kb = last_edit.reply_markup.as_ref().expect("kb");
+        assert_eq!(kb.inline_keyboard[0][0].text, "⏭ Skip Bill");
+        assert_eq!(kb.inline_keyboard[0][1].text, "⏮ Rewind Bill");
+        assert_eq!(kb.inline_keyboard[1][0].text, "🔔 Remind");
+        assert_eq!(kb.inline_keyboard[1][1].text, "📜 Activity");
     }
 
-    // 3. Paused and archived plans reject Skip Next Bill.
-    for (status, expected_msg) in [
+    // 5. Rewind steps next_bill_date back to 3 Apr 2026 (earliest) and hides `⏮ Rewind Bill` again!
+    handle_callback_query(
+        &callback_query(
+            "cb-rewind-ok",
+            host.clone(),
+            host.id,
+            77,
+            &CallbackAction::Edit {
+                plan_id: "pln-skip".to_string(),
+                field: "rewind".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("host rewind");
+
+    assert_eq!(
+        repo.get_plan("pln-skip")
+            .await
+            .expect("get")
+            .expect("plan")
+            .plan
+            .next_bill_date,
+        CivilDate::new(2026, 4, 3).expect("rewound to earliest")
+    );
+    {
+        let ans = api
+            .answered_callbacks
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("ans")
+            .clone();
+        assert_eq!(ans.text.as_deref(), Some("Rewound → next bill 3 Apr 2026."));
+        assert_eq!(ans.show_alert, Some(false));
+        let edits = api.edited_messages.lock().expect("lock");
+        let last_edit = edits.last().expect("manage hub refreshed after rewind");
+        assert!(last_edit.text.contains("3 Apr 2026"));
+        let kb = last_edit.reply_markup.as_ref().expect("kb");
+        assert!(
+            !kb.inline_keyboard
+                .iter()
+                .flatten()
+                .any(|b| b.text == "⏮ Rewind Bill")
+        );
+    }
+
+    // 6. Paused and archived plans reject skip, skipok, and rewind.
+    for (status, field, expected_msg) in [
         (
             PlanStatus::Paused,
+            "skip",
             "Only active plans can skip the next bill.",
         ),
-        (PlanStatus::Archived, "Plan is archived."),
+        (
+            PlanStatus::Paused,
+            "skipok",
+            "Only active plans can skip the next bill.",
+        ),
+        (
+            PlanStatus::Paused,
+            "rewind",
+            "Only active plans can rewind the bill date.",
+        ),
+        (PlanStatus::Archived, "skip", "Plan is archived."),
+        (PlanStatus::Archived, "skipok", "Plan is archived."),
+        (PlanStatus::Archived, "rewind", "Plan is archived."),
     ] {
         repo.update_plan(
             "pln-skip",
@@ -8284,13 +8510,13 @@ async fn skip_next_bill_advances_date_without_billing_and_enforces_guards() {
                 77,
                 &CallbackAction::Edit {
                     plan_id: "pln-skip".to_string(),
-                    field: "skip".to_string(),
+                    field: field.to_string(),
                 },
             ),
             &ctx,
         )
         .await
-        .expect("blocked skip");
+        .expect("blocked skip/rewind");
         let ans = api
             .answered_callbacks
             .lock()
@@ -8307,7 +8533,7 @@ async fn skip_next_bill_advances_date_without_billing_and_enforces_guards() {
                 .expect("plan")
                 .plan
                 .next_bill_date,
-            CivilDate::new(2027, 2, 3).expect("unchanged")
+            CivilDate::new(2026, 4, 3).expect("unchanged")
         );
     }
 }
@@ -8517,7 +8743,7 @@ async fn member_nickname_set_clear_renders_in_status_members_pending_and_blocks_
         let msgs = api.sent_messages.lock().expect("lock");
         let text = &msgs.last().expect("status").text;
         assert!(
-            text.contains(r#"• <a href="tg://user?id=8202">Marcus</a> — unbilled ⚠"#),
+            text.contains(r#"• <a href="tg://user?id=8202">Marcus</a> — Unbilled ⚠️"#),
             "expected Marcus in /status: {text}"
         );
         assert!(
@@ -8547,7 +8773,7 @@ async fn member_nickname_set_clear_renders_in_status_members_pending_and_blocks_
         let edit = edits.last().expect("list edit");
         assert!(
             edit.text
-                .contains(r#"• <a href="tg://user?id=8202">Marcus</a> — unbilled ⚠"#)
+                .contains(r#"• <a href="tg://user?id=8202">Marcus</a> — Unbilled ⚠️"#)
         );
         let kb = edit.reply_markup.as_ref().expect("kb");
         assert!(
@@ -8584,7 +8810,7 @@ async fn member_nickname_set_clear_renders_in_status_members_pending_and_blocks_
         assert!(edit.text.contains("Telegram: 1️⃣"), "got: {}", edit.text);
         assert!(
             edit.text
-                .contains("Bot DM: ⚠ Not registered (share invite link)"),
+                .contains("Bot DM: ⚠️ Not registered (share invite link)"),
             "got: {}",
             edit.text
         );
@@ -8665,7 +8891,7 @@ async fn member_nickname_set_clear_renders_in_status_members_pending_and_blocks_
         let msgs = api.sent_messages.lock().expect("lock");
         let text = &msgs.last().expect("status").text;
         assert!(
-            text.contains(r#"• <a href="tg://user?id=8202">1️⃣</a> — unbilled ⏳ ⚠"#),
+            text.contains(r#"• <a href="tg://user?id=8202">1️⃣</a> — Unbilled ⏳ ⚠️"#),
             "expected restored emoji display name: {text}"
         );
         assert!(!text.contains("Marcus"), "nickname must be cleared: {text}");
@@ -8793,31 +9019,36 @@ async fn mobile_status_layout_badges_short_date_labels_and_four_button_cap() {
         "PayNow mask omitted on /status: {}",
         status.text
     );
+    assert_eq!(
+        status.link_preview_options,
+        Some(LinkPreviewOptions { is_disabled: true }),
+        "send_status_view must disable link previews"
+    );
     assert!(
         status
             .text
-            .contains(r#"• <a href="https://t.me/host8301">Host</a> — host"#),
+            .contains(r#"• <a href="https://t.me/host8301">Host</a> — Host"#),
         "{}",
         status.text
     );
     assert!(
         status
             .text
-            .contains(r#"• <a href="https://t.me/paid8302">PaidFriend</a> — paid ✓"#),
+            .contains(r#"• <a href="https://t.me/paid8302">PaidFriend</a> — Paid ✅"#),
         "{}",
         status.text
     );
     assert!(
         status
             .text
-            .contains(r#"• <a href="tg://user?id=8303">NewFriend</a> — unbilled ⚠"#),
+            .contains(r#"• <a href="tg://user?id=8303">NewFriend</a> — Unbilled ⚠️"#),
         "{}",
         status.text
     );
     assert!(
         status
             .text
-            .contains("\n\n<i>✓ Bot DM on · ⚠ Not registered</i>"),
+            .contains("\n\n<i>✅ Bot DM on · ⚠️ Not registered</i>"),
         "{}",
         status.text
     );
@@ -8845,4 +9076,188 @@ async fn mobile_status_layout_badges_short_date_labels_and_four_button_cap() {
     );
     assert_eq!(kb.inline_keyboard[2].len(), 1);
     assert_eq!(kb.inline_keyboard[2][0].text, "➕ New Plan");
+}
+
+#[tokio::test]
+async fn hybrid_location_label_distinguishes_dm_only_group_and_group_plus_dm() {
+    let repo = setup_repo().await;
+    let api = MockTelegramApi::new();
+    let ids = SeqIdGen::new();
+    let ctx = BotContext {
+        repo: &repo,
+        api: &api,
+        ids: &ids,
+        bot_username: "CenvyBot",
+        now_unix_secs: NOW_UNIX,
+        now_iso: NOW_ISO,
+    };
+
+    let host = user(8401, "Host", Some("host8401"));
+    let dm_member = user(8402, "DmFriend", Some("dm8402"));
+    let grp_member = user(8403, "GrpFriend", None);
+    repo.upsert_user(
+        "8401",
+        "Host",
+        Some("host8401"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("host");
+    repo.upsert_user(
+        "8402",
+        "DmFriend",
+        Some("dm8402"),
+        Some(true),
+        Some(NOW_ISO),
+        NOW_ISO,
+    )
+    .await
+    .expect("dm member");
+    repo.upsert_user("8403", "GrpFriend", None, Some(false), None, NOW_ISO)
+        .await
+        .expect("grp member");
+
+    let proxy = PayNowProxy::parse("91234567").expect("proxy");
+    // 1. Untitled group plan with no DM-enabled non-host member -> "Group"
+    repo.create_plan(&CreatePlanInput {
+        id: "pln-loc-grp".to_string(),
+        chat_id: "-108401".to_string(),
+        chat_title: None,
+        name: "Untitled Group Plan".to_string(),
+        host_user_id: "8401".to_string(),
+        proxy: proxy.clone(),
+        total_cents: 1000,
+        cadence: Cadence::Monthly,
+        anchor_day: 5,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        host_participates: true,
+        split_seats: Some(2),
+        reminder_days: vec![3, 7],
+        next_bill_date: CivilDate::new(2026, 4, 5).expect("date"),
+        now_iso: NOW_ISO.to_string(),
+    })
+    .await
+    .expect("create untitled group plan");
+    repo.upsert_plan_member("pln-loc-grp", "8401", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("host member");
+    repo.upsert_plan_member("pln-loc-grp", "8403", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("grp member");
+
+    handle_command(&ctx, &dm_msg(1, host.clone(), "/status"))
+        .await
+        .expect("status untitled group");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let last = msgs.last().expect("msg");
+        assert!(last.text.contains("📍 Group\n"), "{}", last.text);
+        assert_eq!(
+            last.link_preview_options,
+            Some(LinkPreviewOptions { is_disabled: true })
+        );
+    }
+
+    handle_callback_query(
+        &callback_query(
+            "cb-loc-menu-1",
+            host.clone(),
+            host.id,
+            50,
+            &CallbackAction::Edit {
+                plan_id: "pln-loc-grp".to_string(),
+                field: "menu".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("manage untitled group");
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        let last = edits.last().expect("edit");
+        assert!(last.text.contains("📍 Group\n"), "{}", last.text);
+        assert_eq!(
+            last.link_preview_options,
+            Some(LinkPreviewOptions { is_disabled: true })
+        );
+    }
+
+    // 2. Adding a DM-enabled non-host member switches untitled group to "Group + DM"
+    repo.upsert_plan_member("pln-loc-grp", "8402", MemberStatus::Active, NOW_ISO)
+        .await
+        .expect("add dm member");
+
+    handle_command(&ctx, &dm_msg(2, host.clone(), "/status"))
+        .await
+        .expect("status untitled group + dm");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let last = msgs.last().expect("msg");
+        assert!(last.text.contains("📍 Group + DM\n"), "{}", last.text);
+    }
+
+    handle_callback_query(
+        &callback_query(
+            "cb-loc-menu-2",
+            host.clone(),
+            host.id,
+            50,
+            &CallbackAction::Edit {
+                plan_id: "pln-loc-grp".to_string(),
+                field: "menu".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("manage untitled group + dm");
+    {
+        let edits = api.edited_messages.lock().expect("lock");
+        let last = edits.last().expect("edit");
+        assert!(last.text.contains("📍 Group + DM\n"), "{}", last.text);
+    }
+
+    // 3. Setting a group title shows "{title} + DM" when DM member active, and "{title}" when removed
+    repo.update_plan(
+        "pln-loc-grp",
+        &PlanPatch {
+            chat_title: Some("SG Housemates".to_string()),
+            ..PlanPatch::default()
+        },
+        NOW_ISO,
+    )
+    .await
+    .expect("set title");
+
+    handle_command(&ctx, &dm_msg(3, host.clone(), "/status"))
+        .await
+        .expect("status titled group + dm");
+    assert!(
+        api.sent_messages
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("msg")
+            .text
+            .contains("📍 SG Housemates + DM\n")
+    );
+
+    repo.upsert_plan_member("pln-loc-grp", "8402", MemberStatus::Removed, NOW_ISO)
+        .await
+        .expect("remove dm member");
+
+    handle_command(&ctx, &dm_msg(4, host.clone(), "/status"))
+        .await
+        .expect("status titled group only");
+    {
+        let msgs = api.sent_messages.lock().expect("lock");
+        let last = msgs.last().expect("msg");
+        assert!(last.text.contains("📍 SG Housemates\n"), "{}", last.text);
+        assert!(!last.text.contains("SG Housemates + DM"), "{}", last.text);
+    }
+
+    let _ = (dm_member, grp_member);
 }

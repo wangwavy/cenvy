@@ -189,6 +189,44 @@ pub fn advance_cycle_date(
     CivilDate::new(target_year, target_month, target_day)
 }
 
+/// Rewinds `current` by one `cadence` step, clamping to the month's length using `anchor_day`.
+pub fn rewind_cycle_date(
+    anchor_day: u8,
+    current: CivilDate,
+    cadence: Cadence,
+) -> Result<CivilDate, LedgerError> {
+    if !(1..=31).contains(&anchor_day) {
+        return Err(LedgerError::InvalidAnchorDay);
+    }
+
+    let months_to_sub: u32 = match cadence {
+        Cadence::Monthly => 1,
+        Cadence::Quarterly => 3,
+        Cadence::Semiannual => 6,
+        Cadence::Yearly => 12,
+    };
+
+    let zero_based_month = u32::from(current.month - 1);
+    let current_total_months = u32::from(current.year)
+        .checked_mul(12)
+        .and_then(|m| m.checked_add(zero_based_month))
+        .ok_or(LedgerError::ArithmeticOverflow)?;
+    let target_total_months = current_total_months
+        .checked_sub(months_to_sub)
+        .ok_or(LedgerError::InvalidDate)?;
+
+    let target_year =
+        u16::try_from(target_total_months / 12).map_err(|_| LedgerError::InvalidDate)?;
+    if target_year < MIN_YEAR {
+        return Err(LedgerError::InvalidDate);
+    }
+    let target_month =
+        u8::try_from(target_total_months % 12 + 1).map_err(|_| LedgerError::InvalidDate)?;
+    let max_day = days_in_month(target_year, target_month)?;
+    let target_day = anchor_day.min(max_day);
+    CivilDate::new(target_year, target_month, target_day)
+}
+
 fn parse_ascii_u16(digits: &[u8]) -> Result<u16, LedgerError> {
     let mut acc: u16 = 0;
     for &byte in digits {

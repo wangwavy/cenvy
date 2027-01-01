@@ -9,9 +9,9 @@ A fast, clean-room **Rust** Telegram bot (`@CenvyBot`) for friends in Singapore 
 | # | Crate | Responsibility | Status |
 | :-: | :--- | :--- | :--- |
 | 1 | `crates/paynow-qr` | Zero-runtime-dependency, `#![forbid(unsafe_code)]` EMVCo/SGQR PayNow TLV + ISO/IEC 18004 QR (v1–v10 ECC-M) + 1-bit PNG renderer (~220 µs in release) | Complete (34/34 tests) |
-| 2 | `crates/ledger-core` | Zero-I/O SGT calendar math, integer-cent splitting, pay-ahead/arrears ledger, claim transitions, escalating reminders, AI receipt verifier | Complete (45/45 tests) |
+| 2 | `crates/ledger-core` | Zero-I/O SGT calendar math, integer-cent splitting, pay-ahead/arrears ledger, claim transitions, escalating reminders, AI receipt verifier | Complete (46/46 tests) |
 | 3 | `crates/storage` | SQLite / Cloudflare D1 repository, AES-256-GCM proxy encryption, idempotent outbox, PDPA `/export` & `/forget` | Complete (51/51 tests) |
-| 4 | `crates/telegram-bot` | Telegram Bot API 10.5 client, DM/group setup, private-in-group ephemeral replies & PayNow QRs, `copy_text`/share invite buttons, 1-tap nav, `/billnow`, 2-step settlement | Complete (110/110 tests) |
+| 4 | `crates/telegram-bot` | Telegram Bot API 10.5 client, DM/group setup, private-in-group ephemeral replies & PayNow QRs, `copy_text`/share invite buttons, 1-tap nav, `/billnow`, 2-step settlement | Complete (111/111 tests) |
 | 5 | `crates/runtime` | Dual-target runtime (`--no-default-features` WASM/Workers core + portable native Axum/SQLite binary, local `poll` mode, `cenvy` CLI, `Dockerfile`, and `wrangler.toml` template awaiting the `workers-rs` WASM shim) | Complete (35/35 tests) |
 
 ## Quick Start (Run `@CenvyBot` Locally)

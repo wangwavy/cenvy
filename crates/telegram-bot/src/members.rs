@@ -26,9 +26,9 @@ use crate::setup_flow::{
     setup_session_key,
 };
 use crate::telegram_api::{
-    InlineKeyboardMarkup, KeyboardButton, KeyboardButtonRequestUsers, ReplyKeyboardMarkup,
-    ReplyKeyboardRemove, ReplyMarkup, SendMessageRequest, TelegramApi, TelegramCallbackQuery,
-    TelegramMessage, TelegramUser, UsersShared,
+    InlineKeyboardMarkup, KeyboardButton, KeyboardButtonRequestUsers, LinkPreviewOptions,
+    ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyMarkup, SendMessageRequest, TelegramApi,
+    TelegramCallbackQuery, TelegramMessage, TelegramUser, UsersShared,
 };
 
 pub(crate) const FLOW_ADD_MEMBER: &str = "add_member";
@@ -1150,6 +1150,7 @@ async fn handle_add_member_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenera
                 reply_to_message_id: Some(msg.message_id),
                 reply_markup: Some(add_member_picker_keyboard(session.request_id)),
                 ephemeral: None,
+                link_preview_options: Some(LinkPreviewOptions::disabled()),
             })
             .await?;
         session.prompt_message_id = message_id_opt(&sent);
@@ -1722,6 +1723,7 @@ async fn start_add_member_picker<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
             reply_to_message_id,
             reply_markup: Some(kb),
             ephemeral: None,
+            link_preview_options: Some(LinkPreviewOptions::disabled()),
         })
         .await?;
 
@@ -1791,10 +1793,10 @@ async fn render_members_list<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 format_user_mention_with_username(&member.user_id, &display_name, username);
             let paused_tag = if is_paused { " ⏸" } else { "" };
             if is_host {
-                let _ = writeln!(text, "• {mention} — host{paused_tag}");
+                let _ = writeln!(text, "• {mention} — Host{paused_tag}");
             } else {
                 has_non_host = true;
-                let reg_badge = if dm_enabled { " ✓" } else { " ⚠" };
+                let reg_badge = if dm_enabled { " ✅" } else { " ⚠️" };
                 let bal_text = format_member_compact_status(bal, has_ledger_activity);
                 let _ = writeln!(text, "• {mention} — {bal_text}{paused_tag}{reg_badge}");
             }
@@ -1802,17 +1804,17 @@ async fn render_members_list<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
             if idx < MAX_MEMBER_LIST_BUTTONS {
                 let short_name = truncate_label(&display_name, 16);
                 let bal_or_status = if is_host {
-                    "host".to_string()
+                    "Host".to_string()
                 } else if is_paused {
-                    "⏸ paused".to_string()
+                    "⏸ Paused".to_string()
                 } else if bal > 0 {
                     format_sgd(bal)
                 } else if bal < 0 {
                     format!("+{}", format_sgd_abs(bal))
                 } else if !has_ledger_activity {
-                    "unbilled".to_string()
+                    "Unbilled".to_string()
                 } else {
-                    "paid".to_string()
+                    "Paid".to_string()
                 };
                 if let Some(btn) = callback_button(
                     format!("👤 {short_name} ({bal_or_status})"),
@@ -1860,7 +1862,7 @@ async fn render_members_list<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
 
     let mut rendered = text.trim_end().to_string();
     if has_non_host {
-        rendered.push_str("\n\n<i>✓ Bot DM on · ⚠ Not registered</i>");
+        rendered.push_str("\n\n<i>✅ Bot DM on · ⚠️ Not registered</i>");
     }
 
     Ok((
@@ -1909,9 +1911,9 @@ async fn render_single_member_view<E: SqlExecutor, A: TelegramApi, I: IdGenerato
         None => "Not enrolled",
     };
     let dm_label = if dm_enabled {
-        "✓ Registered"
+        "✅ Registered"
     } else {
-        "⚠ Not registered (share invite link)"
+        "⚠️ Not registered (share invite link)"
     };
     let bal_summary = format_member_balance_label(bal, is_host, has_ledger_activity);
     let mention = format_user_mention_with_username(target_uid, &display_name, username);
@@ -2312,6 +2314,7 @@ async fn send_remove_keyboard_message<E: SqlExecutor, A: TelegramApi, I: IdGener
             reply_to_message_id,
             reply_markup,
             ephemeral: None,
+            link_preview_options: Some(LinkPreviewOptions::disabled()),
         })
         .await?;
     Ok(())
@@ -2332,27 +2335,27 @@ async fn save_add_member_session<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
 
 fn format_member_compact_status(bal: i64, has_ledger_activity: bool) -> String {
     if bal > 0 {
-        format!("<b>{}</b>", format_sgd(bal))
+        format!("Owes <b>{}</b>", format_sgd(bal))
     } else if bal < 0 {
-        format!("+{}", format_sgd_abs(bal))
+        format!("Credit <b>{}</b>", format_sgd_abs(bal))
     } else if !has_ledger_activity {
-        "unbilled".to_string()
+        "Unbilled".to_string()
     } else {
-        "paid".to_string()
+        "Paid".to_string()
     }
 }
 
 fn format_member_balance_label(bal: i64, is_host: bool, has_ledger_activity: bool) -> String {
     if is_host {
-        "host".to_string()
+        "Host".to_string()
     } else if bal > 0 {
-        format!("owes <b>{}</b>", format_sgd(bal))
+        format!("Owes <b>{}</b>", format_sgd(bal))
     } else if bal < 0 {
-        format!("credit <b>{}</b>", format_sgd_abs(bal))
+        format!("Credit <b>{}</b>", format_sgd_abs(bal))
     } else if !has_ledger_activity {
-        "unbilled".to_string()
+        "Unbilled".to_string()
     } else {
-        "paid".to_string()
+        "Paid".to_string()
     }
 }
 

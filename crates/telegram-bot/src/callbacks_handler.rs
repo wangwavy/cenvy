@@ -33,8 +33,8 @@ use crate::setup_flow::{
 };
 use crate::telegram_api::{
     AnswerCallbackQueryRequest, EphemeralMessageParameters, InlineKeyboardButton,
-    InlineKeyboardMarkup, ReplyMarkup, SendMessageRequest, SendPhotoRequest, TelegramApi,
-    TelegramCallbackQuery, TelegramMessage, TelegramUser,
+    InlineKeyboardMarkup, LinkPreviewOptions, ReplyMarkup, SendMessageRequest, SendPhotoRequest,
+    TelegramApi, TelegramCallbackQuery, TelegramMessage, TelegramUser,
 };
 
 pub(crate) const FLOW_CONFIRM_CUSTOM_AMT: &str = "confirm_custom_amt";
@@ -734,6 +734,7 @@ async fn handle_qr<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
             reply_to_message_id: None,
             reply_markup: Some(ReplyMarkup::InlineKeyboard(kb)),
             ephemeral: None,
+            link_preview_options: Some(LinkPreviewOptions::disabled()),
         })
         .await?;
 
@@ -876,6 +877,7 @@ async fn handle_paid<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 reply_to_message_id: None,
                 reply_markup: Some(ReplyMarkup::InlineKeyboard(card_kb.clone())),
                 ephemeral: None,
+                link_preview_options: Some(LinkPreviewOptions::disabled()),
             })
             .await;
         if let Err(ref err) = res
@@ -903,6 +905,7 @@ async fn handle_paid<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                     reply_to_message_id: None,
                     reply_markup: Some(ReplyMarkup::InlineKeyboard(card_kb.clone())),
                     ephemeral: None,
+                    link_preview_options: Some(LinkPreviewOptions::disabled()),
                 })
                 .await
             {
@@ -928,6 +931,7 @@ async fn handle_paid<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                     reply_to_message_id: None,
                     reply_markup: Some(ReplyMarkup::InlineKeyboard(card_kb.clone())),
                     ephemeral: None,
+                    link_preview_options: Some(LinkPreviewOptions::disabled()),
                 })
                 .await
                 .map(|_| ())
@@ -942,6 +946,7 @@ async fn handle_paid<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 reply_to_message_id: None,
                 reply_markup: Some(ReplyMarkup::InlineKeyboard(card_kb.clone())),
                 ephemeral: None,
+                link_preview_options: Some(LinkPreviewOptions::disabled()),
             })
             .await
             .map(|_| ());
@@ -958,6 +963,7 @@ async fn handle_paid<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                     reply_to_message_id: None,
                     reply_markup: Some(ReplyMarkup::InlineKeyboard(card_kb)),
                     ephemeral: None,
+                    link_preview_options: Some(LinkPreviewOptions::disabled()),
                 })
                 .await
             && err.is_forbidden()
@@ -1167,6 +1173,7 @@ async fn handle_confirm_claim_step1<E: SqlExecutor, A: TelegramApi, I: IdGenerat
                 reply_to_message_id: None,
                 reply_markup: Some(ReplyMarkup::InlineKeyboard(kb)),
                 ephemeral: None,
+                link_preview_options: Some(LinkPreviewOptions::disabled()),
             })
             .await?;
     }
@@ -1462,6 +1469,7 @@ pub(crate) async fn handle_confirm_custom_amt_text_reply<
             reply_to_message_id: Some(msg.message_id),
             reply_markup: None,
             ephemeral: None,
+            link_preview_options: Some(LinkPreviewOptions::disabled()),
         })
         .await?;
 
@@ -1476,6 +1484,7 @@ pub(crate) async fn handle_confirm_custom_amt_text_reply<
                 reply_to_message_id: None,
                 reply_markup: None,
                 ephemeral: None,
+                link_preview_options: Some(LinkPreviewOptions::disabled()),
             })
             .await;
     }
@@ -1916,6 +1925,7 @@ async fn handle_review_claim<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                     reply_to_message_id: None,
                     reply_markup: None,
                     ephemeral: None,
+                    link_preview_options: Some(LinkPreviewOptions::disabled()),
                 })
                 .await;
         }
@@ -1928,6 +1938,7 @@ async fn handle_review_claim<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 reply_to_message_id: None,
                 reply_markup: None,
                 ephemeral: None,
+                link_preview_options: Some(LinkPreviewOptions::disabled()),
             })
             .await?;
     }
@@ -2042,6 +2053,7 @@ async fn handle_bulk_confirm_step1<E: SqlExecutor, A: TelegramApi, I: IdGenerato
                 reply_to_message_id: None,
                 reply_markup: Some(ReplyMarkup::InlineKeyboard(kb)),
                 ephemeral: None,
+                link_preview_options: Some(LinkPreviewOptions::disabled()),
             })
             .await?;
     }
@@ -2161,6 +2173,7 @@ async fn handle_bulk_confirm_step2<E: SqlExecutor, A: TelegramApi, I: IdGenerato
                     reply_to_message_id: None,
                     reply_markup: None,
                     ephemeral: None,
+                    link_preview_options: Some(LinkPreviewOptions::disabled()),
                 })
                 .await;
         }
@@ -2173,6 +2186,7 @@ async fn handle_bulk_confirm_step2<E: SqlExecutor, A: TelegramApi, I: IdGenerato
                 reply_to_message_id: None,
                 reply_markup: None,
                 ephemeral: None,
+                link_preview_options: Some(LinkPreviewOptions::disabled()),
             })
             .await?;
     }
@@ -2699,6 +2713,7 @@ async fn handle_remind_now_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerat
                 reply_to_message_id: None,
                 reply_markup: Some(ReplyMarkup::InlineKeyboard(kb.clone())),
                 ephemeral: None,
+                link_preview_options: Some(LinkPreviewOptions::disabled()),
             })
             .await?;
 
@@ -2720,6 +2735,7 @@ async fn handle_remind_now_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerat
                         reply_to_message_id: None,
                         reply_markup: Some(ReplyMarkup::InlineKeyboard(kb.clone())),
                         ephemeral: None,
+                        link_preview_options: Some(LinkPreviewOptions::disabled()),
                     })
                     .await
                     && err.is_forbidden()
@@ -2760,6 +2776,7 @@ async fn handle_remind_now_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerat
                         reply_to_message_id: None,
                         reply_markup: Some(ReplyMarkup::InlineKeyboard(kb.clone())),
                         ephemeral: None,
+                        link_preview_options: Some(LinkPreviewOptions::disabled()),
                     })
                     .await
                 {
@@ -2894,6 +2911,7 @@ pub(crate) async fn notify_member_dm_best_effort<E: SqlExecutor, A: TelegramApi,
             reply_to_message_id: None,
             reply_markup: None,
             ephemeral: None,
+            link_preview_options: Some(LinkPreviewOptions::disabled()),
         })
         .await
         && err.is_forbidden()
