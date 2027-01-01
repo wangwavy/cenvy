@@ -1,42 +1,39 @@
-﻿# Sub-Project 5 Design Spec: `apps/worker`
+﻿# Sub-Project 5 Design Spec: `crates/runtime` (Rust)
 
 **Parent Spec:** [Master Research & Architecture](2027-01-01-master-research-and-architecture.md)  
-**Purpose:** Deployable $0/month Cloudflare Workers + D1 + Cron Trigger runtime wiring all 4 library sub-projects together, plus a lightweight Node.js local/self-host server adapter and deployment/verification tooling.
+**Purpose:** Deployable, `#![forbid(unsafe_code)]` Rust 2024 runtime wiring all four library crates (`paynow-qr`, `ledger-core`, `storage`, `telegram-bot`) into a transport-agnostic core (`--no-default-features` WASM/Cloudflare Workers-ready), a portable native Axum + SQLite single-binary server with built-in local `getUpdates` long-polling mode, and real-bank PayNow QR test-vector generation + deployment configs (`wrangler.toml`, `Dockerfile`, `.env.example`).
 
 ---
 
 ## 1. Goals, Non-Goals & Anti-Goals
 * **Goals:**
-  * Run 100% on **Cloudflare Workers Free + D1 Free + 1 Cron Trigger** (`*/15 * * * *`) with zero paid Cloudflare features (no Durable Objects, no Queues, no Workflows).
-  * Expose `POST /webhook` with constant-time validation of Telegram's `X-Telegram-Bot-Api-Secret-Token` header; return `401` on invalid secret and `200 OK` quickly on valid updates.
-  * Expose `GET /health` returning `{ ok: true, service: 'cenvy', db: 'ok' }` (verifying D1 connectivity with `SELECT 1`).
-  * Execute `scheduled()` Cron handler every 15 minutes:
-    * Runs billing generation when SGT clock >= `09:00` (idempotent per `YYYY-MM` cycle key, so running every 15 min is safe and catches missed ticks!).
-    * Drains up to **20** due `outbox_messages` per tick (<= 25 total subrequests â€” safely half of Workers Free's 50-subrequest limit).
-    * Handles Telegram `429 Too Many Requests` by backing off `next_attempt_at` using `parameters.retry_after`, and marks permanent `403` DM blocks by flipping `dm_enabled = 0` and falling back to group delivery!
-  * Provide a thin **Node.js HTTP + polling/cron adapter** (`apps/worker/src/node-server.ts`) so contributors (or a future proprietary VPS/Docker deployment) can run the exact same bot locally or on Oracle Always Free / Fly.io with zero vendor lock-in!
-  * Include a **live bank-testing CLI script** (`scripts/generate-test-qrs.ts`) that renders real test PayNow QRs (mobile with/without `Tag 62/01` reference, fixed vs editable, with/without expiry) for manual verification on DBS digibank, PayLah!, OCBC Digital, and UOB TMRW before inviting friends.
+  * Zero `unsafe` code (`#![forbid(unsafe_code)]`), zero panics in library code, MIT/Apache-2.0 dependencies only.
+  * Transport-agnostic `RuntimeApp<E, A>` compiling cleanly with `--no-default-features` (no Axum/Tokio/SQLite dependencies) so it can be embedded directly in a `wasm32` Cloudflare Worker or any HTTP host.
+  * Expose `POST /webhook` with constant-time validation of Telegram's `X-Telegram-Bot-Api-Secret-Token` header; return `401` on invalid/missing secret, `413` on bodies `> 1 MiB`, `400` on malformed JSON, `405` on non-POST, and `200 OK` on valid updates.
+  * Expose `GET /health` returning `200 { "ok": true, "service": "cenvy", "db": "ok" }` (verifying DB connectivity with `SELECT 1`) or `503 { "ok": false, "service": "cenvy", "db": "error" }` on DB failure.
+  * Execute scheduled Cron tick every 15 minutes (`*/15 * * * *`):
+    * Runs billing generation when SGT clock >= `BILLING_HOUR_SGT` (default `9`, clamped `0..=23`).
+    * Drains up to `CRON_BATCH_LIMIT` (default `20`, clamped `1..=25`) due `outbox_messages` per tick (`<= 35` total SQL + API subrequests — safely below Cloudflare Workers Free's 50-subrequest limit).
+  * Provide a portable native **Axum 0.8 + Tokio + bundled SQLite** single binary (`cenvy`) with:
+    * `cenvy serve`: runs migrations on startup, serves `GET /health` + `POST /webhook`, and runs an optional background 15-min scheduler.
+    * `cenvy poll`: local `getUpdates` long-polling + background scheduler so `@CenvyBot` runs locally on Windows/macOS/Linux with zero HTTPS/ngrok setup.
+    * `cenvy set-webhook <url>` & `cenvy set-commands`: registers webhook + bot command menu on Telegram.
+    * `cenvy keygen`: generates OS-CSPRNG `PROXY_ENCRYPTION_KEY_B64` (32-byte base64) and `TELEGRAM_WEBHOOK_SECRET` (64-char hex).
+    * `cenvy generate-test-qrs --mobile +65... [--out ./tmp-test-qrs]`: generates 4 bank-compatibility PayNow QR PNGs (`01-fixed-with-ref-and-expiry.png`, `02-fixed-with-ref-no-expiry.png`, `03-fixed-no-ref.png`, `04-editable-static.png`) for manual verification on DBS digibank, PayLah!, OCBC Digital, and UOB TMRW.
+  * Ship $0/mo Cloudflare Workers Free `wrangler.toml` (`*/15 * * * *`, D1 binding, zero paid features) and a multi-stage `Dockerfile` for zero vendor lock-in.
 * **Non-Goals:** Admin web dashboard / Mini App UI (Phase 2), GitHub Actions paid deployment secrets, Cloudflare Email Worker auto-matching (Phase 2).
-* **Anti-Goals:** Leaking bot tokens or encryption keys in logs or `wrangler.toml`, using non-constant-time secret comparison, or exceeding Workers Free's 50 subrequest / 10 ms CPU budgets.
+* **Anti-Goals:** Leaking bot tokens, webhook secrets, encryption keys, or raw PayNow proxies in logs, `Debug` output, errors, or `wrangler.toml`; non-constant-time secret comparison; exceeding Workers Free's 50-subrequest budget.
 
-## 2. Approaches Considered
-1. **Cloudflare Workers + Durable Objects + Queues** (like `event-paynow`) â€” Requires Workers Paid ($5/mo).
-2. **Cloudflare Workers Free + D1 + 15-min Cron Outbox + Portable Node Adapter** *(Recommended & Selected)* â€” Strictly **$0/month** on Cloudflare Free, zero vendor lock-in (portable to Docker/VPS in minutes via the Node adapter), and handles up to ~1,920 notifications/day before ever needing a paid tier.
-
-## 3. Environment & Security Configuration
-* Secrets (via `wrangler secret put` / `.env` locally, never committed):
+## 2. Environment & Security Configuration
+* Secrets (via `.env` locally, Docker env, or `wrangler secret put`; NEVER committed):
   * `TELEGRAM_BOT_TOKEN`
   * `TELEGRAM_WEBHOOK_SECRET` (32+ hex chars)
   * `PROXY_ENCRYPTION_KEY_B64` (32-byte random base64 AES-256-GCM key)
-* Non-secret config (`wrangler.toml` vars):
-  * `BOT_USERNAME` (for deep-link URLs)
-  * `CRON_BATCH_LIMIT` (default `"20"`, clamped `1..25`)
-  * `BILLING_HOUR_SGT` (default `"9"`)
-* Constant-time secret check using Web Crypto HMAC or fixed-length XOR comparison on `Uint8Array`.
-
-## 4. Public / HTTP Surface
-* `POST /webhook` â€” Telegram webhook receiver (`X-Telegram-Bot-Api-Secret-Token` required).
-* `GET /health` â€” Health check (`200` when D1 responds, `503` on DB failure).
-* `scheduled(controller, env, ctx)` â€” Cron entrypoint calling `runScheduledTick`.
-* `createNodeServer(config)` â€” Portable Node HTTP + `node:sqlite` + interval runner.
-* `scripts/generate-test-qrs.ts` â€” Generates 4 bank-compatibility test PNGs into `./tmp-test-qrs/` for manual DBS/OCBC/UOB/PayLah! verification.
+* Non-secret config (`wrangler.toml` vars / env defaults):
+  * `BOT_USERNAME` (default `"CenvyBot"`)
+  * `CRON_BATCH_LIMIT` (default `20`, clamped `1..=25`)
+  * `BILLING_HOUR_SGT` (default `9`, clamped `0..=23`)
+  * `CENVY_DB_PATH` (default `"cenvy.db"`, native only)
+  * `CENVY_BIND_ADDR` (default `"0.0.0.0:8080"`, native only)
+* `RuntimeConfig` implements custom `Debug` redacting `bot_token`, `webhook_secret`, and `proxy_encryption_key_b64`.
+* Constant-time secret check iterates over `max(a.len(), b.len())` XORing bytes and mixing `a.len() ^ b.len()` with zero early exit, rejecting empty `expected_secret`.
