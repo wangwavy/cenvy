@@ -260,6 +260,9 @@ async fn handle_snooze<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     };
 
     let user_id = cq.from.id.to_string();
+    if user_id == plan_record.plan.host_user_id {
+        return answer_callback(ctx, &cq.id, "You host this plan.", true, answered).await;
+    }
     let updated = ctx
         .repo
         .set_member_snooze(plan_id, &user_id, snoozed_until, ctx.now_iso)
@@ -365,7 +368,9 @@ async fn handle_nav<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 let msg = "Run /forget yourself to confirm erasing your data.";
                 return answer_callback(ctx, &cq.id, msg, true, answered).await;
             }
-            let text = erase_user(ctx, cq.from.id, is_private).await?;
+            let (text, follow_up) = erase_user(ctx, cq.from.id, is_private).await?;
+            // Answer the user first so large host/card fan-outs cannot exhaust the callback window
+            // or Workers subrequest budget before confirming erasure.
             answer_callback(ctx, &cq.id, "", false, answered).await?;
             edit_or_send_private(
                 ctx,
@@ -378,6 +383,9 @@ async fn handle_nav<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 None,
             )
             .await?;
+            if let Some(follow_up) = follow_up {
+                follow_up.run(ctx).await;
+            }
             Ok(())
         }
         _ => answer_callback(ctx, &cq.id, "Unknown action.", true, answered).await,

@@ -6,7 +6,7 @@ use crate::claims::host_confirm_keyboard;
 use crate::context::{BotContext, BotError, IdGenerator, log_plan_activity};
 use crate::formatting::{escape_html, format_sgd_u64, format_user_mention};
 use crate::members::member_name;
-use crate::outgoing::{has_dms, note_if_blocked};
+use crate::outgoing::note_if_blocked;
 use crate::prompts::{PromptMatch, match_prompt};
 use crate::replies::{
     answer_callback, message_id_opt, send_force_reply_prompt, send_private_reply,
@@ -238,7 +238,12 @@ pub async fn handle_proof_photo_upload<E: SqlExecutor, A: TelegramApi, I: IdGene
         message_thread_id: None,
     };
     let mut delivered = false;
-    if is_dm_plan || has_dms(ctx, host).await {
+    let host_user = ctx.repo.get_user(host).await.ok().flatten();
+    let host_erased = host_user
+        .as_ref()
+        .is_some_and(|u| crate::formatting::is_erased(&u.display_name));
+    let host_gets_dms = host_user.as_ref().is_some_and(|u| u.dm_enabled);
+    if !host_erased && (is_dm_plan || host_gets_dms) {
         let sent = ctx.api.send_photo_file_id(send_to(host)).await;
         note_if_blocked(ctx, host, sent.as_ref().err()).await;
         delivered = sent.is_ok();

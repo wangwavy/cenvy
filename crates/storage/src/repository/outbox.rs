@@ -47,12 +47,31 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         }
     }
 
-    /// Returns whether a message with this `dedupe_key` is still waiting to be sent.
+    /// Returns whether a message with this `dedupe_key` (or a `<dedupe_key>:<ts>` retry row) is
+    /// still waiting to be sent. Uses a binary-collated B-tree range seek on `UNIQUE(dedupe_key)`.
     pub async fn is_message_waiting(&self, dedupe_key: &str) -> Result<bool, StorageError> {
         let row = self
             .exec
             .query_one(
-                "SELECT 1 FROM outbox_messages WHERE dedupe_key = ? AND status = 'pending'",
+                "SELECT 1 FROM outbox_messages
+                 WHERE (dedupe_key = ?1 OR (dedupe_key >= ?1 || ':' AND dedupe_key < ?1 || ';'))
+                   AND status = 'pending'
+                 LIMIT 1",
+                &[SqlValue::Text(dedupe_key.to_owned())],
+            )
+            .await?;
+        Ok(row.is_some())
+    }
+
+    /// Returns whether a message with the exact `dedupe_key` (ignoring child `<key>:*` rows) is
+    /// still waiting to be sent.
+    pub async fn is_exact_message_waiting(&self, dedupe_key: &str) -> Result<bool, StorageError> {
+        let row = self
+            .exec
+            .query_one(
+                "SELECT 1 FROM outbox_messages
+                 WHERE dedupe_key = ? AND status = 'pending'
+                 LIMIT 1",
                 &[SqlValue::Text(dedupe_key.to_owned())],
             )
             .await?;
@@ -146,11 +165,14 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         Ok(())
     }
 
-    /// Takes back a queued message that is no longer needed.
+    /// Takes back a queued message (and any `<dedupe_key>:<ts>` retry rows) that is no longer
+    /// needed.
     pub async fn drop_waiting_message(&self, dedupe_key: &str) -> Result<(), StorageError> {
         self.exec
             .execute(
-                "DELETE FROM outbox_messages WHERE dedupe_key = ? AND status != 'sent'",
+                "DELETE FROM outbox_messages
+                 WHERE (dedupe_key = ?1 OR (dedupe_key >= ?1 || ':' AND dedupe_key < ?1 || ';'))
+                   AND status IN ('pending', 'failed')",
                 &[SqlValue::Text(dedupe_key.to_owned())],
             )
             .await?;
@@ -205,7 +227,9 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                     statements.push(SqlStatement::new(
                         "UPDATE outbox_messages
                          SET status = 'pending', next_attempt_at = ?, last_error = NULL
-                         WHERE id = ? AND status != 'sent'",
+                         WHERE id = ?
+                           AND (status = 'pending'
+                             OR (status = 'failed' AND last_error = 'stopped while sending'))",
                         vec![
                             SqlValue::Text(next_attempt_at.clone()),
                             SqlValue::Text(id.clone()),
@@ -220,15 +244,22 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                     mark_failed,
                 } => {
                     let next_status = if *mark_failed { "failed" } else { "pending" };
+                    let guard = if *mark_failed {
+                        "WHERE id = ? AND status != 'sent'"
+                    } else {
+                        "WHERE id = ? AND (status = 'pending' OR (status = 'failed' AND last_error = 'stopped while sending'))"
+                    };
                     statements.push(SqlStatement::new(
-                        "UPDATE outbox_messages
-                         SET attempts = attempts + 1,
-                             unsure = unsure + ?,
-                             next_attempt_at = ?,
-                             last_error = ?,
-                             payload_json = CASE WHEN ? = 'failed' THEN '' ELSE payload_json END,
-                             status = ?
-                         WHERE id = ? AND status != 'sent'",
+                        format!(
+                            "UPDATE outbox_messages
+                             SET attempts = attempts + 1,
+                                 unsure = unsure + ?,
+                                 next_attempt_at = ?,
+                                 last_error = ?,
+                                 payload_json = CASE WHEN ? = 'failed' THEN '' ELSE payload_json END,
+                                 status = ?
+                             {guard}"
+                        ),
                         vec![
                             SqlValue::Int(bool_to_i64(*unsure)),
                             SqlValue::Text(next_attempt_at.clone()),

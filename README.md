@@ -104,7 +104,7 @@ cenvy set-webhook https://cenvy.<your-subdomain>.workers.dev/webhook
 cenvy set-commands
 ```
 
-To move an existing local `cenvy.db` onto Cloudflare, export a snapshot with `python crates/cf-worker/scripts/export_db.py cenvy.db snap.json`, temporarily set `ADMIN_MIGRATE_SECRET`, POST `snap.json` to `/admin/import` with the `x-cenvy-admin-token` header, and delete `ADMIN_MIGRATE_SECRET` right after.
+To move an existing local `cenvy.db` onto Cloudflare, export a snapshot with `python crates/cf-worker/scripts/export_db.py cenvy.db snap.json`, temporarily set `ADMIN_MIGRATE_SECRET` (32–256 chars `[A-Za-z0-9_-]`, e.g. from `cenvy keygen`), POST `snap.json` to `/admin/import` with the `x-cenvy-admin-token` header, and delete both `ADMIN_MIGRATE_SECRET` and `snap.json` right after.
 
 ## Use it
 
@@ -151,8 +151,8 @@ These go in `.env`. All of them are optional.
 | `BILLING_HOUR_SGT` | `9` | Hour of the day, Singapore time, when bills and reminders start going out |
 | `CENVY_DB_PATH` | `cenvy.db` | Where the database is kept. Starts in the folder you run Cenvy in |
 | `CENVY_BIND_ADDR` | `127.0.0.1:8080` | Address that `cenvy serve` listens on. The Docker image uses `0.0.0.0:8080` |
-| `CRON_BATCH_LIMIT` | `20` | Most messages sent in one round, up to 25 |
-| `BOT_USERNAME` | asked from Telegram | Your bot's username, used only if Telegram can't be reached at the start |
+| `CRON_BATCH_LIMIT` | `20` (`12` on Workers) | Most messages sent in one round, up to 25 (`15` on Workers) |
+| `BOT_USERNAME` | asked from Telegram | Bot username. On native/Docker, used only if Telegram can't be reached at the start; on Workers, skips the cold-start `getMe` call |
 | `TELEGRAM_API_URL` | `https://api.telegram.org` | Only for people who run their own Bot API server |
 
 Put a value in quotes if it has a `#` after a space. If you pass settings with Docker's `--env-file`, leave out quotes and comments.
@@ -185,6 +185,8 @@ Before sending a change, run:
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
+cargo clippy --manifest-path crates/cf-worker/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+cargo fmt --manifest-path crates/cf-worker/Cargo.toml --check
 ```
 
 ## License

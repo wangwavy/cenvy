@@ -43,6 +43,7 @@ pub(crate) struct QueuedReminder<'a> {
     pub user_ids: Vec<&'a str>,
     pub chat_id: &'a str,
     pub queued_at: &'a str,
+    pub is_group: bool,
 }
 
 impl ReminderTarget {
@@ -146,13 +147,18 @@ pub(crate) async fn render_queued_reminder<E: SqlExecutor, A: TelegramApi, I: Id
     if plan.status == PlanStatus::Archived {
         return Ok(None);
     }
+    if reminder.is_group && (!reminder.chat_id.starts_with('-') || reminder.chat_id != plan.chat_id)
+    {
+        return Ok(None);
+    }
     let members = ctx.repo.list_plan_members(plan_id).await?;
     let pending_claims = ctx.repo.list_pending_claims(plan_id).await?;
     let entries = ctx.repo.list_ledger_entries(plan_id).await?;
     let balances = compute_member_balances(&entries)?;
     let mut owed = overdue_members(plan, &members, &balances, &pending_claims, ctx.today_sgt());
-    // Never publicly name someone in a group reminder if they left the group while it was queued.
-    let mut group_roll = if reminder.chat_id.starts_with('-') {
+    // Never publicly name someone in a group reminder unless presence confirms they may be in the
+    // group (prevents leaking members into another group after a move or after they left).
+    let mut group_roll = if reminder.is_group {
         GroupRoll::load(ctx, reminder.chat_id).await?
     } else {
         None
@@ -171,9 +177,13 @@ pub(crate) async fn render_queued_reminder<E: SqlExecutor, A: TelegramApi, I: Id
         .map(|((uid, _), _)| uid.as_str())
         .collect();
     owed.retain(|(uid, _)| {
-        let in_group = group_roll.as_ref().is_none_or(|roll| {
-            !roll.has_left(uid) && roll.known(ctx, uid).is_none_or(|p| p.may_be_in())
-        });
+        let in_group = if reminder.is_group {
+            group_roll.as_ref().is_some_and(|roll| {
+                !roll.has_left(uid) && roll.known(ctx, uid).is_some_and(Presence::may_be_in)
+            })
+        } else {
+            true
+        };
         let since = since.get(*uid).copied();
         let on_day = member_reminder_offset(&plan.reminder_days, cycle.due_date, since, today_sgt);
         in_group
@@ -279,7 +289,8 @@ pub(crate) async fn handle_remind_now_callback<E: SqlExecutor, A: TelegramApi, I
     let mut unsure = false;
     if let Some(mut roll) = GroupRoll::load(ctx, &plan.chat_id).await? {
         let user_ids: Vec<&str> = targets.iter().map(|t| t.user_id.as_str()).collect();
-        roll.ask_all(ctx, &user_ids).await;
+        let mut lookups = 15;
+        roll.check_all(ctx, &user_ids, &mut lookups).await;
         let mut named = Vec::new();
         for target in &targets {
             let answer = roll.known(ctx, &target.user_id);
@@ -302,7 +313,14 @@ pub(crate) async fn handle_remind_now_callback<E: SqlExecutor, A: TelegramApi, I
         }
     }
     let with_dms: Vec<&ReminderTarget> = targets.iter().filter(|t| t.dm_enabled).collect();
+    let mut stop_dms = false;
     for some in with_dms.chunks(CALLS_AT_ONCE) {
+        if stop_dms {
+            for target in some {
+                refused.insert(&target.user_id);
+            }
+            continue;
+        }
         let sends = some.iter().map(|target| {
             let text = render(&[target.as_member()]);
             let keyboard = with_snooze(private_pay(plan_id, target, &balances), plan_id);
@@ -318,7 +336,10 @@ pub(crate) async fn handle_remind_now_callback<E: SqlExecutor, A: TelegramApi, I
                     by_dm.insert(&target.user_id);
                 }
                 Err(err) if err.is_person_gone() => {}
-                Err(_) => {
+                Err(err) => {
+                    if err.is_rate_limited() || err.is_unreachable() {
+                        stop_dms = true;
+                    }
                     refused.insert(&target.user_id);
                 }
             }

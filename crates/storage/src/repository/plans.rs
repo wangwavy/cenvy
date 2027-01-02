@@ -193,7 +193,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         let expected_kind = parse_proxy_kind(row.get_str(1)?)?;
         let encrypted = row.get_str(2)?;
 
-        let plaintext = self.cipher.decrypt(encrypted, chat_id)?;
+        let plaintext = self.cipher.decrypt_zeroizing(encrypted, chat_id)?;
         let proxy = PayNowProxy::parse(&plaintext).map_err(|_| {
             StorageError::InvalidData("decrypted PayNow proxy failed validation".into())
         })?;
@@ -228,7 +228,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         let expected_kind = parse_proxy_kind(row.get_str(1)?)?;
         let encrypted = row.get_str(2)?;
         let mask = row.get_str(3)?.to_owned();
-        let Ok(plaintext) = self.cipher.decrypt(encrypted, chat_id) else {
+        let Ok(plaintext) = self.cipher.decrypt_zeroizing(encrypted, chat_id) else {
             return Ok(None);
         };
         let Ok(proxy) = PayNowProxy::parse(&plaintext) else {
@@ -238,6 +238,49 @@ impl<E: SqlExecutor> CenvyRepository<E> {
             return Ok(None);
         }
         Ok(Some((proxy, mask)))
+    }
+
+    /// Returns only the masked PayNow proxy of the newest plan someone hosts, without running
+    /// AEAD decryption (used for preview/review screens).
+    pub async fn latest_paynow_mask_of_host(
+        &self,
+        host_user_id: &str,
+    ) -> Result<Option<String>, StorageError> {
+        let row = self
+            .exec
+            .query_one(
+                "SELECT paynow_proxy_mask FROM plans
+                 WHERE host_user_id = ? AND paynow_proxy_enc != ''
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+                &[SqlValue::Text(host_user_id.to_owned())],
+            )
+            .await?;
+        row.map(|r| r.get_str(0).map(str::to_owned)).transpose()
+    }
+
+    /// Lists all group plans that have a posted billing card (`summary_message_id IS NOT NULL`)
+    /// where `user_id` is the host, a member (including removed), or appears in `ledger_entries`.
+    /// Used by `/forget` to scrub erased names and masked proxies from every live or archived card.
+    pub async fn list_group_plans_for_card_refresh(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<PlanRecord>, StorageError> {
+        let sql = format!(
+            "{SELECT_PLAN_COLUMNS} \
+             WHERE substr(chat_id, 1, 1) = '-' \
+               AND EXISTS (SELECT 1 FROM billing_cycles \
+                           WHERE billing_cycles.plan_id = plans.id \
+                             AND billing_cycles.summary_message_id IS NOT NULL) \
+               AND id IN (SELECT id FROM plans WHERE host_user_id = ?1 \
+                          UNION SELECT plan_id FROM plan_members WHERE user_id = ?1 \
+                          UNION SELECT plan_id FROM ledger_entries WHERE member_user_id = ?1) \
+             ORDER BY created_at ASC, id ASC"
+        );
+        let rows = self
+            .exec
+            .query_all(&sql, &[SqlValue::Text(user_id.to_owned())])
+            .await?;
+        rows.iter().map(parse_plan_row).collect()
     }
 
     /// Moves everything from a group to the new chat ID it got when it became a supergroup.
@@ -255,92 +298,112 @@ impl<E: SqlExecutor> CenvyRepository<E> {
             return Ok(0);
         }
         let text = |value: &str| SqlValue::Text(value.to_owned());
-        let plans = self
-            .exec
-            .query_all(
-                "SELECT id, paynow_proxy_enc FROM plans WHERE chat_id = ?",
-                &[text(old_chat_id)],
-            )
-            .await?;
+        let old_int = old_chat_id.parse::<i64>().ok();
+        let new_int = new_chat_id.parse::<i64>().ok();
 
-        let mut statements = Vec::with_capacity(plans.len() * 2 + 4);
-        let mut plan_stmt_indices = Vec::with_capacity(plans.len());
-        for plan in &plans {
-            let (plan_id, stored) = (plan.get_str(0)?, plan.get_str(1)?);
-            // Archived forgotten plans have an empty ciphertext; any non-empty ciphertext must
-            // decrypt cleanly so moving chat_id never strands a proxy under the old AAD.
-            let encrypted = if stored.is_empty() {
-                String::new()
-            } else {
-                let proxy = self.cipher.decrypt(stored, old_chat_id)?;
-                self.cipher.encrypt(&proxy, new_chat_id)?
-            };
-            plan_stmt_indices.push(statements.len());
+        let mut total_moved = 0usize;
+        for _attempt in 0..3 {
+            let plans = self
+                .exec
+                .query_all(
+                    "SELECT id, paynow_proxy_enc FROM plans WHERE chat_id = ?",
+                    &[text(old_chat_id)],
+                )
+                .await?;
+
+            let mut statements = Vec::with_capacity(plans.len() * 2 + 4);
+            let mut plan_stmt_indices = Vec::with_capacity(plans.len());
+            for plan in &plans {
+                let (plan_id, stored) = (plan.get_str(0)?, plan.get_str(1)?);
+                // Archived forgotten plans have an empty ciphertext; any non-empty ciphertext must
+                // decrypt cleanly so moving chat_id never strands a proxy under the old AAD.
+                let encrypted = if stored.is_empty() {
+                    String::new()
+                } else {
+                    let proxy = self.cipher.decrypt_zeroizing(stored, old_chat_id)?;
+                    self.cipher.encrypt(&proxy, new_chat_id)?
+                };
+                plan_stmt_indices.push(statements.len());
+                statements.push(
+                    SqlStatement::new(
+                        "UPDATE plans SET chat_id = ?, paynow_proxy_enc = ?, updated_at = ?
+                         WHERE id = ? AND chat_id = ? AND paynow_proxy_enc = ?",
+                        vec![
+                            text(new_chat_id),
+                            SqlValue::Text(encrypted),
+                            text(now_iso),
+                            text(plan_id),
+                            text(old_chat_id),
+                            text(stored),
+                        ],
+                    )
+                    .require_affected(),
+                );
+                statements.push(SqlStatement::new(
+                    "UPDATE billing_cycles SET summary_message_id = NULL WHERE plan_id = ?",
+                    vec![text(plan_id)],
+                ));
+            }
+            // Rewrite queued outbox rows via SQLite JSON1 so concurrent PDPA wipes (`''`) are
+            // preserved and numeric prefixes cannot collide.
             statements.push(SqlStatement::new(
-                // The PayNow details must still be the ones read above, or a change made in between
-                // would be undone. That plan then stays behind and moves with the next message.
-                "UPDATE plans SET chat_id = ?, paynow_proxy_enc = ?, updated_at = ?
-                 WHERE id = ? AND chat_id = ? AND paynow_proxy_enc = ?",
+                "UPDATE outbox_messages
+                 SET chat_id = ?1,
+                     payload_json = CASE
+                         WHEN payload_json = '' THEN ''
+                         WHEN json_valid(payload_json)
+                              AND json_type(payload_json, '$.chat_id') = 'text'
+                              AND json_extract(payload_json, '$.chat_id') = ?2
+                         THEN json_set(payload_json, '$.chat_id', ?1)
+                         WHEN json_valid(payload_json)
+                              AND json_type(payload_json, '$.chat_id') = 'integer'
+                              AND ?3 IS NOT NULL AND ?4 IS NOT NULL
+                              AND json_extract(payload_json, '$.chat_id') = ?3
+                         THEN json_set(payload_json, '$.chat_id', ?4)
+                         ELSE payload_json
+                     END
+                 WHERE chat_id = ?2 AND status IN ('pending', 'failed')",
                 vec![
                     text(new_chat_id),
-                    SqlValue::Text(encrypted),
-                    text(now_iso),
-                    text(plan_id),
                     text(old_chat_id),
-                    text(stored),
+                    old_int.map_or(SqlValue::Null, SqlValue::Int),
+                    new_int.map_or(SqlValue::Null, SqlValue::Int),
                 ],
             ));
+            // The same people are in the new chat, and what was known about them is as good.
+            // Whether the bot can write there is another matter.
             statements.push(SqlStatement::new(
-                "UPDATE billing_cycles SET summary_message_id = NULL
-                 WHERE plan_id = ? AND EXISTS (SELECT 1 FROM plans WHERE id = ? AND chat_id = ?)",
-                vec![text(plan_id), text(plan_id), text(new_chat_id)],
+                "DELETE FROM group_presence WHERE chat_id = ? AND user_id = ?",
+                vec![text(old_chat_id), text(BOT)],
             ));
+            statements.push(SqlStatement::new(
+                "UPDATE OR REPLACE group_presence SET chat_id = ? WHERE chat_id = ?",
+                vec![text(new_chat_id), text(old_chat_id)],
+            ));
+            // A half-finished prompt points at a message in the old chat.
+            statements.push(SqlStatement::new(
+                "DELETE FROM setup_sessions
+                 WHERE key >= ?1 || ':' AND key < ?1 || ';'",
+                vec![text(old_chat_id)],
+            ));
+            let counts = self.exec.batch(&statements).await?;
+            let committed_all = counts.len() == statements.len();
+            if committed_all {
+                total_moved += plan_stmt_indices.len();
+                // Re-check for any plan created on old_chat_id concurrently before commit.
+                let leftover = self
+                    .exec
+                    .query_one(
+                        "SELECT 1 FROM plans WHERE chat_id = ? LIMIT 1",
+                        &[text(old_chat_id)],
+                    )
+                    .await?;
+                if leftover.is_none() {
+                    return Ok(total_moved);
+                }
+            }
         }
-        // Rewrite queued outbox rows inside SQL so a concurrent PDPA wipe (payload_json = '') is
-        // never overwritten with a stale pre-transaction copy.
-        let old_quoted = format!("\"chat_id\":\"{old_chat_id}\"");
-        let new_quoted = format!("\"chat_id\":\"{new_chat_id}\"");
-        let old_bare = format!("\"chat_id\":{old_chat_id}");
-        let new_bare = format!("\"chat_id\":{new_chat_id}");
-        statements.push(SqlStatement::new(
-            "UPDATE outbox_messages
-             SET chat_id = ?,
-                 payload_json = CASE
-                     WHEN payload_json = '' THEN ''
-                     ELSE replace(replace(payload_json, ?, ?), ?, ?)
-                 END
-             WHERE chat_id = ? AND status != 'sent'",
-            vec![
-                text(new_chat_id),
-                SqlValue::Text(old_quoted),
-                SqlValue::Text(new_quoted),
-                SqlValue::Text(old_bare),
-                SqlValue::Text(new_bare),
-                text(old_chat_id),
-            ],
-        ));
-        // The same people are in the new chat, and what was known about them is as good. Whether
-        // the bot can write there is another matter.
-        statements.push(SqlStatement::new(
-            "DELETE FROM group_presence WHERE chat_id = ? AND user_id = ?",
-            vec![text(old_chat_id), text(BOT)],
-        ));
-        statements.push(SqlStatement::new(
-            "UPDATE OR REPLACE group_presence SET chat_id = ? WHERE chat_id = ?",
-            vec![text(new_chat_id), text(old_chat_id)],
-        ));
-        // A half-finished prompt points at a message in the old chat.
-        statements.push(SqlStatement::new(
-            "DELETE FROM setup_sessions
-             WHERE instr(key, ':') > 0 AND substr(key, 1, instr(key, ':') - 1) = ?",
-            vec![text(old_chat_id)],
-        ));
-        let counts = self.exec.batch(&statements).await?;
-        let moved = plan_stmt_indices
-            .into_iter()
-            .filter(|&idx| counts.get(idx).copied().unwrap_or(0) == 1)
-            .count();
-        Ok(moved)
+        Ok(total_moved)
     }
 
     /// Lists plans belonging to a chat. Archived ones come along if `include_archived` is set, or
@@ -449,7 +512,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                       ORDER BY bc2.cycle_index DESC, bc2.created_at DESC, bc2.id DESC
                       LIMIT 1
                   )
-                 WHERE p.status != 'archived'
+                 WHERE p.status IN ('active', 'paused')
                    AND p.reminder_days_json != '[]'
                    AND bc.due_date <= ?
                    AND EXISTS (
@@ -556,8 +619,9 @@ impl<E: SqlExecutor> CenvyRepository<E> {
             let expected = patch.only_if_next_bill_is;
             statements.push(carry_hand_charges(plan_id, expected, new_date));
         }
-        statements.push(SqlStatement::new(
-            "UPDATE plans SET
+        statements.push(
+            SqlStatement::new(
+                "UPDATE plans SET
                     chat_title = COALESCE(?, chat_title),
                     name = COALESCE(?, name),
                     paynow_proxy_type = COALESCE(?, paynow_proxy_type),
@@ -576,34 +640,36 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                     updated_at = ?
                  WHERE id = ? AND next_bill_date = COALESCE(?, next_bill_date)
                    AND chat_id = COALESCE(?, chat_id)",
-            vec![
-                opt_str_value(chat_title_norm.as_deref()),
-                opt_str_value(patch.name.as_deref()),
-                proxy_type_val,
-                proxy_enc_val,
-                proxy_mask_val,
-                total_cents_val,
-                opt_str_value(patch.cadence.map(cadence_to_str)),
-                patch
-                    .anchor_day
-                    .map_or(SqlValue::Null, |d| SqlValue::Int(i64::from(d))),
-                opt_str_value(patch.rounding_mode.map(rounding_mode_to_str)),
-                patch
-                    .host_participates
-                    .map_or(SqlValue::Null, |b| SqlValue::Int(bool_to_i64(b))),
-                SqlValue::Int(set_split_seats),
-                split_seats_val,
-                reminder_days_json_val,
-                opt_date_value(patch.next_bill_date),
-                SqlValue::Int(bool_to_i64(patch.skipped_until.is_some())),
-                opt_date_value(patch.skipped_until.flatten()),
-                opt_str_value(patch.status.map(plan_status_to_str)),
-                SqlValue::Text(now_iso.to_owned()),
-                SqlValue::Text(plan_id.to_owned()),
-                opt_date_value(patch.only_if_next_bill_is),
-                opt_str_value(proxy_chat_id.as_deref()),
-            ],
-        ));
+                vec![
+                    opt_str_value(chat_title_norm.as_deref()),
+                    opt_str_value(patch.name.as_deref()),
+                    proxy_type_val,
+                    proxy_enc_val,
+                    proxy_mask_val,
+                    total_cents_val,
+                    opt_str_value(patch.cadence.map(cadence_to_str)),
+                    patch
+                        .anchor_day
+                        .map_or(SqlValue::Null, |d| SqlValue::Int(i64::from(d))),
+                    opt_str_value(patch.rounding_mode.map(rounding_mode_to_str)),
+                    patch
+                        .host_participates
+                        .map_or(SqlValue::Null, |b| SqlValue::Int(bool_to_i64(b))),
+                    SqlValue::Int(set_split_seats),
+                    split_seats_val,
+                    reminder_days_json_val,
+                    opt_date_value(patch.next_bill_date),
+                    SqlValue::Int(bool_to_i64(patch.skipped_until.is_some())),
+                    opt_date_value(patch.skipped_until.flatten()),
+                    opt_str_value(patch.status.map(plan_status_to_str)),
+                    SqlValue::Text(now_iso.to_owned()),
+                    SqlValue::Text(plan_id.to_owned()),
+                    opt_date_value(patch.only_if_next_bill_is),
+                    opt_str_value(proxy_chat_id.as_deref()),
+                ],
+            )
+            .require_affected(),
+        );
 
         let is_changed = self.exec.batch(&statements).await?.last() == Some(&1);
         if !is_changed && patch.only_if_next_bill_is.is_none() && proxy_chat_id.is_none() {
@@ -634,7 +700,8 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                         SqlValue::Text(plan_id.to_owned()),
                         SqlValue::Text(expected.to_string()),
                     ],
-                ),
+                )
+                .require_affected(),
             ])
             .await?;
         Ok(counts.last() == Some(&1))

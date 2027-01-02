@@ -137,7 +137,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
             ),
             SqlStatement::new(
                 "UPDATE plan_members
-                 SET status = 'removed', nickname = NULL, updated_at = ?
+                 SET status = 'removed', nickname = NULL, snoozed_until = NULL, updated_at = ?
                  WHERE user_id = ?
                    AND NOT EXISTS (SELECT 1 FROM plans WHERE host_user_id = ? AND status != 'archived')",
                 vec![
@@ -148,7 +148,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
             ),
             SqlStatement::new(
                 "DELETE FROM outbox_messages
-                 WHERE status != 'sent' AND chat_id = ?
+                 WHERE status IN ('pending', 'failed') AND chat_id = ?
                    AND NOT EXISTS (SELECT 1 FROM plans WHERE host_user_id = ? AND status != 'archived')",
                 vec![
                     SqlValue::Text(telegram_user_id.to_owned()),
@@ -159,7 +159,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
             // the current data when it is sent.
             SqlStatement::new(
                 "UPDATE outbox_messages SET payload_json = ''
-                 WHERE status != 'sent'
+                 WHERE status IN ('pending', 'failed')
                    AND (dedupe_key LIKE 'bill:%' OR dedupe_key LIKE 'rem:%')
                    AND chat_id IN (
                        SELECT chat_id FROM plans WHERE host_user_id = ?
@@ -177,9 +177,12 @@ impl<E: SqlExecutor> CenvyRepository<E> {
             ),
             SqlStatement::new(
                 "UPDATE outbox_messages SET payload_json = ''
-                 WHERE status != 'sent'
-                   AND dedupe_key IN (
-                       SELECT 'claim:' || id FROM payment_claims WHERE member_user_id = ?
+                 WHERE status IN ('pending', 'failed')
+                   AND EXISTS (
+                       SELECT 1 FROM payment_claims pc
+                       WHERE pc.member_user_id = ?
+                         AND (outbox_messages.dedupe_key = 'claim:' || pc.id
+                           OR substr(outbox_messages.dedupe_key, 1, length(pc.id) + 7) = 'claim:' || pc.id || ':')
                    )
                    AND NOT EXISTS (SELECT 1 FROM plans WHERE host_user_id = ? AND status != 'archived')",
                 vec![
@@ -232,7 +235,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         ];
 
         let mut counts = self.exec.batch(&statements).await?;
-        if counts.last().copied().unwrap_or(0) == 0 {
+        if counts.iter().all(|&c| c == 0) {
             let post_rows = self
                 .exec
                 .query_all(
@@ -248,11 +251,23 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                 return Ok(ForgetResult::BlockedByActivePlans { plan_names });
             }
             // If a plan was created and archived in between, the guarded batch skipped erasure;
-            // retry once if the user row still holds personal data.
+            // retry once if any personal data remains across users, plans, members, or presence.
             let still_present = self
                 .exec
                 .query_one(
-                    "SELECT 1 FROM users WHERE telegram_user_id = ? AND display_name != ?",
+                    "SELECT 1 WHERE EXISTS (
+                         SELECT 1 FROM users
+                         WHERE telegram_user_id = ?1
+                           AND (display_name != ?2 OR username IS NOT NULL OR dm_enabled != 0 OR privacy_accepted_at IS NOT NULL)
+                     ) OR EXISTS (
+                         SELECT 1 FROM plans
+                         WHERE host_user_id = ?1 AND status = 'archived' AND paynow_proxy_enc != ''
+                     ) OR EXISTS (
+                         SELECT 1 FROM plan_members
+                         WHERE user_id = ?1 AND (status != 'removed' OR nickname IS NOT NULL OR snoozed_until IS NOT NULL)
+                     ) OR EXISTS (
+                         SELECT 1 FROM group_presence WHERE user_id = ?1
+                     )",
                     &[
                         SqlValue::Text(telegram_user_id.to_owned()),
                         SqlValue::Text(ERASED_NAME.to_owned()),
@@ -261,7 +276,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                 .await?;
             if still_present.is_some() {
                 counts = self.exec.batch(&statements).await?;
-                if counts.last().copied().unwrap_or(0) == 0 {
+                if counts.iter().all(|&c| c == 0) {
                     let retry_rows = self
                         .exec
                         .query_all(

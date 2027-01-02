@@ -1,9 +1,16 @@
 target/
+**/target/
 .git/
 .superpowers/
 tmp-test-qrs/
+crates/cf-worker/
 **/.env
 **/.env.*
+!.env.example
+**/.dev.vars
+**/.dev.vars.*
+**/.wrangler/
+**/node_modules/
 **/*.db
 **/*.db-*
 **/*.sqlite*

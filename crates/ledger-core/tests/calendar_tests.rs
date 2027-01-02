@@ -1,6 +1,6 @@
 use ledger_core::{
     Cadence, CivilDate, LedgerError, advance_cycle_date, days_in_month, format_utc_rfc3339,
-    is_leap_year, rewind_cycle_date, sgt_date_and_hour_from_unix_secs,
+    is_leap_year, rewind_cycle_date, sgt_date_and_hour_from_unix_secs, sgt_date_from_utc_rfc3339,
 };
 
 #[test]
@@ -278,4 +278,43 @@ fn format_utc_rfc3339_handles_epoch_leap_day_and_bounds() {
 fn ledger_error_implements_display_and_error() {
     let err: &dyn std::error::Error = &LedgerError::ArithmeticOverflow;
     assert!(!err.to_string().is_empty());
+}
+
+#[test]
+fn sgt_date_from_utc_rfc3339_handles_rollover_fractional_seconds_and_overflow() {
+    // 15:59:59Z stays same SGT day; 16:00:00Z rolls over to next SGT day (including leap day).
+    assert_eq!(
+        sgt_date_from_utc_rfc3339("2024-02-28T15:59:59Z"),
+        Ok(CivilDate::new(2024, 2, 28).unwrap())
+    );
+    assert_eq!(
+        sgt_date_from_utc_rfc3339("2024-02-28T16:00:00Z"),
+        Ok(CivilDate::new(2024, 2, 29).unwrap())
+    );
+    assert_eq!(
+        sgt_date_from_utc_rfc3339("2024-02-29T16:00:00.999Z"),
+        Ok(CivilDate::new(2024, 3, 1).unwrap())
+    );
+    assert_eq!(
+        sgt_date_from_utc_rfc3339("9999-12-31T15:59:59Z"),
+        Ok(CivilDate::new(9999, 12, 31).unwrap())
+    );
+    // Overflow past 9999-12-31 in SGT returns InvalidDate.
+    assert!(sgt_date_from_utc_rfc3339("9999-12-31T16:00:00Z").is_err());
+    assert!(sgt_date_from_utc_rfc3339("not-a-date").is_err());
+}
+
+#[test]
+fn cadence_same_bill_keys_clamps_bounds_and_covers_windows() {
+    let jan_1970 = CivilDate::new(1970, 1, 15).unwrap();
+    assert_eq!(Cadence::Monthly.same_bill_keys(jan_1970), vec!["1970-01"]);
+    assert_eq!(
+        Cadence::Quarterly.same_bill_keys(jan_1970),
+        vec!["1970-01", "1970-02", "1970-03"]
+    );
+    let dec_9999 = CivilDate::new(9999, 12, 15).unwrap();
+    assert_eq!(
+        Cadence::Quarterly.same_bill_keys(dec_9999),
+        vec!["9999-10", "9999-11", "9999-12"]
+    );
 }

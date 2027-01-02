@@ -59,7 +59,7 @@ pub(crate) async fn drain_outbox<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
 ) -> Result<(), BotError> {
     let batch_limit = options.max_batch.clamp(MIN_OUTBOX_BATCH, MAX_OUTBOX_BATCH);
     let lease_until_iso = ctx.iso_plus_secs(OUTBOX_LEASE_SECS);
-    let due = ctx
+    let mut due = ctx
         .repo
         .claim_due_outbox_with_lease(ctx.now_iso, &lease_until_iso, batch_limit)
         .await?;
@@ -67,14 +67,15 @@ pub(crate) async fn drain_outbox<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
     if due.is_empty() {
         return Ok(());
     }
-    let closed_groups = ctx.repo.list_closed_groups().await?;
+    let mut closed_groups = ctx.repo.list_closed_groups().await?;
     let mut blocked = BTreeSet::new();
     let mut first_error = None;
-    for (idx, msg) in due.iter().enumerate() {
-        let payload = match current_payload(ctx, msg, lookups_left).await {
+    for idx in 0..due.len() {
+        let msg = due[idx].clone();
+        let payload = match current_payload(ctx, &msg, lookups_left).await {
             Ok(Current::Send(payload)) => payload,
             Ok(Current::Later) => {
-                if is_too_old(ctx, msg) {
+                if is_too_old(ctx, &msg) {
                     stats.outbox_failed += 1;
                     save_outcome(
                         ctx,
@@ -88,7 +89,9 @@ pub(crate) async fn drain_outbox<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
                     )
                     .await?;
                 } else {
-                    release_rest(ctx, &due[idx..=idx], ctx.now_iso).await?;
+                    // Delay briefly so deferred `missed:` rows don't head-of-line starve bills.
+                    let later_at = ctx.iso_plus_secs(BASE_BACKOFF_SECS);
+                    release_rest(ctx, &due[idx..=idx], &later_at).await?;
                 }
                 continue;
             }
@@ -99,7 +102,7 @@ pub(crate) async fn drain_outbox<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
             }
             Err(err) => {
                 // One plan that can't be read must not hold up the others.
-                let mark_failed = is_too_old(ctx, msg);
+                let mark_failed = is_too_old(ctx, &msg);
                 if mark_failed {
                     stats.outbox_failed += 1;
                 } else {
@@ -117,7 +120,7 @@ pub(crate) async fn drain_outbox<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
                 continue;
             }
         };
-        if is_reminder(msg) {
+        if is_reminder(&msg) {
             ctx.repo.close_before_sending(&msg.id).await?;
         }
         let parsed_payload = serde_json::from_str::<serde_json::Value>(&payload);
@@ -141,40 +144,74 @@ pub(crate) async fn drain_outbox<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
                     id: msg.id.clone(),
                     now_iso: ctx.now_iso.to_owned(),
                 }];
-                outcomes.extend(billing_card_posted(msg, &sent));
+                outcomes.extend(billing_card_posted(&msg, &sent));
                 if closed_groups.contains(&msg.chat_id) {
-                    ctx.repo
+                    if let Err(err) = ctx
+                        .repo
                         .set_group_closed(&msg.chat_id, false, ctx.now_iso)
-                        .await?;
+                        .await
+                    {
+                        first_error = first_error.or(Some(err.into()));
+                    } else {
+                        closed_groups.remove(&msg.chat_id);
+                    }
                 }
-                ctx.repo
+                if let Err(err) = ctx
+                    .repo
                     .apply_outbox_outcomes_and_disable_dms(&outcomes, &[], ctx.now_iso)
-                    .await?;
+                    .await
+                {
+                    let _ = release_rest(ctx, &due[idx + 1..], ctx.now_iso).await;
+                    return Err(err.into());
+                }
                 continue;
             }
             Err(err) => err,
         };
 
         // The plan's topic was deleted or closed. Send this to the group's main chat instead.
-        if err.is_topic_gone() && forget_topic(ctx, &msg.dedupe_key, failed_topic_id).await? {
-            stats.outbox_retried += 1;
-            release_rest(ctx, &due[idx..=idx], ctx.now_iso).await?;
-            continue;
+        if err.is_topic_gone() {
+            match forget_topic(ctx, &msg.dedupe_key, failed_topic_id).await {
+                Ok(true) => {
+                    stats.outbox_retried += 1;
+                    release_rest(ctx, &due[idx..=idx], ctx.now_iso).await?;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => first_error = first_error.or(Some(e)),
+            }
         }
 
         // The group became a supergroup and the bot missed the notice. Move the plans over and
-        // send this message to the new chat on the next tick.
+        // update remaining queued rows in this batch so they don't hit the old chat ID again.
         if let Some(new_chat_id) = err.migrate_to_chat_id {
-            stats.outbox_retried += 1;
-            let outcome = OutboxOutcome::Release {
-                id: msg.id.clone(),
-                next_attempt_at: ctx.now_iso.to_owned(),
-            };
-            save_outcome(ctx, outcome).await?;
-            ctx.repo
-                .migrate_chat(&msg.chat_id, &new_chat_id.to_string(), ctx.now_iso)
-                .await?;
-            continue;
+            let new_chat_str = new_chat_id.to_string();
+            if new_chat_str != msg.chat_id {
+                stats.outbox_retried += 1;
+                let outcome = OutboxOutcome::Release {
+                    id: msg.id.clone(),
+                    next_attempt_at: ctx.now_iso.to_owned(),
+                };
+                if let Err(e) = save_outcome(ctx, outcome).await {
+                    let _ = release_rest(ctx, &due[idx + 1..], ctx.now_iso).await;
+                    return Err(e);
+                }
+                match ctx
+                    .repo
+                    .migrate_chat(&msg.chat_id, &new_chat_str, ctx.now_iso)
+                    .await
+                {
+                    Ok(_) => {
+                        for later in &mut due[idx + 1..] {
+                            if later.chat_id == msg.chat_id {
+                                later.chat_id = new_chat_str.clone();
+                            }
+                        }
+                    }
+                    Err(e) => first_error = first_error.or(Some(e.into())),
+                }
+                continue;
+            }
         }
 
         let user_blocked = err.is_person_gone() && !msg.chat_id.starts_with('-');
@@ -186,16 +223,16 @@ pub(crate) async fn drain_outbox<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
         // through is not repeated. A bill is, a few times, because nobody should miss it.
         let unsure = err.is_delivery_unknown();
         let may_have_arrived =
-            unsure && (is_reminder(msg) || msg.unsure.saturating_add(1) >= MAX_UNSURE_SENDS);
+            unsure && (is_reminder(&msg) || msg.unsure.saturating_add(1) >= MAX_UNSURE_SENDS);
         // A bill for a group the bot was removed from waits for the host to add it back.
-        let closed_group = is_closed_group(msg, &err);
-        if closed_group {
-            tell_hosts_group_is_closed(ctx, &msg.chat_id).await?;
+        let closed_group = is_closed_group(&msg, &err);
+        if closed_group && let Err(e) = tell_hosts_group_is_closed(ctx, &msg.chat_id).await {
+            first_error = first_error.or(Some(e));
         }
         let tried_enough = msg.attempts.saturating_add(1) >= options.max_attempts;
-        let gave_up = if err.is_temporary() || (closed_group && !is_reminder(msg)) {
+        let gave_up = if err.is_temporary() || (closed_group && !is_reminder(&msg)) {
             // After a long time switched off, a bill still gets its tries.
-            is_too_old(ctx, msg) && (tried_enough || is_reminder(msg))
+            is_too_old(ctx, &msg) && (tried_enough || is_reminder(&msg))
         } else {
             tried_enough
         };
@@ -203,13 +240,17 @@ pub(crate) async fn drain_outbox<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
             user_blocked || may_have_arrived || err.status_code == INVALID_PAYLOAD || gave_up;
         if mark_failed {
             stats.outbox_failed += 1;
-            if !may_have_arrived || !is_reminder(msg) {
+            if !may_have_arrived || !is_reminder(&msg) {
                 log_failed_delivery(ctx, &msg.dedupe_key).await;
             }
             if user_blocked {
-                queue_missed_bill_notice(ctx, &msg.dedupe_key).await?;
-            } else if !closed_group {
-                tell_host_of_lost_bill(ctx, &msg.dedupe_key, may_have_arrived).await?;
+                if let Err(e) = queue_missed_bill_notice(ctx, &msg.dedupe_key).await {
+                    first_error = first_error.or(Some(e));
+                }
+            } else if !closed_group
+                && let Err(e) = tell_host_of_lost_bill(ctx, &msg.dedupe_key, may_have_arrived).await
+            {
+                first_error = first_error.or(Some(e));
             }
         } else {
             stats.outbox_retried += 1;
@@ -229,9 +270,14 @@ pub(crate) async fn drain_outbox<E: SqlExecutor, A: TelegramApi, I: IdGenerator>
             unsure,
             mark_failed,
         };
-        ctx.repo
+        if let Err(e) = ctx
+            .repo
             .apply_outbox_outcomes_and_disable_dms(&[outcome], &newly_blocked, ctx.now_iso)
-            .await?;
+            .await
+        {
+            let _ = release_rest(ctx, &due[idx + 1..], ctx.now_iso).await;
+            return Err(e.into());
+        }
 
         // Telegram asked for a pause, or cannot be reached at all. The others would fare the same.
         if err.is_rate_limited() || err.is_unreachable() {
@@ -308,8 +354,13 @@ async fn queue_missed_bill_notice<E: SqlExecutor, A: TelegramApi, I: IdGenerator
     let Some(mut notice) = missed_bill_notice(ctx, &plan_rec.plan, cycle_key).await else {
         return Ok(());
     };
-    // A notice that is still waiting will name this person too.
-    if ctx.repo.is_message_waiting(&notice.dedupe_key).await? {
+    // A combined notice for the whole cycle that is still waiting will name this person too.
+    // Match exact key so a per-user `missed:{plan}:{cycle}:{other_user}` row doesn't suppress us.
+    if ctx
+        .repo
+        .is_exact_message_waiting(&notice.dedupe_key)
+        .await?
+    {
         return Ok(());
     }
     notice.dedupe_key = format!("{}:{user_id}", notice.dedupe_key);
@@ -409,6 +460,7 @@ async fn current_payload<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 user_ids: user_ids.split(',').collect(),
                 chat_id: &msg.chat_id,
                 queued_at: &msg.created_at,
+                is_group: true,
             };
             render_queued_reminder(ctx, plan_id, reminder).await?
         }
@@ -419,6 +471,7 @@ async fn current_payload<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 user_ids: vec![user_id],
                 chat_id: user_id,
                 queued_at: &msg.created_at,
+                is_group: false,
             };
             render_queued_reminder(ctx, plan_id, reminder).await?
         }

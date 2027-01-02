@@ -494,3 +494,81 @@ async fn many_plans_on_one_day_get_one_round_of_reminders_each() {
         }
     }
 }
+
+#[tokio::test]
+async fn queued_group_reminder_is_dropped_when_plan_moves_to_dms() {
+    let w = billed_world().await;
+    // Trigger day+3 reminder enqueue, while Telegram is down so it stays queued in outbox.
+    w.api.fail_when(|method, payload| {
+        if method == "sendMessage" && payload["chat_id"] == json!(GROUP.to_string()) {
+            return Some(TelegramApiError {
+                status_code: 0,
+                description: DOWN.to_owned(),
+                retry_after_sec: None,
+                migrate_to_chat_id: None,
+            });
+        }
+        None
+    });
+    w.tick("2027-01-08T02:00:00Z").await;
+    w.api.fail_when(|_, _| None);
+    w.api.take();
+
+    // Host moves the plan to DMs (removes it from the old group).
+    w.repo
+        .move_plan(
+            PLAN,
+            &GROUP.to_string(),
+            &HOST.to_string(),
+            None,
+            "2027-01-08T02:05:00Z",
+        )
+        .await
+        .expect("move plan to DMs");
+
+    // Next drain tick must NOT send the stale group reminder to the old group or to host DM.
+    w.tick("2027-01-08T03:00:00Z").await;
+    assert!(
+        w.api.sent_to(GROUP).is_empty(),
+        "old group must not receive reminder after move"
+    );
+    assert!(
+        w.api.sent_to(HOST).is_empty(),
+        "host DM must not receive stale group reminder"
+    );
+}
+
+#[tokio::test]
+async fn two_members_blocking_bill_dm_both_notify_host() {
+    let w = World::new(PlanSpec {
+        chat_id: HOST,
+        next_bill_date: "2027-01-05",
+        ..PlanSpec::default()
+    })
+    .await;
+    w.api.fail_when(|method, payload| {
+        let chat = payload["chat_id"].as_str().unwrap_or("");
+        if method == "sendMessage" && (chat == ALICE.to_string() || chat == BOB.to_string()) {
+            return Some(TelegramApiError {
+                status_code: 403,
+                description: "Forbidden: bot was blocked by the user".to_owned(),
+                retry_after_sec: None,
+                migrate_to_chat_id: None,
+            });
+        }
+        None
+    });
+    w.tick("2027-01-05T02:00:00Z").await;
+    // Drain the queued missed-bill notices to host on the next tick.
+    w.tick("2027-01-05T02:15:00Z").await;
+
+    let host_text = w.said_to(HOST);
+    assert!(
+        host_text.contains("Alice"),
+        "host should be told Alice missed the bill: {host_text}"
+    );
+    assert!(
+        host_text.contains("Bob"),
+        "host should be told Bob missed the bill: {host_text}"
+    );
+}

@@ -31,13 +31,14 @@ impl SqliteExecutor {
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            // Fails if the file is there already, which is fine. SQLite reports any other problem.
+            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+            // Create with 0o600 if missing, and tighten permissions on an existing file.
             let _ = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(path.as_ref());
+            let _ = std::fs::set_permissions(path.as_ref(), std::fs::Permissions::from_mode(0o600));
         }
         let conn = Connection::open(path).map_err(map_sqlite_err)?;
         // Set busy_timeout first so switching to WAL waits instead of failing with SQLITE_BUSY.
@@ -165,9 +166,9 @@ fn row_to_sql_row(row: &Row<'_>, col_count: usize) -> Result<SqlRow, StorageErro
                 })?;
                 SqlValue::Text(s.to_owned())
             }
-            ValueRef::Real(f) => {
+            ValueRef::Real(_) => {
                 return Err(StorageError::InvalidData(format!(
-                    "unsupported REAL column {idx} ({f})"
+                    "unsupported REAL column {idx}"
                 )));
             }
             ValueRef::Blob(b) => {

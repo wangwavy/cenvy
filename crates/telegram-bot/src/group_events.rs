@@ -262,11 +262,18 @@ fn by_host(plans: &[PlanRecord]) -> BTreeMap<&str, Vec<&PlanRecord>> {
 }
 
 fn plan_names(plans: &[&PlanRecord]) -> String {
-    let names: Vec<String> = plans
+    const MAX_SHOWN: usize = 10;
+    let shown: Vec<String> = plans
         .iter()
+        .take(MAX_SHOWN)
         .map(|record| format!("<b>{}</b>", escape_html(&record.plan.name)))
         .collect();
-    names.join(", ")
+    let extra = plans.len().saturating_sub(MAX_SHOWN);
+    if extra > 0 {
+        format!("{}, and {extra} more", shown.join(", "))
+    } else {
+        shown.join(", ")
+    }
 }
 
 /// Names the group the plans are in, as the host knows it.

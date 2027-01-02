@@ -118,7 +118,7 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
             }
         }
         "v" => {
-            if !show_member(ctx, cq, msg, &plan_record, target_uid).await? {
+            if !show_member(ctx, cq, msg, &plan_record, target_uid, Some(&cq.id)).await? {
                 answer_callback(ctx, &cq.id, "Member not found.", true, answered).await?;
                 return Ok(());
             }
@@ -161,12 +161,13 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
             // The screen may be older than the newest bill. Settle only what it showed.
             let shown = msg.text.as_deref().and_then(shown_debt);
             if shown.is_some_and(|shown| shown != format_sgd(bal)) {
-                let _ = show_member(ctx, cq, msg, &plan_record, target_uid).await;
                 let text = format!(
                     "The balance is now {}. Check it and tap again.",
                     format_sgd(bal)
                 );
-                return answer_callback(ctx, &cq.id, &text, true, answered).await;
+                answer_callback(ctx, &cq.id, &text, true, answered).await?;
+                let _ = show_member(ctx, cq, msg, &plan_record, target_uid, None).await;
+                return Ok(());
             }
 
             let entry = LedgerEntry {
@@ -201,7 +202,7 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
             .await;
             let text = format!("Marked {} paid!", format_sgd(bal));
             answer_callback(ctx, &cq.id, &text, false, answered).await?;
-            let _ = show_member(ctx, cq, msg, &plan_record, target_uid).await;
+            let _ = show_member(ctx, cq, msg, &plan_record, target_uid, None).await;
 
             if target_uid != plan_record.plan.host_user_id && has_dms(ctx, target_uid).await {
                 let dm_text = format!(
@@ -235,9 +236,10 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
                 None => None,
             };
             let Some(entry) = undone else {
-                let _ = show_member(ctx, cq, msg, &plan_record, target_uid).await;
                 let text = "Something changed since, so nothing was undone.";
-                return answer_callback(ctx, &cq.id, text, true, answered).await;
+                answer_callback(ctx, &cq.id, text, true, answered).await?;
+                let _ = show_member(ctx, cq, msg, &plan_record, target_uid, None).await;
+                return Ok(());
             };
             log_plan_activity(
                 ctx,
@@ -252,7 +254,7 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
             let told = tell_member_of_entry(ctx, &plan_record, &entry).await?;
             let text = format!("Took back {}. {told}", format_sgd(entry.amount_cents));
             answer_callback(ctx, &cq.id, &text, false, answered).await?;
-            let _ = show_member(ctx, cq, msg, &plan_record, target_uid).await;
+            let _ = show_member(ctx, cq, msg, &plan_record, target_uid, None).await;
             let _ = refresh_cycle_summary_card(ctx, &plan_record).await;
         }
         // "cs" is the Charge button, which asks what the charge is for. "cx4" charges a share on
@@ -349,14 +351,15 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
                     None => false,
                 };
                 if !charged {
-                    let _ = show_member(ctx, cq, msg, &plan_record, target_uid).await;
                     let month = month_label(note);
                     let text = if bill.is_some() {
                         format!("Already charged for {month}. Nothing was added.")
                     } else {
                         format!("{month} can't be billed early any more. Nothing was added.")
                     };
-                    return answer_callback(ctx, &cq.id, &text, true, answered).await;
+                    answer_callback(ctx, &cq.id, &text, true, answered).await?;
+                    let _ = show_member(ctx, cq, msg, &plan_record, target_uid, None).await;
+                    return Ok(());
                 }
             } else {
                 let known = extra.and_then(Result::ok);
@@ -365,9 +368,10 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
                     None => false,
                 };
                 if !charged {
-                    let _ = show_member(ctx, cq, msg, &plan_record, target_uid).await;
                     let text = "Something changed since, so nothing was charged. Tap Charge again if you still need to.";
-                    return answer_callback(ctx, &cq.id, text, true, answered).await;
+                    answer_callback(ctx, &cq.id, text, true, answered).await?;
+                    let _ = show_member(ctx, cq, msg, &plan_record, target_uid, None).await;
+                    return Ok(());
                 }
             }
             log_plan_activity(
@@ -383,7 +387,7 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
 
             let told = tell_member_of_entry(ctx, &plan_record, &entry).await?;
             answer_callback(ctx, &cq.id, &format!("{label} {told}"), false, answered).await?;
-            let _ = show_member(ctx, cq, msg, &plan_record, target_uid).await;
+            let _ = show_member(ctx, cq, msg, &plan_record, target_uid, None).await;
             let _ = refresh_cycle_summary_card(ctx, &plan_record).await;
         }
         "cc" | "cr" | "nn" => {
@@ -631,11 +635,12 @@ async fn show_member<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     msg: &TelegramMessage,
     plan_record: &PlanRecord,
     target_uid: &str,
+    callback_query_id: Option<&str>,
 ) -> Result<bool, BotError> {
     let Some((text, kb)) = render_single_member_view(ctx, plan_record, target_uid).await? else {
         return Ok(false);
     };
-    replace_member_screen(ctx, cq, msg, text, kb).await?;
+    replace_member_screen_with_cq(ctx, cq, msg, callback_query_id, text, kb).await?;
     Ok(true)
 }
 
@@ -966,7 +971,7 @@ pub(crate) async fn member_name<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
 }
 
 /// Same as [`member_name`], reusing an already-loaded member slice.
-async fn member_name_with_members<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+pub(crate) async fn member_name_with_members<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     plan_id: &str,
     members: &[PlanMember],

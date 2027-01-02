@@ -503,7 +503,7 @@ pub(crate) fn clip_lines(text: &str) -> String {
 }
 
 /// Counts UTF-16 units outside HTML tags, which is how Telegram measures a message.
-fn visible_len(html: &str) -> usize {
+pub(crate) fn visible_len(html: &str) -> usize {
     let mut in_tag = false;
     html.chars()
         .map(|ch| match ch {

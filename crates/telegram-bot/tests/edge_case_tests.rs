@@ -1502,3 +1502,47 @@ async fn no_button_is_ever_cut_off() {
         assert!(w.labels().contains(&"📋 Copy Invite".to_owned()));
     }
 }
+
+#[tokio::test]
+async fn host_can_preview_qr_on_archived_plan_while_settled_member_cannot() {
+    let w = billed_world().await;
+    let now = "2027-01-06T04:00:00Z";
+    w.tap(now, HOST, "ed:pln-1:archok").await;
+    w.api.take();
+
+    // Host can still preview QR on an archived plan.
+    w.tap(now, HOST, "qr:pln-1").await;
+    assert_eq!(
+        w.calls_of("sendPhoto"),
+        1,
+        "host should get QR photo on archived plan"
+    );
+
+    // A settled non-host member cannot open QR on an archived plan.
+    w.repo
+        .append_ledger_entry(&ledger_core::LedgerEntry {
+            id: "pay-alice".to_owned(),
+            plan_id: PLAN.to_owned(),
+            cycle_id: None,
+            member_user_id: ALICE.to_string(),
+            kind: ledger_core::LedgerEntryKind::PaymentConfirmed,
+            amount_cents: 500,
+            note: None,
+            actor_user_id: HOST.to_string(),
+            created_at: now.to_owned(),
+        })
+        .await
+        .expect("settle alice");
+    w.api.take();
+    w.tap(now, ALICE, "qr:pln-1").await;
+    assert_eq!(
+        w.calls_of("sendPhoto"),
+        0,
+        "settled member must not get QR on archived plan"
+    );
+    assert!(
+        w.api.last_toast().contains("archived"),
+        "{}",
+        w.api.last_toast()
+    );
+}

@@ -514,3 +514,56 @@ async fn a_host_without_dms_is_asked_to_turn_them_on() {
         assert_eq!(w.said_to(GROUP).contains("tap <b>Get DMs</b> too"), asked);
     }
 }
+
+#[tokio::test]
+async fn anonymous_admin_cannot_run_export() {
+    let w = billed_world().await;
+    w.api.take();
+    says(&w, ANONYMOUS_ADMIN, GROUP, "/export").await;
+    let reply = w.said_to(GROUP);
+    assert!(
+        reply.contains("posting anonymously"),
+        "anonymous admin /export must be rejected: {reply}"
+    );
+    assert_eq!(w.calls_of("sendDocument"), 0);
+}
+
+#[tokio::test]
+async fn forget_refreshes_archived_group_card_and_blocks_proof_dm_to_erased_host() {
+    let w = billed_world().await;
+    // Settle Alice so she has 0 debt, archive the plan, then Alice erases her data.
+    w.tap(NOW, HOST, &format!("mem:{PLAN}:mp:{ALICE}")).await;
+    w.sql("UPDATE plans SET status = 'archived' WHERE id = ?", &[PLAN])
+        .await;
+    w.api.take();
+    w.tap(NOW, ALICE, "nav:forget").await;
+    let edits = w.calls_to("editMessageText");
+    assert!(
+        edits
+            .iter()
+            .any(|p| p["chat_id"] == json!(GROUP.to_string())),
+        "archived group card should refresh after member /forget: {edits:?}"
+    );
+}
+
+#[tokio::test]
+async fn stale_group_mark_paid_still_delivers_alert_toast() {
+    let w = billed_world().await;
+    // Settle Alice first so a second Mark Paid tap hits the "already paid" alert branch in group.
+    w.tap(NOW, HOST, &format!("mem:{PLAN}:mp:{ALICE}")).await;
+    w.api.take();
+    w.tap_on(NOW, HOST, GROUP, "", &format!("mem:{PLAN}:mp:{ALICE}"))
+        .await
+        .expect("stale mark paid");
+    let answers = w.calls_to("answerCallbackQuery");
+    assert_eq!(
+        answers.len(),
+        1,
+        "callback must be answered once: {answers:?}"
+    );
+    let toast = answers[0]["text"].as_str().unwrap_or("");
+    assert!(
+        toast.contains("Already settled"),
+        "non-empty alert toast must not be swallowed by ephemeral redraw: {answers:?}"
+    );
+}

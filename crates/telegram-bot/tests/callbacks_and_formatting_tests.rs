@@ -133,6 +133,39 @@ fn callback_codec_roundtrips_all_twenty_three_variants_within_64_bytes() {
     assert_eq!(decode_callback("qrm:pln-1:abc"), None);
     assert_eq!(decode_callback("qrm:pln-1"), None);
     assert_eq!(decode_callback("qrm:pln-1:2:extra"), None);
+    // PaidUpTo cents cap at 99_999_999; owed allows cumulative balances up to i64::MAX.
+    assert!(decode_callback("pu:pln-1:99999999:99999999").is_some());
+    assert_eq!(decode_callback("pu:pln-1:100000000:500"), None);
+    assert_eq!(
+        decode_callback("pu:pln-1:500:100000000"),
+        Some(CallbackAction::PaidUpTo {
+            plan_id: "pln-1".to_string(),
+            cents: 500,
+            owed: 100_000_000,
+        })
+    );
+    assert_eq!(
+        decode_callback(&format!("pu:pln-1:500:{}", (i64::MAX as u64) + 1)),
+        None
+    );
+    assert!(
+        encode_callback(&CallbackAction::PaidUpTo {
+            plan_id: "pln-1".to_string(),
+            cents: 100_000_000,
+            owed: 500,
+        })
+        .is_err()
+    );
+    assert!(
+        encode_callback(&CallbackAction::PaidUpTo {
+            plan_id: "pln-1".to_string(),
+            cents: 500,
+            owed: (i64::MAX as u64) + 1,
+        })
+        .is_err()
+    );
+    assert!(decode_callback("pe:pln-1:99999999").is_some());
+    assert_eq!(decode_callback("pe:pln-1:100000000"), None);
 
     // Invalid MemberAction encodings / decodings
     assert!(

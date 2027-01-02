@@ -8,22 +8,20 @@ const ROLLBACK_SENTINEL: &str = "__cenvy_rollback";
 /// Cloudflare Durable Object SQLite implementation of [`SqlExecutor`].
 pub struct DoSqlExecutor {
     storage: Storage,
+    sql: SqlStorage,
 }
 
 impl DoSqlExecutor {
     pub fn new(storage: Storage) -> Self {
-        Self { storage }
-    }
-
-    pub fn storage(&self) -> &Storage {
-        &self.storage
+        let sql = storage.sql();
+        Self { storage, sql }
     }
 }
 
 impl SqlExecutor for DoSqlExecutor {
     async fn query_all(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<SqlRow>, StorageError> {
-        let sql_api = self.storage.sql();
-        let cursor = sql_api
+        let cursor = self
+            .sql
             .exec(sql, to_bindings(params))
             .map_err(map_sql_err)?;
         let mut rows = Vec::new();
@@ -39,8 +37,8 @@ impl SqlExecutor for DoSqlExecutor {
         sql: &str,
         params: &[SqlValue],
     ) -> Result<Option<SqlRow>, StorageError> {
-        let sql_api = self.storage.sql();
-        let cursor = sql_api
+        let cursor = self
+            .sql
             .exec(sql, to_bindings(params))
             .map_err(map_sql_err)?;
         let mut iter = cursor.raw();
@@ -58,21 +56,19 @@ impl SqlExecutor for DoSqlExecutor {
 
     async fn execute(&self, sql: &str, params: &[SqlValue]) -> Result<u64, StorageError> {
         // Single-statement SQLite execution is atomic and synchronous in a Durable Object.
-        let sql_api = self.storage.sql();
-        exec_and_count(&sql_api, sql, params)
+        exec_and_count(&self.sql, sql, params)
     }
 
     async fn batch(&self, statements: &[SqlStatement]) -> Result<Vec<u64>, StorageError> {
         if statements.is_empty() {
             return Ok(Vec::new());
         }
-        let sql_api = self.storage.sql();
         let mut rolled_back_counts: Option<Vec<u64>> = None;
         let mut captured_err: Option<StorageError> = None;
         let result = self.storage.transaction_sync(|| {
             let mut counts = Vec::with_capacity(statements.len());
             for stmt in statements {
-                let affected = match exec_and_count(&sql_api, &stmt.sql, &stmt.params) {
+                let affected = match exec_and_count(&self.sql, &stmt.sql, &stmt.params) {
                     Ok(n) => n,
                     Err(err) => {
                         captured_err = Some(err);
@@ -178,9 +174,9 @@ fn to_sql_row(vals: Vec<SqlStorageValue>) -> Result<SqlRow, StorageError> {
             SqlStorageValue::Integer(n) => SqlValue::Int(n),
             SqlStorageValue::Boolean(b) => SqlValue::Int(i64::from(b)),
             SqlStorageValue::String(s) => SqlValue::Text(s),
-            SqlStorageValue::Float(f) => {
+            SqlStorageValue::Float(_) => {
                 return Err(StorageError::InvalidData(format!(
-                    "unsupported REAL column {idx} ({f})"
+                    "unsupported REAL column {idx}"
                 )));
             }
             SqlStorageValue::Blob(b) => {

@@ -167,15 +167,6 @@ const GF_TABLES: ([u8; 512], [u8; 256]) = build_gf_tables();
 const GF_EXP: [u8; 512] = GF_TABLES.0;
 const GF_LOG: [u8; 256] = GF_TABLES.1;
 
-#[inline]
-const fn gf_mul(a: u8, b: u8) -> u8 {
-    if a == 0 || b == 0 {
-        0
-    } else {
-        GF_EXP[GF_LOG[a as usize] as usize + GF_LOG[b as usize] as usize]
-    }
-}
-
 /// Computes the 15-bit BCH(15, 5) format information word for ECC Level M (`0b00`) and `mask` (0..8).
 #[inline]
 const fn format_info_bits_ecc_m(mask: u8) -> u16 {
@@ -345,22 +336,65 @@ fn build_byte_mode_codewords(data: &[u8], version: u8, buf: &mut [u8]) {
 
 /// Builds the Reed-Solomon generator polynomial `prod_{i=0..ecc_len} (x + alpha^i)`
 /// stored as coefficients of `x^(ecc_len-1)` down to `x^0` in `gen[0..ecc_len]`.
-fn rs_generator_poly(ecc_len: usize) -> [u8; MAX_ECC_PER_BLOCK] {
+const fn rs_generator_poly(ecc_len: usize) -> [u8; MAX_ECC_PER_BLOCK] {
     let mut poly = [0u8; MAX_ECC_PER_BLOCK + 1];
     poly[0] = 1;
-    for (i, &root) in GF_EXP.iter().enumerate().take(ecc_len) {
-        // Update backward in place so we don't need a temporary buffer.
-        for j in (1..=(i + 1)).rev() {
-            poly[j] ^= gf_mul(poly[j - 1], root);
+    let mut i = 0;
+    while i < ecc_len {
+        let root = GF_EXP[i];
+        let mut j = i + 1;
+        while j >= 1 {
+            let prev = poly[j - 1];
+            if prev != 0 && root != 0 {
+                poly[j] ^= GF_EXP[GF_LOG[prev as usize] as usize + GF_LOG[root as usize] as usize];
+            }
+            j -= 1;
         }
+        i += 1;
     }
     let mut generator = [0u8; MAX_ECC_PER_BLOCK];
-    generator[..ecc_len].copy_from_slice(&poly[1..=ecc_len]);
+    let mut k = 0;
+    while k < ecc_len {
+        generator[k] = poly[k + 1];
+        k += 1;
+    }
     generator
 }
 
-fn rs_compute_ecc(data: &[u8], generator: &[u8]) -> [u8; MAX_ECC_PER_BLOCK] {
-    let ecc_len = generator.len();
+/// Precomputes `GF_LOG[coeff]` for a compile-time Reed-Solomon generator polynomial.
+const fn rs_generator_logs(ecc_len: usize) -> [u8; MAX_ECC_PER_BLOCK] {
+    let gen_poly = rs_generator_poly(ecc_len);
+    let mut logs = [0u8; MAX_ECC_PER_BLOCK];
+    let mut i = 0;
+    while i < ecc_len {
+        assert!(gen_poly[i] != 0);
+        logs[i] = GF_LOG[gen_poly[i] as usize];
+        i += 1;
+    }
+    logs
+}
+
+const RS_GEN_LOGS_10: [u8; MAX_ECC_PER_BLOCK] = rs_generator_logs(10);
+const RS_GEN_LOGS_16: [u8; MAX_ECC_PER_BLOCK] = rs_generator_logs(16);
+const RS_GEN_LOGS_18: [u8; MAX_ECC_PER_BLOCK] = rs_generator_logs(18);
+const RS_GEN_LOGS_22: [u8; MAX_ECC_PER_BLOCK] = rs_generator_logs(22);
+const RS_GEN_LOGS_24: [u8; MAX_ECC_PER_BLOCK] = rs_generator_logs(24);
+const RS_GEN_LOGS_26: [u8; MAX_ECC_PER_BLOCK] = rs_generator_logs(26);
+
+fn rs_generator_logs_for(ecc_len: usize) -> &'static [u8] {
+    match ecc_len {
+        10 => &RS_GEN_LOGS_10[..10],
+        16 => &RS_GEN_LOGS_16[..16],
+        18 => &RS_GEN_LOGS_18[..18],
+        22 => &RS_GEN_LOGS_22[..22],
+        24 => &RS_GEN_LOGS_24[..24],
+        26 => &RS_GEN_LOGS_26[..26],
+        _ => unreachable!("unsupported QR ECC block length"),
+    }
+}
+
+fn rs_compute_ecc(data: &[u8], gen_logs: &[u8]) -> [u8; MAX_ECC_PER_BLOCK] {
+    let ecc_len = gen_logs.len();
     let mut rem = [0u8; MAX_ECC_PER_BLOCK];
     for &byte in data {
         let factor = byte ^ rem[0];
@@ -368,11 +402,8 @@ fn rs_compute_ecc(data: &[u8], generator: &[u8]) -> [u8; MAX_ECC_PER_BLOCK] {
         rem[ecc_len - 1] = 0;
         if factor != 0 {
             let log_factor = usize::from(GF_LOG[factor as usize]);
-            for j in 0..ecc_len {
-                let coeff = generator[j];
-                if coeff != 0 {
-                    rem[j] ^= GF_EXP[usize::from(GF_LOG[coeff as usize]) + log_factor];
-                }
+            for (r, &g_log) in rem[..ecc_len].iter_mut().zip(gen_logs.iter()) {
+                *r ^= GF_EXP[usize::from(g_log) + log_factor];
             }
         }
     }
@@ -381,8 +412,7 @@ fn rs_compute_ecc(data: &[u8], generator: &[u8]) -> [u8; MAX_ECC_PER_BLOCK] {
 
 fn interleave_with_ecc(data_codewords: &[u8], spec: RsBlockSpec, out: &mut [u8]) -> usize {
     let total_blocks = spec.total_blocks();
-    let gen_buf = rs_generator_poly(spec.ecc_per_block);
-    let generator = &gen_buf[..spec.ecc_per_block];
+    let gen_logs = rs_generator_logs_for(spec.ecc_per_block);
 
     let mut block_slices: [&[u8]; MAX_RS_BLOCKS] = [&[]; MAX_RS_BLOCKS];
     let mut ecc_blocks = [[0u8; MAX_ECC_PER_BLOCK]; MAX_RS_BLOCKS];
@@ -396,7 +426,7 @@ fn interleave_with_ecc(data_codewords: &[u8], spec: RsBlockSpec, out: &mut [u8])
         };
         let slice = &data_codewords[offset..(offset + block_len)];
         block_slices[i] = slice;
-        ecc_blocks[i] = rs_compute_ecc(slice, generator);
+        ecc_blocks[i] = rs_compute_ecc(slice, gen_logs);
         offset += block_len;
     }
 
@@ -652,6 +682,9 @@ fn apply_mask_into(base: &[u8], dst: &mut [u8], is_function: &[bool], size: usiz
 }
 
 /// Evaluates ISO/IEC 18004 Section 7.8.3.1 mask penalty score (N1 + N2 + N3 + N4).
+///
+/// Keeps horizontal, vertical, and N2 passes separate and branchless so LLVM auto-vectorizes
+/// vertical N1/N3 (`u8` runs + `u16` rolling windows) and N2 2×2 blocks across columns.
 fn evaluate_penalty(modules: &[u8], size: usize) -> u32 {
     if size == 0 || size > MAX_SIZE {
         return 0;
@@ -661,82 +694,112 @@ fn evaluate_penalty(modules: &[u8], size: usize) -> u32 {
     };
     let mut penalty = 0u32;
 
-    // N1 (horizontal runs >= 5) + N3 (horizontal finder-like patterns) + dark count for N4
+    // N1 (horizontal runs >= 5) + N3 (horizontal finder-like patterns) + dark count for N4.
     let mut dark_count = 0usize;
+    let prefix_end = size.min(10);
     for row in modules.chunks_exact(size) {
         let mut run_color = row[0];
         let mut run_len = 1u32;
         let mut bits = u16::from(run_color);
         dark_count += usize::from(run_color);
 
-        for (x, &cell) in row.iter().enumerate().skip(1) {
+        for &cell in &row[1..prefix_end] {
             dark_count += usize::from(cell);
             let same = cell == run_color;
             penalty += u32::from(!same & (run_len >= 5)) * run_len.saturating_sub(2);
             run_len = if same { run_len + 1 } else { 1 };
             run_color = cell;
-
             bits = ((bits << 1) | u16::from(cell)) & 0x7FF;
-            if x >= 10 {
-                penalty += u32::from(bits == 0x5D0 || bits == 0x05D) * 40;
-            }
+        }
+        for &cell in &row[prefix_end..] {
+            dark_count += usize::from(cell);
+            let same = cell == run_color;
+            penalty += u32::from(!same & (run_len >= 5)) * run_len.saturating_sub(2);
+            run_len = if same { run_len + 1 } else { 1 };
+            run_color = cell;
+            bits = ((bits << 1) | u16::from(cell)) & 0x7FF;
+            penalty += u32::from(bits == 0x5D0 || bits == 0x05D) * 40;
         }
         if run_len >= 5 {
             penalty += run_len - 2;
         }
     }
 
-    // N1 (vertical runs >= 5) + N3 (vertical finder-like patterns) in a cache-linear row-major pass
-    let first_row = &modules[..size];
-    let mut col_color = [0u8; MAX_SIZE];
-    let mut col_run = [1u32; MAX_SIZE];
-    let mut col_bits = [0u16; MAX_SIZE];
-    for ((dst_c, dst_b), &c) in col_color[..size]
-        .iter_mut()
-        .zip(col_bits[..size].iter_mut())
-        .zip(first_row.iter())
-    {
-        *dst_c = c;
+    // N1 (vertical runs >= 5) + N3 (vertical finder-like patterns) in cache-linear row-major SIMD passes.
+    let mut col_run_buf = [1u8; MAX_SIZE];
+    let mut col_bits_buf = [0u16; MAX_SIZE];
+    let col_run = &mut col_run_buf[..size];
+    let col_bits = &mut col_bits_buf[..size];
+
+    let mut rows = modules.chunks_exact(size);
+    let Some(first_row) = rows.next() else {
+        return 0;
+    };
+    for (dst_b, &c) in col_bits.iter_mut().zip(first_row.iter()) {
         *dst_b = u16::from(c);
     }
 
-    for (y, row) in modules.chunks_exact(size).enumerate().skip(1) {
-        let check_n3 = y >= 10;
-        for (((&cell, run_color), run_len), bits) in row
-            .iter()
-            .zip(col_color[..size].iter_mut())
-            .zip(col_run[..size].iter_mut())
-            .zip(col_bits[..size].iter_mut())
-        {
-            let same = cell == *run_color;
-            penalty += u32::from(!same & (*run_len >= 5)) * run_len.saturating_sub(2);
-            *run_len = if same { *run_len + 1 } else { 1 };
-            *run_color = cell;
+    let mut prev_row = first_row;
+    let mut v_n1_penalty = 0u32;
+    let mut v_n3_matches = 0u32;
+    for (idx, row) in rows.enumerate() {
+        if idx < 9 {
+            for (((&cell, &up), run_len), bits) in row
+                .iter()
+                .zip(prev_row.iter())
+                .zip(col_run.iter_mut())
+                .zip(col_bits.iter_mut())
+            {
+                let same = cell == up;
+                let ended_long = !same & (*run_len >= 5);
+                v_n1_penalty += u32::from(ended_long) * u32::from(run_len.saturating_sub(2));
+                *run_len = if same { *run_len + 1 } else { 1 };
+                *bits = ((*bits << 1) | u16::from(cell)) & 0x7FF;
+            }
+        } else {
+            for (((&cell, &up), run_len), bits) in row
+                .iter()
+                .zip(prev_row.iter())
+                .zip(col_run.iter_mut())
+                .zip(col_bits.iter_mut())
+            {
+                let same = cell == up;
+                let ended_long = !same & (*run_len >= 5);
+                v_n1_penalty += u32::from(ended_long) * u32::from(run_len.saturating_sub(2));
+                *run_len = if same { *run_len + 1 } else { 1 };
 
-            let next_bits = ((*bits << 1) | u16::from(cell)) & 0x7FF;
-            *bits = next_bits;
-            if check_n3 {
-                penalty += u32::from(next_bits == 0x5D0 || next_bits == 0x05D) * 40;
+                let next_bits = ((*bits << 1) | u16::from(cell)) & 0x7FF;
+                *bits = next_bits;
+                v_n3_matches += u32::from(next_bits == 0x5D0 || next_bits == 0x05D);
             }
         }
+        prev_row = row;
     }
-    for &run_len in &col_run[..size] {
+    penalty += v_n1_penalty + v_n3_matches * 40;
+    for &run_len in &*col_run {
         if run_len >= 5 {
-            penalty += run_len - 2;
+            penalty += u32::from(run_len) - 2;
         }
     }
 
-    // N2: 2x2 blocks of identical color (+3 each)
+    // N2: 2x2 blocks of identical color (+3 each), SIMD-friendly row pairs.
+    let mut n2_blocks = 0u32;
     let mut rows = modules.chunks_exact(size);
     if let Some(mut prev) = rows.next() {
         for curr in rows {
-            for (p, c) in prev.windows(2).zip(curr.windows(2)) {
-                let sum = p[0] + p[1] + c[0] + c[1];
-                penalty += u32::from(sum == 0 || sum == 4) * 3;
+            for (((&p0, &p1), &c0), &c1) in prev[..size - 1]
+                .iter()
+                .zip(&prev[1..])
+                .zip(&curr[..size - 1])
+                .zip(&curr[1..])
+            {
+                let sum = p0 + p1 + c0 + c1;
+                n2_blocks += u32::from(sum == 0 || sum == 4);
             }
             prev = curr;
         }
     }
+    penalty += n2_blocks * 3;
 
     // N4: balance of dark modules vs 50% in steps of 5% (+10 per step)
     let total = size * size;
@@ -758,8 +821,8 @@ mod tests {
             0xEC, 0x11,
         ];
         let expected_ecc: [u8; 10] = [0xA5, 0x24, 0xD4, 0xC1, 0xED, 0x36, 0xC7, 0x87, 0x2C, 0x55];
-        let generator = rs_generator_poly(10);
-        let ecc = rs_compute_ecc(&data, &generator[..10]);
+        let gen_logs = rs_generator_logs_for(10);
+        let ecc = rs_compute_ecc(&data, gen_logs);
         assert_eq!(&ecc[..10], &expected_ecc);
     }
 

@@ -1442,3 +1442,30 @@ async fn a_lower_update_id_after_a_quiet_week_is_confirmed() {
         .expect("poll");
     assert_eq!(stats.next_offset, 301);
 }
+
+#[tokio::test(start_paused = true)]
+async fn run_polling_loop_backs_off_after_delete_webhook_failure_and_stops_cleanly() {
+    let app = setup_app().await;
+    // First deleteWebhook fails (transient unreachable), then succeeds, then getUpdates blocks.
+    app.api().push_raw_response(Err(TelegramApiError {
+        status_code: 0,
+        description: "connection refused".to_owned(),
+        retry_after_sec: None,
+        migrate_to_chat_id: None,
+    }));
+    app.api().push_raw_response(Ok(serde_json::json!(true)));
+    app.api().push_raw_response(Ok(serde_json::json!([])));
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let app_clone = Arc::clone(&app);
+    let task = tokio::spawn(async move { run_polling_loop(app_clone, 5, 0, shutdown_rx).await });
+
+    // Advance virtual time past the initial 2s retry delay so deleteWebhook retries and succeeds.
+    tokio::time::advance(std::time::Duration::from_secs(3)).await;
+    tokio::task::yield_now().await;
+    let _ = shutdown_tx.send(());
+
+    task.await
+        .expect("join polling task")
+        .expect("clean shutdown");
+}

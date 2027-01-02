@@ -39,12 +39,12 @@ FROM plans";
 const BILLING_SNAPSHOT: &str =
     "json_array(status, chat_id, next_bill_date, cycle_count, total_cents,
     cadence, anchor_day, rounding_mode, host_participates, split_seats,
-    (SELECT group_concat(user_id) FROM (
-        SELECT user_id FROM plan_members
-        WHERE plan_id = plans.id AND status = 'active' ORDER BY user_id)),
-    (SELECT group_concat(id) FROM (
-        SELECT id FROM ledger_entries
-        WHERE plan_id = plans.id AND kind = 'debit' AND cycle_id IS NULL ORDER BY id)))";
+    (SELECT json_group_array(user_id ORDER BY user_id)
+        FROM plan_members
+        WHERE plan_id = plans.id AND status = 'active'),
+    (SELECT json_group_array(id ORDER BY id)
+        FROM ledger_entries
+        WHERE plan_id = plans.id AND kind = 'debit' AND cycle_id IS NULL))";
 
 /// The name that replaces someone's own once they have erased their data.
 pub const ERASED_NAME: &str = "Former Member";
@@ -407,16 +407,20 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                     patch_dm,
                 ],
             );
-        // A username someone else gave up now points here, so the old row must stop matching it.
-        let release_username = SqlStatement::new(
-            "UPDATE users SET username = NULL
-             WHERE LOWER(username) = LOWER(?) AND telegram_user_id != ?",
-            vec![
-                opt_str_value(username),
-                SqlValue::Text(telegram_user_id.to_owned()),
-            ],
-        );
-        self.exec.batch(&[insert, release_username]).await?;
+        if username.is_some() {
+            // A username someone else gave up now points here, so the old row must stop matching it.
+            let release_username = SqlStatement::new(
+                "UPDATE users SET username = NULL
+                 WHERE LOWER(username) = LOWER(?) AND telegram_user_id != ?",
+                vec![
+                    opt_str_value(username),
+                    SqlValue::Text(telegram_user_id.to_owned()),
+                ],
+            );
+            self.exec.batch(&[insert, release_username]).await?;
+        } else {
+            self.exec.execute(&insert.sql, &insert.params).await?;
+        }
 
         Ok(())
     }
@@ -467,13 +471,15 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         if user_ids.is_empty() {
             return Ok(BTreeMap::new());
         }
+        if let [single] = user_ids {
+            let mut users = BTreeMap::new();
+            if let Some(user) = self.get_user(single).await? {
+                users.insert(user.telegram_user_id.clone(), user);
+            }
+            return Ok(users);
+        }
 
-        let unique_ids: Vec<&str> = user_ids
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let unique_ids: BTreeSet<&str> = user_ids.iter().copied().collect();
 
         let ids_json = serde_json::to_string(&unique_ids).map_err(|err| {
             StorageError::InvalidData(format!("failed to serialize user_ids: {err}"))
@@ -537,18 +543,21 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                 &[],
             )
             .await?;
-        let newest = self
-            .exec
-            .query_all(
-                "SELECT chat_id, paynow_proxy_enc FROM plans
-                 WHERE paynow_proxy_enc != ''
-                 ORDER BY created_at DESC, id DESC LIMIT 50",
-                &[],
-            )
-            .await?;
-        rows.extend(newest);
+        if rows.len() == 50 {
+            let newest = self
+                .exec
+                .query_all(
+                    "SELECT chat_id, paynow_proxy_enc FROM plans
+                     WHERE paynow_proxy_enc != ''
+                     ORDER BY created_at DESC, id DESC LIMIT 50",
+                    &[],
+                )
+                .await?;
+            rows.extend(newest);
+        }
         for row in &rows {
-            self.cipher.decrypt(row.get_str(1)?, row.get_str(0)?)?;
+            self.cipher
+                .verify_ciphertext(row.get_str(1)?, row.get_str(0)?)?;
         }
         Ok(())
     }
@@ -668,7 +677,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                     now(),
                 ),
                 SqlStatement::new(
-                    "DELETE FROM outbox_messages WHERE status != 'pending' AND created_at <= ?",
+                    "DELETE FROM outbox_messages WHERE status IN ('sent', 'failed') AND created_at <= ?",
                     old(),
                 ),
                 SqlStatement::new(

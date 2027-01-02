@@ -77,6 +77,9 @@ async fn run_migrations_is_idempotent_and_creates_all_tables_and_indexes() {
         "idx_group_presence_checked",
         "idx_claims_member",
         "idx_billing_cycles_plan_due",
+        "idx_ledger_plan_member_amt",
+        "idx_reminder_logs_sent",
+        "idx_outbox_chat_status",
     ] {
         assert!(
             indexes.contains(expected_idx),

@@ -4,7 +4,7 @@ use ledger_core::{
     Cadence, CivilDate, ClaimStatus, CycleDebitRequest, CycleRef, LedgerEntry, LedgerEntryKind,
     MemberStatus, PaymentClaim, Plan, PlanMember, PlanStatus, ReminderAction, ReminderEvalInput,
     ReminderTone, RoundingMode, advance_cycle_date, build_cycle_debits, compute_member_balances,
-    evaluate_reminders,
+    evaluate_reminders, member_reminder_offset,
 };
 
 fn date(year: u16, month: u8, day: u8) -> CivilDate {
@@ -605,4 +605,40 @@ fn six_cycle_pay_ahead_prepay_absorbs_six_debits_then_reminds_on_seventh() {
         due_date = advance_cycle_date(plan.anchor_day, due_date, plan.cadence)
             .expect("valid next cycle date");
     }
+}
+
+#[test]
+fn member_reminder_offset_defers_recent_debt_and_evaluate_prevents_regression() {
+    let due = date(2027, 1, 1);
+    let late_debt = Some(date(2027, 1, 6));
+    // Only 2 days since late debt began -> no day-3 reminder yet; day 9 -> day-3 reminder fires.
+    assert_eq!(
+        member_reminder_offset(&[3, 7, 14], due, late_debt, date(2027, 1, 8)),
+        None
+    );
+    assert_eq!(
+        member_reminder_offset(&[3, 7, 14], due, late_debt, date(2027, 1, 9)),
+        Some(3)
+    );
+
+    // Lowering reminder_days mid-cycle ([3, 7, 14] -> [3, 5, 14]) after day 7 was already sent
+    // must NOT regress and re-fire a day-5 reminder.
+    let plan = sample_plan(PlanStatus::Active, vec![3, 5, 14]);
+    let members = vec![member("alice", MemberStatus::Active, None)];
+    let balances = BTreeMap::from([("alice".to_owned(), 500)]);
+    let sent_offsets = BTreeSet::from([("alice".to_owned(), 7)]);
+    let actions = evaluate_reminders(&ReminderEvalInput {
+        plan: &plan,
+        latest_cycle: cycle(due),
+        members: &members,
+        balances: &balances,
+        debts_since: &BTreeMap::new(),
+        pending_claims: &[],
+        sent_offsets: &sent_offsets,
+        today_sgt: date(2027, 1, 10),
+    });
+    assert!(
+        actions.is_empty(),
+        "must not regress to offset 5 after 7 was sent"
+    );
 }

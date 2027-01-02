@@ -1505,3 +1505,238 @@ async fn forget_user_avoids_like_wildcards_and_clears_claim_proof_file_ids() {
         Some("tg_photo_keep_ux1")
     );
 }
+
+#[tokio::test]
+async fn timestamped_claim_outbox_rows_follow_move_drop_and_forget() {
+    let repo = setup_repo().await;
+    let now = "2026-02-15T00:00:00Z";
+    repo.upsert_user("host_1", "Host", None, Some(true), None, now)
+        .await
+        .expect("host");
+    repo.upsert_user("mem_1", "Member", None, Some(true), None, now)
+        .await
+        .expect("mem");
+    repo.create_plan(&sample_plan(
+        "p_claim",
+        "-1001",
+        "Plan",
+        "host_1",
+        "+6591234567",
+    ))
+    .await
+    .expect("plan");
+    repo.create_pending_claim(&ledger_core::PaymentClaim {
+        id: "clm_retry".to_owned(),
+        plan_id: "p_claim".to_owned(),
+        member_user_id: "mem_1".to_owned(),
+        amount_cents: 500,
+        proof_file_id: None,
+        status: ledger_core::ClaimStatus::Pending,
+        reviewed_by: None,
+        created_at: now.to_owned(),
+        reviewed_at: None,
+    })
+    .await
+    .expect("claim");
+
+    assert!(
+        repo.enqueue_outbox(
+            "obx_1",
+            "claim:clm_retry:1700000000",
+            "-1001",
+            "sendMessage",
+            "",
+            now
+        )
+        .await
+        .expect("enqueue")
+    );
+    assert!(
+        repo.is_message_waiting("claim:clm_retry")
+            .await
+            .expect("waiting")
+    );
+
+    // move_plan migrates claim:{id}:{ts} outbox rows too.
+    repo.move_plan("p_claim", "-1001", "-1002", None, now)
+        .await
+        .expect("move_plan");
+    let chat = repo
+        .executor()
+        .query_one(
+            "SELECT chat_id FROM outbox_messages WHERE id = 'obx_1'",
+            &[],
+        )
+        .await
+        .expect("query")
+        .expect("row")
+        .get_str(0)
+        .expect("chat_id")
+        .to_owned();
+    assert_eq!(chat, "-1002");
+
+    // drop_waiting_message clears timestamped retries.
+    repo.drop_waiting_message("claim:clm_retry")
+        .await
+        .expect("drop");
+    assert!(
+        !repo
+            .is_message_waiting("claim:clm_retry")
+            .await
+            .expect("not waiting")
+    );
+
+    // forget_user clears queued payload_json PII on claim:{id}:{ts} outbox rows for the erased member.
+    assert!(
+        repo.enqueue_outbox(
+            "obx_2",
+            "claim:clm_retry:1700000100",
+            "host_1",
+            "sendMessage",
+            "{\"text\":\"Member PII\"}",
+            now
+        )
+        .await
+        .expect("enqueue 2")
+    );
+    assert_eq!(
+        repo.forget_user("mem_1", "2026-02-16T00:00:00Z")
+            .await
+            .expect("forget"),
+        ForgetResult::Forgotten
+    );
+    let wiped_payload = repo
+        .executor()
+        .query_one(
+            "SELECT payload_json FROM outbox_messages WHERE id = 'obx_2'",
+            &[],
+        )
+        .await
+        .expect("query")
+        .expect("row")
+        .get_str(0)
+        .expect("payload")
+        .to_owned();
+    assert_eq!(
+        wiped_payload, "",
+        "expected claim retry outbox payload_json cleared on forget_user"
+    );
+}
+
+#[tokio::test]
+async fn outbox_exact_waiting_release_guard_and_card_refresh_helpers() {
+    let repo = setup_repo().await;
+    let now = "2026-02-15T00:00:00Z";
+    let mut plan = sample_plan("p_hlp", "-1009", "Apple One", "host_1", "+65 9123 4567");
+    plan.chat_title = Some("Family".to_owned());
+    repo.create_plan(&plan).await.expect("create plan");
+
+    // latest_paynow_mask_of_host reads masked proxy without decrypting.
+    assert_eq!(
+        repo.latest_paynow_mask_of_host("host_1")
+            .await
+            .expect("mask")
+            .as_deref(),
+        Some("+65 **** 4567")
+    );
+    assert_eq!(
+        repo.latest_paynow_mask_of_host("nobody")
+            .await
+            .expect("no mask"),
+        None
+    );
+
+    // list_group_plans_for_card_refresh includes archived plans that still have a summary_message_id.
+    repo.executor()
+        .execute(
+            "INSERT INTO billing_cycles (id, plan_id, cycle_key, cycle_index, due_date, total_cents, summary_message_id, created_at)
+             VALUES ('cyc_hlp', 'p_hlp', '2026-02', 0, '2026-02-15', 1000, 999, ?)",
+            &[SqlValue::Text(now.to_owned())],
+        )
+        .await
+        .expect("insert cycle");
+    repo.executor()
+        .execute(
+            "UPDATE plans SET status = 'archived' WHERE id = 'p_hlp'",
+            &[],
+        )
+        .await
+        .expect("archive");
+    repo.upsert_plan_member("p_hlp", "u1", MemberStatus::Active, now)
+        .await
+        .expect("member");
+    let cards = repo
+        .list_group_plans_for_card_refresh("u1")
+        .await
+        .expect("card refresh list");
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].plan.id, "p_hlp");
+
+    // is_exact_message_waiting only matches the exact dedupe_key, not suffixed retries.
+    assert!(
+        repo.enqueue_outbox(
+            "obx_miss_1",
+            "miss:bill:p_hlp:2026-02:u1",
+            "host_1",
+            "sendMessage",
+            r#"{"chat_id":"host_1","text":"hi"}"#,
+            now,
+        )
+        .await
+        .expect("enqueue")
+    );
+    assert!(
+        repo.is_message_waiting("miss:bill:p_hlp:2026-02")
+            .await
+            .expect("prefix match")
+    );
+    assert!(
+        !repo
+            .is_exact_message_waiting("miss:bill:p_hlp:2026-02")
+            .await
+            .expect("exact mismatch")
+    );
+    assert!(
+        repo.is_exact_message_waiting("miss:bill:p_hlp:2026-02:u1")
+            .await
+            .expect("exact match")
+    );
+
+    // OutboxOutcome::Release must NOT resurrect a permanently failed row.
+    repo.apply_outbox_outcomes_and_disable_dms(
+        &[OutboxOutcome::Reschedule {
+            id: "obx_miss_1".to_owned(),
+            next_attempt_at: now.to_owned(),
+            error: "permanent error".to_owned(),
+            unsure: false,
+            mark_failed: true,
+        }],
+        &[],
+        now,
+    )
+    .await
+    .expect("mark failed");
+    repo.apply_outbox_outcomes_and_disable_dms(
+        &[OutboxOutcome::Release {
+            id: "obx_miss_1".to_owned(),
+            next_attempt_at: "2026-02-15T00:05:00Z".to_owned(),
+        }],
+        &[],
+        now,
+    )
+    .await
+    .expect("release");
+    let status = repo
+        .executor()
+        .query_one(
+            "SELECT status FROM outbox_messages WHERE id = 'obx_miss_1'",
+            &[],
+        )
+        .await
+        .expect("query")
+        .expect("row")
+        .get_str(0)
+        .expect("status")
+        .to_owned();
+    assert_eq!(status, "failed");
+}

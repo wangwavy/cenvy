@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use runtime::{
-    DEFAULT_DB_PATH, RuntimeConfig, RuntimeError, build_native_app, check_webhook_secret,
-    default_bot_commands, generate_bank_test_qrs, generate_random_secrets,
+    DEFAULT_DB_PATH, RuntimeConfig, RuntimeError, build_native_app_with_client,
+    check_webhook_secret, default_bot_commands, generate_bank_test_qrs, generate_random_secrets,
     load_env_file_if_present, log, parse_env_str, register_bot_commands, register_webhook,
-    require_secret, resolve_bot_username, run_polling_loop, run_setup, start_native_server,
-    telegram_api_url, validate_telegram_api_url, wait_for_bot_username,
+    require_secret, resolve_bot_username, run_polling_loop, run_setup,
+    start_native_server_with_client, telegram_api_url, validate_telegram_api_url,
+    wait_for_bot_username,
 };
 use telegram_bot::ReqwestTelegramClient;
 use tokio::sync::oneshot;
@@ -179,11 +180,11 @@ fn run_serve(args: &[String]) -> Result<(), RuntimeError> {
     check_webhook_secret(&config.webhook_secret)?;
     run_async(async move {
         let mut signals = ShutdownSignals::listen()?;
-        let handle = tokio::select! {
+        let mut handle = tokio::select! {
             signal = signals.next() => return signal,
             handle = async {
-                let bot_username = find_bot_username(&mut config).await?;
-                let handle = start_native_server(&config, cron_secs).await?;
+                let (bot_username, api) = find_bot_username(&mut config).await?;
+                let handle = start_native_server_with_client(&config, api, cron_secs).await?;
                 log(format_args!(
                     "serving on http://{} (db={}, bot=@{bot_username}, cron={cron_secs}s)",
                     handle.local_addr,
@@ -192,11 +193,15 @@ fn run_serve(args: &[String]) -> Result<(), RuntimeError> {
                 Ok::<_, RuntimeError>(handle)
             } => handle?,
         };
-        let signal_result = signals.next().await;
-        signals.exit_on_next();
-        let shutdown_result = handle.shutdown().await;
+        let (signal_result, server_result) = tokio::select! {
+            signal_result = signals.next() => {
+                signals.exit_on_next();
+                (signal_result, handle.shutdown().await)
+            }
+            server_result = handle.wait() => (Ok(()), server_result),
+        };
         signal_result?;
-        shutdown_result
+        server_result
     })
 }
 
@@ -233,8 +238,8 @@ fn run_poll(args: &[String]) -> Result<(), RuntimeError> {
         let app = tokio::select! {
             signal = signals.next() => return signal,
             app = async {
-                let bot_username = find_bot_username(&mut config).await?;
-                let app = build_native_app(&config).await?;
+                let (bot_username, api) = find_bot_username(&mut config).await?;
+                let app = build_native_app_with_client(&config, api).await?;
                 if let Err(err) = register_bot_commands(app.api()).await {
                     log(format_args!("warning: failed to register bot commands: {err}"));
                 }
@@ -269,7 +274,9 @@ fn full_path(path: &str) -> String {
 }
 
 /// Settles what the bot is called before anything starts that builds links with it.
-async fn find_bot_username(config: &mut RuntimeConfig) -> Result<String, RuntimeError> {
+async fn find_bot_username(
+    config: &mut RuntimeConfig,
+) -> Result<(String, ReqwestTelegramClient), RuntimeError> {
     if config.db_path != ":memory:" && !Path::new(&config.db_path).exists() {
         // Somebody who starts it in another folder would wonder where their plans went.
         log(format_args!(
@@ -280,7 +287,7 @@ async fn find_bot_username(config: &mut RuntimeConfig) -> Result<String, Runtime
     let api = ReqwestTelegramClient::with_base_url(&config.bot_token, &config.telegram_api_url);
     let bot_username = wait_for_bot_username(&api, config.bot_username.as_deref()).await?;
     config.bot_username = Some(bot_username.clone());
-    Ok(bot_username)
+    Ok((bot_username, api))
 }
 
 fn run_set_webhook(args: &[String]) -> Result<(), RuntimeError> {

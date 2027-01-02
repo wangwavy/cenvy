@@ -45,7 +45,8 @@ impl SqlRow {
         match self.col(idx)? {
             SqlValue::Text(s) => Ok(s.as_str()),
             other => Err(StorageError::InvalidData(format!(
-                "expected TEXT at column {idx}, got {other:?}"
+                "expected TEXT at column {idx}, got {}",
+                sql_value_kind(other)
             ))),
         }
     }
@@ -56,7 +57,8 @@ impl SqlRow {
             SqlValue::Null => Ok(None),
             SqlValue::Text(s) => Ok(Some(s.as_str())),
             other => Err(StorageError::InvalidData(format!(
-                "expected NULL or TEXT at column {idx}, got {other:?}"
+                "expected NULL or TEXT at column {idx}, got {}",
+                sql_value_kind(other)
             ))),
         }
     }
@@ -66,7 +68,8 @@ impl SqlRow {
         match self.col(idx)? {
             SqlValue::Int(v) => Ok(*v),
             other => Err(StorageError::InvalidData(format!(
-                "expected INT at column {idx}, got {other:?}"
+                "expected INT at column {idx}, got {}",
+                sql_value_kind(other)
             ))),
         }
     }
@@ -77,9 +80,18 @@ impl SqlRow {
             SqlValue::Null => Ok(None),
             SqlValue::Int(v) => Ok(Some(*v)),
             other => Err(StorageError::InvalidData(format!(
-                "expected NULL or INT at column {idx}, got {other:?}"
+                "expected NULL or INT at column {idx}, got {}",
+                sql_value_kind(other)
             ))),
         }
+    }
+}
+
+fn sql_value_kind(v: &SqlValue) -> &'static str {
+    match v {
+        SqlValue::Null => "NULL",
+        SqlValue::Int(_) => "INT",
+        SqlValue::Text(_) => "TEXT",
     }
 }
 

@@ -2566,4 +2566,87 @@ async fn count_pending_claims_for_plans_aggregates_pending_only() {
             .expect("p2"),
         1
     );
+    // Duplicate plan IDs and >100 IDs must deduplicate and never hit DO's 100-param ceiling.
+    let mut wide_ids: Vec<String> = (0..120).map(|i| format!("missing_{i}")).collect();
+    wide_ids.push("p1".to_owned());
+    wide_ids.push("p1".to_owned());
+    wide_ids.push("p2".to_owned());
+    let wide_refs: Vec<&str> = wide_ids.iter().map(String::as_str).collect();
+    assert_eq!(
+        repo.count_pending_claims_for_plans(&wide_refs)
+            .await
+            .expect("dedup + >100 plan IDs"),
+        3
+    );
+}
+
+#[tokio::test]
+async fn sql_row_mismatch_redacts_cell_value_and_update_plan_rejects_missing() {
+    let repo = setup_repo().await;
+    let row = repo
+        .executor()
+        .query_one("SELECT '+6591234567'", &[])
+        .await
+        .expect("query")
+        .expect("row");
+    let err = row.get_i64(0).expect_err("text is not int");
+    let msg = err.to_string();
+    assert!(!msg.contains("91234567"), "error leaked cell value: {msg}");
+    assert!(
+        msg.contains("TEXT"),
+        "expected variant kind in error: {msg}"
+    );
+
+    let missing = repo
+        .update_plan(
+            "nonexistent_plan",
+            &PlanPatch {
+                name: Some("Ghost".to_owned()),
+                ..PlanPatch::default()
+            },
+            "2026-05-01T00:00:00Z",
+        )
+        .await;
+    assert_eq!(missing, Err(StorageError::NotFound));
+
+    // Stale optimistic update with next_bill_date returns Ok(false) and rolls back carry_hand_charges.
+    let due = CivilDate::new(2026, 5, 1).expect("due");
+    repo.create_plan(&sample_plan_input("p_guard", "chat_1", due))
+        .await
+        .expect("create plan");
+    repo.append_ledger_entry(&LedgerEntry {
+        id: "hand_1".to_owned(),
+        plan_id: "p_guard".to_owned(),
+        cycle_id: None,
+        member_user_id: "u1".to_owned(),
+        kind: LedgerEntryKind::Debit,
+        amount_cents: 500,
+        note: Some("2026-05".to_owned()),
+        actor_user_id: "host_1".to_owned(),
+        created_at: "2026-04-20T00:00:00Z".to_owned(),
+    })
+    .await
+    .expect("hand charge");
+    let stale = repo
+        .update_plan(
+            "p_guard",
+            &PlanPatch {
+                next_bill_date: Some(CivilDate::new(2026, 6, 1).expect("jun")),
+                only_if_next_bill_is: Some(CivilDate::new(2026, 4, 1).expect("stale")),
+                ..PlanPatch::default()
+            },
+            "2026-05-01T00:00:00Z",
+        )
+        .await
+        .expect("stale update");
+    assert!(!stale);
+    let entries = repo
+        .list_ledger_entries("p_guard")
+        .await
+        .expect("list entries");
+    assert_eq!(
+        entries[0].note.as_deref(),
+        Some("2026-05"),
+        "stale update must roll back carry_hand_charges"
+    );
 }

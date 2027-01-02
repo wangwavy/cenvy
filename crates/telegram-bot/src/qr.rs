@@ -13,7 +13,7 @@ use crate::context::{BotContext, BotError, IdGenerator};
 use crate::formatting::{
     SHORT_MONTHS, escape_html, format_sgd_abs, format_sgd_u64, format_user_mention,
 };
-use crate::members::member_name;
+use crate::members::member_name_with_members;
 use crate::outgoing::{has_dms, note_if_blocked, send_to_plan_chat};
 use crate::replies::answer_callback;
 use crate::setup_flow::callback_button;
@@ -340,12 +340,15 @@ pub(crate) async fn handle_qr<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         return answer_callback(ctx, &cq.id, &text, true, answered).await;
     }
 
-    if plan_record.plan.status == PlanStatus::Archived && (bal <= 0 || multiplier.is_some()) {
+    let is_host = user_id == plan_record.plan.host_user_id;
+    if plan_record.plan.status == PlanStatus::Archived
+        && ((!is_host && bal <= 0) || multiplier.is_some())
+    {
         answer_callback(ctx, &cq.id, "This plan is archived.", true, answered).await?;
         return Ok(());
     }
 
-    let payer_name = member_name(ctx, plan_id, &user_id).await;
+    let payer_name = member_name_with_members(ctx, plan_id, &members, &user_id).await;
     let artifact = match prepare_member_qr(
         ctx,
         &plan_record,

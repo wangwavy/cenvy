@@ -154,9 +154,27 @@ impl Api {
 
     fn record(&self, method: &str, payload: Value) -> Result<i64, TelegramApiError> {
         assert_labels_fit(&payload);
-        let failed = (self.failure.lock().expect("lock"))(method, &payload)
-            .or_else(|| telegram_limit_error(&payload))
-            .or_else(|| contact_picker_error(&payload));
+        let already_answered = payload
+            .pointer("/ephemeral_message_parameters/callback_query_id")
+            .and_then(Value::as_str)
+            .is_some_and(|cid| {
+                self.calls.lock().expect("lock").iter().any(|(m, p)| {
+                    m == "answerCallbackQuery"
+                        && p.get("callback_query_id").and_then(Value::as_str) == Some(cid)
+                })
+            });
+        let failed = if already_answered {
+            Some(TelegramApiError {
+                status_code: 400,
+                description: "Bad Request: query is too old or already answered".to_owned(),
+                retry_after_sec: None,
+                migrate_to_chat_id: None,
+            })
+        } else {
+            (self.failure.lock().expect("lock"))(method, &payload)
+                .or_else(|| telegram_limit_error(&payload))
+                .or_else(|| contact_picker_error(&payload))
+        };
         self.calls
             .lock()
             .expect("lock")

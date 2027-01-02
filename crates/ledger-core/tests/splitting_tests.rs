@@ -302,6 +302,26 @@ fn compute_cycle_shares_respects_fixed_split_seats_when_partially_filled_and_exp
         }
     );
 
+    // Partially filled with non-divisible total (1000 / 3 = 334 each; 2 active slots = 668 < 1000):
+    // over_collection_cents must be 0, not 2, matching actual active collection.
+    let partial_odd = compute_cycle_shares(&CycleSplitInput {
+        total_cents: 1000,
+        billable_member_ids: &["alice"],
+        host_participates: true,
+        rounding_mode: RoundingMode::HostSafeCeil,
+        cycle_index: 0,
+        split_seats: Some(3),
+    })
+    .unwrap();
+    assert_eq!(
+        partial_odd,
+        CycleSplitResult {
+            shares: BTreeMap::from([("alice".to_string(), 334)]),
+            host_share_cents: 334,
+            over_collection_cents: 0,
+        }
+    );
+
     // Overflow: 3 billable members + host = 4 active_slots > split_seats (3) -> slot_count = 4.
     let overflow = compute_cycle_shares(&CycleSplitInput {
         total_cents: 1500,

@@ -60,6 +60,13 @@ pub struct NativeServerHandle {
 }
 
 impl NativeServerHandle {
+    /// Awaits the server task if it exits before a shutdown signal arrives.
+    pub async fn wait(&mut self) -> Result<(), RuntimeError> {
+        (&mut self.join_handle)
+            .await
+            .map_err(|err| RuntimeError::Io(format!("server task join failed: {err}")))?
+    }
+
     /// Signals the HTTP server and background scheduler to stop, then awaits completion.
     pub async fn shutdown(mut self) -> Result<(), RuntimeError> {
         if let Some(tx) = self.shutdown_tx.take() {
@@ -186,6 +193,15 @@ where
 pub async fn build_native_app(
     config: &RuntimeConfig,
 ) -> Result<Arc<RuntimeApp<SqliteExecutor, ReqwestTelegramClient>>, RuntimeError> {
+    let api = ReqwestTelegramClient::with_base_url(&config.bot_token, &config.telegram_api_url);
+    build_native_app_with_client(config, api).await
+}
+
+/// Same as [`build_native_app`], reusing an already-initialized [`ReqwestTelegramClient`].
+pub async fn build_native_app_with_client(
+    config: &RuntimeConfig,
+    api: ReqwestTelegramClient,
+) -> Result<Arc<RuntimeApp<SqliteExecutor, ReqwestTelegramClient>>, RuntimeError> {
     let executor = if config.db_path == ":memory:" {
         SqliteExecutor::open_in_memory()?
     } else {
@@ -207,7 +223,6 @@ pub async fn build_native_app(
         )),
         err => err.into(),
     })?;
-    let api = ReqwestTelegramClient::with_base_url(&config.bot_token, &config.telegram_api_url);
     Ok(Arc::new(RuntimeApp::new(
         repo,
         api,
@@ -225,6 +240,25 @@ pub async fn start_native_server(
 ) -> Result<NativeServerHandle, RuntimeError> {
     check_webhook_secret(&config.webhook_secret)?;
     let app = build_native_app(config).await?;
+
+    start_server_with_app(
+        app,
+        NativeServerOptions {
+            bind_addr: config.bind_addr.clone(),
+            cron_interval_secs,
+        },
+    )
+    .await
+}
+
+/// Builds the app reusing `api` and starts the webhook server and scheduler.
+pub async fn start_native_server_with_client(
+    config: &RuntimeConfig,
+    api: ReqwestTelegramClient,
+    cron_interval_secs: u64,
+) -> Result<NativeServerHandle, RuntimeError> {
+    check_webhook_secret(&config.webhook_secret)?;
+    let app = build_native_app_with_client(config, api).await?;
 
     start_server_with_app(
         app,
@@ -262,6 +296,7 @@ pub(crate) async fn run_scheduler_loop<E, A>(
     // The first tick comes at once, and catches up on what was due while the bot was off.
     loop {
         tokio::select! {
+            biased;
             _ = &mut shutdown_rx => break,
             _ = interval.tick() => {
                 let tick_app = Arc::clone(&app);

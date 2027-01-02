@@ -542,10 +542,11 @@ async fn save_status<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
 
 /// Puts a Manage screen in place of another Manage screen, or sends a private reply if tapped on
 /// a public group message (e.g. billing card).
-async fn show<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+async fn show_with_cq<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     query: &TelegramCallbackQuery,
     msg: &TelegramMessage,
+    callback_query_id: Option<&str>,
     text: String,
     keyboard: InlineKeyboardMarkup,
 ) -> Result<(), BotError> {
@@ -554,13 +555,23 @@ async fn show<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         msg.chat.id,
         msg.chat.chat_type == "private",
         query.from.id,
-        Some(&query.id),
+        callback_query_id,
         manage_replace_id(msg),
         text,
         Some(keyboard),
     )
     .await?;
     Ok(())
+}
+
+async fn show<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    query: &TelegramCallbackQuery,
+    msg: &TelegramMessage,
+    text: String,
+    keyboard: InlineKeyboardMarkup,
+) -> Result<(), BotError> {
+    show_with_cq(ctx, query, msg, Some(&query.id), text, keyboard).await
 }
 
 /// Writes the Manage screen of one plan.
@@ -586,13 +597,23 @@ async fn show_menu<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     toast: &str,
     answered: &mut bool,
 ) -> Result<(), BotError> {
+    let cq_id = if !toast.is_empty() {
+        // Show the toast first so an ephemeral group reply cannot consume `query.id` before it.
+        answer_callback(ctx, &query.id, toast, false, answered).await?;
+        None
+    } else {
+        Some(query.id.as_str())
+    };
     if let Some(record) = ctx.repo.get_plan(plan_id).await? {
         let (text, keyboard) = render_menu(ctx, &record).await?;
         // The change is already saved. Reporting a failed redraw as an error would invite a second
         // tap.
-        let _ = show(ctx, query, msg, text, keyboard).await;
+        let _ = show_with_cq(ctx, query, msg, cq_id, text, keyboard).await;
     }
-    answer_callback(ctx, &query.id, toast, false, answered).await
+    if !*answered {
+        answer_callback(ctx, &query.id, "", false, answered).await?;
+    }
+    Ok(())
 }
 
 pub(crate) fn manage_replace_id(msg: &TelegramMessage) -> i64 {
@@ -613,11 +634,20 @@ async fn show_cost_split<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     toast: &str,
     answered: &mut bool,
 ) -> Result<(), BotError> {
+    let cq_id = if !toast.is_empty() {
+        answer_callback(ctx, &query.id, toast, false, answered).await?;
+        None
+    } else {
+        Some(query.id.as_str())
+    };
     if let Some(record) = ctx.repo.get_plan(plan_id).await? {
         let (text, keyboard) = render_cost_split_menu(&record);
-        let _ = show(ctx, query, msg, text, keyboard).await;
+        let _ = show_with_cq(ctx, query, msg, cq_id, text, keyboard).await;
     }
-    answer_callback(ctx, &query.id, toast, false, answered).await
+    if !*answered {
+        answer_callback(ctx, &query.id, "", false, answered).await?;
+    }
+    Ok(())
 }
 
 /// Shows the `Manage › Schedule` sub-screen with current values.
@@ -629,11 +659,20 @@ async fn show_schedule<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     toast: &str,
     answered: &mut bool,
 ) -> Result<(), BotError> {
+    let cq_id = if !toast.is_empty() {
+        answer_callback(ctx, &query.id, toast, false, answered).await?;
+        None
+    } else {
+        Some(query.id.as_str())
+    };
     if let Some(record) = ctx.repo.get_plan(plan_id).await? {
         let (text, keyboard) = render_schedule_menu(&record);
-        let _ = show(ctx, query, msg, text, keyboard).await;
+        let _ = show_with_cq(ctx, query, msg, cq_id, text, keyboard).await;
     }
-    answer_callback(ctx, &query.id, toast, false, answered).await
+    if !*answered {
+        answer_callback(ctx, &query.id, "", false, answered).await?;
+    }
+    Ok(())
 }
 
 pub(crate) fn format_reminder_days_summary(days: &[u16]) -> String {

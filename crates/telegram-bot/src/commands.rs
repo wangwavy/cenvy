@@ -178,7 +178,7 @@ pub async fn handle_command<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         .as_ref()
         .filter(|from| is_stand_in(from.id))
         .filter(|_| match cmd.as_str() {
-            "/help" | "/export" => false,
+            "/help" => false,
             // With words after it, this starts or moves a plan.
             "/start" => !args.is_empty(),
             _ => true,

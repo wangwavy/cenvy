@@ -706,9 +706,9 @@ async fn extract_targets_from_message<E: SqlExecutor, A: TelegramApi, I: IdGener
         }
     }
 
-    // Extract `@username` tokens (bounded to prevent 4096-char overflow / lookup storms) and
-    // collect remaining tokens as optional plan filter.
-    const MAX_HANDLES_PER_MSG: usize = 20;
+    // Extract `@username` tokens (bounded to prevent 4096-char overflow / Workers subrequest
+    // budget exhaustion) and collect remaining tokens as optional plan filter.
+    const MAX_HANDLES_PER_MSG: usize = 10;
     let mut filter_tokens = Vec::new();
     let mut handles_checked = 0usize;
     for token in args.split_whitespace() {

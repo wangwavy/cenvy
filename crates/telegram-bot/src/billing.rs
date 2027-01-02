@@ -69,6 +69,11 @@ async fn build_billing_card<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     let nicknames = ctx.repo.list_plan_member_nicknames(&plan.id).await?;
     let mut names = member_labels(&user_ids, &nicknames, &users);
 
+    let paused_users: BTreeSet<&str> = members
+        .iter()
+        .filter(|m| m.status == MemberStatus::Paused)
+        .map(|m| m.user_id.as_str())
+        .collect();
     let rows: Vec<OwnedMemberDisplay> = user_ids
         .iter()
         .map(|&uid| {
@@ -81,9 +86,7 @@ async fn build_billing_card<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 said_paid_cents: said_paid.get(uid).copied().unwrap_or(0),
                 has_ledger_activity: in_ledger.contains(uid),
                 is_unreachable: false,
-                is_paused: members
-                    .iter()
-                    .any(|m| m.user_id == uid && m.status == MemberStatus::Paused),
+                is_paused: paused_users.contains(uid),
             }
         })
         .collect();
@@ -377,7 +380,7 @@ pub(crate) async fn render_missed_bill_notice<E: SqlExecutor, A: TelegramApi, I:
         };
         if !may_see_group {
             let name = escape_html(target.as_member().display_name);
-            missed.push(format!("<b>{name}</b>"));
+            missed.push(format!("• <b>{name}</b>"));
         }
     }
     if missed.is_empty() {
@@ -389,12 +392,13 @@ pub(crate) async fn render_missed_bill_notice<E: SqlExecutor, A: TelegramApi, I:
     } else {
         "They have no DMs with me."
     };
-    let text = clip_lines(&format!(
+    let clipped_missed = clip_lines(&missed.join("\n"));
+    let text = format!(
         "⚠️ I couldn't send the {} bill for <b>{}</b> to:\n{}\n\n{why} Send them your invite. Once they open it, I can reach them.",
         month_label(cycle_key),
         escape_html(&plan.name),
-        missed.join("\n"),
-    ));
+        clipped_missed.trim_end(),
+    );
     let mut rows = vec![invite_button_row(
         ctx.bot_username,
         &plan.id,
@@ -555,6 +559,13 @@ pub(crate) fn private_pay_keyboard(
         plan_id: plan_id.to_owned(),
         cents: due_cents.unsigned_abs(),
         owed: balance_cents.unsigned_abs(),
+    };
+    let paid = if crate::callbacks::encode_callback(&paid).is_ok() {
+        paid
+    } else {
+        CallbackAction::Paid {
+            plan_id: plan_id.to_owned(),
+        }
     };
     qr_and_paid_buttons(plan_id, &paid)
 }

@@ -559,3 +559,46 @@ fn poll_and_serve_start_and_stop_cleanly() {
         }
     }
 }
+
+#[test]
+fn cenvy_cli_set_webhook_rejects_malformed_ipv6_urls() {
+    let bin = env!("CARGO_BIN_EXE_cenvy");
+    let temp = TempDirGuard::new("cli-bad-ipv6");
+    fs::create_dir_all(temp.path()).expect("create temp dir");
+    let env_path = temp.path().join("test.env");
+    fs::write(
+        &env_path,
+        "TELEGRAM_BOT_TOKEN=1:TEST\nTELEGRAM_WEBHOOK_SECRET=0123456789abcdef0123456789abcdef\nTELEGRAM_API_URL=http://127.0.0.1:9\n",
+    )
+    .expect("write env");
+
+    for bad_url in [
+        "https://[::1]evil.com/webhook",
+        "https://[::1]:notaport/webhook",
+        "https://[2001:db8::1]extra/webhook",
+        "https://[not-ipv6]/webhook",
+        "https://example.com:99999/webhook",
+        "https://example.com:80:443/webhook",
+        "https://example.com:/webhook",
+        "https://example.com\\evil/webhook",
+    ] {
+        let output = Command::new(bin)
+            .args([
+                "set-webhook",
+                bad_url,
+                "--env",
+                &env_path.display().to_string(),
+            ])
+            .output()
+            .expect("run set-webhook");
+        assert!(
+            !output.status.success(),
+            "malformed URL {bad_url} must be rejected"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("webhook URL must start with https://"),
+            "expected URL validation error for {bad_url}, got: {stderr}"
+        );
+    }
+}

@@ -257,9 +257,6 @@ pub fn rewind_cycle_date(
 
     let target_year =
         u16::try_from(target_total_months / 12).map_err(|_| LedgerError::InvalidDate)?;
-    if target_year < MIN_YEAR {
-        return Err(LedgerError::InvalidDate);
-    }
     let target_month =
         u8::try_from(target_total_months % 12 + 1).map_err(|_| LedgerError::InvalidDate)?;
     let max_day = days_in_month(target_year, target_month)?;

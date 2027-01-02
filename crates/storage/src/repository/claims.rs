@@ -133,7 +133,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         rows.iter().map(parse_claim_row).collect()
     }
 
-    /// Counts all pending payment claims across `plan_ids` without loading claim rows.
+    /// Counts all pending payment claims across `plan_ids` in a single `json_each(?)` query.
     pub async fn count_pending_claims_for_plans(
         &self,
         plan_ids: &[&str],
@@ -141,27 +141,33 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         if plan_ids.is_empty() {
             return Ok(0);
         }
-        let mut total = 0usize;
-        // Stay under Cloudflare Durable Object SQLite's 100-parameter limit per statement.
-        for chunk in plan_ids.chunks(90) {
-            let placeholders = vec!["?"; chunk.len()].join(", ");
-            let sql = format!(
-                "SELECT COUNT(*) FROM payment_claims
-                 WHERE status = 'pending' AND plan_id IN ({placeholders})"
-            );
-            let params: Vec<SqlValue> = chunk
-                .iter()
-                .map(|id| SqlValue::Text((*id).to_owned()))
-                .collect();
-            if let Some(row) = self.exec.query_one(&sql, &params).await? {
-                let count = row.get_i64(0)?;
-                let count = usize::try_from(count).map_err(|_| {
-                    StorageError::InvalidData(format!("invalid pending claim count: {count}"))
-                })?;
-                total = total.saturating_add(count);
-            }
-        }
-        Ok(total)
+        let row = if let [single] = plan_ids {
+            self.exec
+                .query_one(
+                    "SELECT COUNT(*) FROM payment_claims
+                     WHERE status = 'pending' AND plan_id = ?",
+                    &[SqlValue::Text((*single).to_owned())],
+                )
+                .await?
+        } else {
+            let ids_json = serde_json::to_string(plan_ids).map_err(|err| {
+                StorageError::InvalidData(format!("failed to serialize plan_ids: {err}"))
+            })?;
+            self.exec
+                .query_one(
+                    "SELECT COUNT(*) FROM payment_claims
+                     WHERE status = 'pending'
+                       AND plan_id IN (SELECT value FROM json_each(?))",
+                    &[SqlValue::Text(ids_json)],
+                )
+                .await?
+        };
+        let Some(row) = row else {
+            return Ok(0);
+        };
+        let count = row.get_i64(0)?;
+        usize::try_from(count)
+            .map_err(|_| StorageError::InvalidData(format!("invalid pending claim count: {count}")))
     }
 
     /// Attaches a payment proof file ID to a pending claim owned by `member_user_id`.

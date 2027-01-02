@@ -110,7 +110,7 @@ pub fn generate_bank_test_qrs(
         ))
     })?;
 
-    let mut artifacts = Vec::with_capacity(TEST_CASES.len());
+    let mut artifacts: Vec<TestQrArtifact> = Vec::with_capacity(TEST_CASES.len());
     for case in &TEST_CASES {
         let generated = generate_paynow_qr_png(
             &PayNowPayloadOptions {
@@ -127,9 +127,15 @@ pub fn generate_bank_test_qrs(
 
         let payload_crc = extract_payload_crc(&generated.payload)?;
         let path = out_dir.join(case.filename);
-        std::fs::write(&path, &generated.png).map_err(|err| {
-            RuntimeError::Io(format!("failed to write {}: {err}", path.display()))
-        })?;
+        if let Err(err) = write_private_bytes(&path, &generated.png) {
+            for prior in &artifacts {
+                let _ = std::fs::remove_file(&prior.path);
+            }
+            return Err(RuntimeError::Io(format!(
+                "failed to write {}: {err}",
+                path.display()
+            )));
+        }
 
         artifacts.push(TestQrArtifact {
             filename: case.filename,
@@ -147,6 +153,29 @@ pub fn generate_bank_test_qrs(
         artifacts,
         checklist: BANK_CHECKLIST,
     })
+}
+
+fn write_private_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn extract_payload_crc(payload: &str) -> Result<String, RuntimeError> {

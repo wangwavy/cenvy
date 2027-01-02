@@ -131,10 +131,16 @@ pub fn encode_callback(action: &CallbackAction) -> Result<String, &'static str> 
             owed,
         } => {
             validate_field(plan_id)?;
+            if !(1..=99_999_999).contains(cents) || !(1..=(i64::MAX as u64)).contains(owed) {
+                return Err("PaidUpTo amount out of range");
+            }
             format!("pu:{plan_id}:{cents}:{owed}")
         }
         CallbackAction::PaidEarly { plan_id, cents } => {
             validate_field(plan_id)?;
+            if !(1..=99_999_999).contains(cents) {
+                return Err("PaidEarly amount out of range");
+            }
             format!("pe:{plan_id}:{cents}")
         }
         CallbackAction::ConfirmClaim { claim_id } => {
@@ -298,22 +304,26 @@ pub fn decode_callback(data: &str) -> Option<CallbackAction> {
                 })
         }
         "pu" | "pe" => {
-            let mut cents = || {
+            const MAX_CENTS: u64 = 99_999_999;
+            let mut parse_u64 = |max: u64| {
                 let part = parts.next()?;
-                let cents = part.parse::<u64>().ok().filter(|&cents| cents > 0)?;
-                (part == cents.to_string()).then_some(cents)
+                let val = part
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&v| (1..=max).contains(&v))?;
+                (part == val.to_string()).then_some(val)
             };
             let plan_id = first.to_string();
             let action = if prefix == "pu" {
                 CallbackAction::PaidUpTo {
                     plan_id,
-                    cents: cents()?,
-                    owed: cents()?,
+                    cents: parse_u64(MAX_CENTS)?,
+                    owed: parse_u64(i64::MAX as u64)?,
                 }
             } else {
                 CallbackAction::PaidEarly {
                     plan_id,
-                    cents: cents()?,
+                    cents: parse_u64(MAX_CENTS)?,
                 }
             };
             parts.next().is_none().then_some(action)

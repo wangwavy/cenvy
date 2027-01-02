@@ -48,10 +48,6 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         }
         let text = |value: &str| SqlValue::Text(value.to_owned());
 
-        let charged_ahead: Vec<SqlValue> =
-            input.charged_ahead_ids.iter().map(|id| text(id)).collect();
-        let charged_ahead_list = vec!["?"; charged_ahead.len()].join(", ");
-
         let mut statements = Vec::with_capacity(input.debits.len() + messages.len() + 3);
         let params = vec![
             text(&input.cycle_id),
@@ -95,17 +91,21 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         }
 
         // Shares charged ahead of this bill become part of it.
-        if !charged_ahead.is_empty() {
-            let mut params = vec![text(&input.cycle_id)];
-            params.extend(charged_ahead);
-            params.push(text(&input.cycle_id));
+        if !input.charged_ahead_ids.is_empty() {
+            let ids_json = serde_json::to_string(&input.charged_ahead_ids).map_err(|err| {
+                StorageError::InvalidData(format!("failed to serialize charged_ahead_ids: {err}"))
+            })?;
             statements.push(SqlStatement::new(
-                format!(
-                    "UPDATE ledger_entries SET cycle_id = ?
-                     WHERE id IN ({charged_ahead_list}) AND cycle_id IS NULL
-                       AND EXISTS (SELECT 1 FROM billing_cycles WHERE id = ?)"
-                ),
-                params,
+                "UPDATE ledger_entries SET cycle_id = ?
+                 WHERE plan_id = ? AND id IN (SELECT value FROM json_each(?))
+                   AND cycle_id IS NULL
+                   AND EXISTS (SELECT 1 FROM billing_cycles WHERE id = ?)",
+                vec![
+                    text(&input.cycle_id),
+                    text(&input.plan_id),
+                    SqlValue::Text(ids_json),
+                    text(&input.cycle_id),
+                ],
             ));
         }
 
@@ -130,7 +130,21 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         match self.exec.batch(&statements).await {
             Ok(counts) if counts.first() == Some(&1) => Ok(RecordCycleOutcome::Recorded),
             Ok(_) => Ok(RecordCycleOutcome::Changed),
-            Err(StorageError::UniqueViolation) => Ok(RecordCycleOutcome::AlreadyBilled),
+            Err(StorageError::UniqueViolation) => {
+                let exists = self
+                    .exec
+                    .query_one(
+                        "SELECT 1 FROM billing_cycles WHERE plan_id = ? AND cycle_key = ?",
+                        &[text(&input.plan_id), text(&input.cycle_key)],
+                    )
+                    .await?
+                    .is_some();
+                if exists {
+                    Ok(RecordCycleOutcome::AlreadyBilled)
+                } else {
+                    Err(StorageError::UniqueViolation)
+                }
+            }
             Err(err) => Err(err),
         }
     }
@@ -152,30 +166,28 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                 "same_bill_keys must not be empty".into(),
             ));
         }
-        let keys: Vec<SqlValue> = same_bill_keys.iter().cloned().map(SqlValue::Text).collect();
-        let placeholders = vec!["?"; keys.len()].join(", ");
+        let keys_json = serde_json::to_string(same_bill_keys).map_err(|err| {
+            StorageError::InvalidData(format!("failed to serialize same_bill_keys: {err}"))
+        })?;
         let mut params = ledger_entry_insert_params(entry);
         params.push(SqlValue::Text(entry.plan_id.clone()));
         params.push(SqlValue::Text(entry.member_user_id.clone()));
-        params.extend(keys.iter().cloned());
-        params.push(SqlValue::Text(entry.plan_id.clone()));
-        params.extend(keys);
+        params.push(SqlValue::Text(keys_json));
         let inserted = self
             .exec
             .execute(
-                &format!(
-                    "INSERT INTO ledger_entries (
-                        id, plan_id, cycle_id, member_user_id, kind, amount_cents, note, actor_user_id, created_at
-                    )
-                    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM ledger_entries
-                        WHERE plan_id = ? AND member_user_id = ? AND kind = 'debit'
-                          AND note IN ({placeholders})
-                    ) AND NOT EXISTS (
-                        SELECT 1 FROM billing_cycles WHERE plan_id = ? AND cycle_key IN ({placeholders})
-                    )"
-                ),
+                "INSERT INTO ledger_entries (
+                    id, plan_id, cycle_id, member_user_id, kind, amount_cents, note, actor_user_id, created_at
+                )
+                SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM ledger_entries
+                    WHERE plan_id = ?10 AND member_user_id = ?11 AND kind = 'debit'
+                      AND note IN (SELECT value FROM json_each(?12))
+                ) AND NOT EXISTS (
+                    SELECT 1 FROM billing_cycles
+                    WHERE plan_id = ?10 AND cycle_key IN (SELECT value FROM json_each(?12))
+                )",
                 &params,
             )
             .await?;
@@ -313,7 +325,8 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                 SqlValue::Text(entry.member_user_id.clone()),
                 SqlValue::Int(entry.amount_cents),
             ],
-        );
+        )
+        .require_affected();
 
         let cancel_stmt = SqlStatement::new(
             "UPDATE payment_claims

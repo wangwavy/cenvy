@@ -244,3 +244,21 @@ fn sanitizes_very_long_mixed_emoji_inputs_without_unbounded_growth() {
     let err_copy = err;
     assert_eq!(err, err_copy);
 }
+
+#[test]
+fn expiry_without_amount_uses_dynamic_initiation_method_12() {
+    let proxy = PayNowProxy::parse("+6591234567").expect("valid mobile");
+    let payload = build_paynow_payload(&PayNowPayloadOptions {
+        proxy: &proxy,
+        amount_cents: None,
+        editable: true,
+        expiry_sgt: Some("20301231"),
+        merchant_name: None,
+        reference: None,
+    })
+    .expect("payload with expiry");
+    assert!(
+        payload.starts_with("000201010212"),
+        "expected dynamic initiation 010212 when expiry is set: {payload}"
+    );
+}

@@ -151,15 +151,14 @@ fn render_qr_png_validated(matrix: &QrMatrix, opts: PngOptions) -> Vec<u8> {
     // Matrix module rows
     let matrix_size = matrix.size();
     for module_row in matrix.modules().chunks_exact(matrix_size) {
-        row_buf[1..].fill(0xFF);
         if scale == 8 {
+            // Quiet-zone bytes remain 0xFF from initialization; write module bytes branchlessly.
             let pixels = &mut row_buf[1 + quiet_modules..1 + quiet_modules + matrix_size];
             for (dst, &cell) in pixels.iter_mut().zip(module_row.iter()) {
-                if cell != 0 {
-                    *dst = 0x00;
-                }
+                *dst = cell.wrapping_sub(1);
             }
         } else {
+            row_buf[1..].fill(0xFF);
             for (mx, &cell) in module_row.iter().enumerate() {
                 if cell != 0 {
                     clear_bit_range(&mut row_buf[1..], quiet_px + mx * scale, scale);

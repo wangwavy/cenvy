@@ -26,6 +26,10 @@ TABLES = [
 def write_private_text(path: Path, text: str) -> None:
     if os.name == "posix":
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
     else:
@@ -66,6 +70,8 @@ def main() -> int:
     if len(sys.argv) == 3:
         write_private_text(Path(sys.argv[2]), payload)
     else:
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
         sys.stdout.write(payload)
     return 0
 

@@ -206,12 +206,43 @@ pub(crate) async fn handle_forget<E: SqlExecutor, A: TelegramApi, I: IdGenerator
     Ok(())
 }
 
-/// Erases the person who tapped, then tells their hosts and rewrites the billing cards they are on.
+/// Deferred host notifications and group card refreshes to run after answering the user's tap.
+pub(crate) struct EraseFollowUp {
+    host_notices: Vec<(storage::PlanRecord, String)>,
+    card_refresh_plans: Vec<storage::PlanRecord>,
+}
+
+impl EraseFollowUp {
+    /// Sends host notices and refreshes live/archived group billing cards in bounded parallel
+    /// batches (best-effort; never fails the already-committed erasure).
+    pub(crate) async fn run<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+        self,
+        ctx: &BotContext<'_, E, A, I>,
+    ) {
+        use crate::outgoing::CALLS_AT_ONCE;
+        use futures_util::future::join_all;
+
+        for chunk in self.host_notices.chunks(CALLS_AT_ONCE) {
+            join_all(
+                chunk
+                    .iter()
+                    .map(|(rec, text)| tell_host(ctx, rec, text.clone())),
+            )
+            .await;
+        }
+        for chunk in self.card_refresh_plans.chunks(CALLS_AT_ONCE) {
+            join_all(chunk.iter().map(|rec| refresh_cycle_summary_card(ctx, rec))).await;
+        }
+    }
+}
+
+/// Erases the person who tapped in the database and returns the confirmation text plus best-effort
+/// host notices and group billing card refreshes to execute after replying to the user.
 pub(crate) async fn erase_user<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     user_id: i64,
     is_private: bool,
-) -> Result<String, BotError> {
+) -> Result<(String, Option<EraseFollowUp>), BotError> {
     let user_id = user_id.to_string();
     let already_erased = ctx
         .repo
@@ -219,41 +250,51 @@ pub(crate) async fn erase_user<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         .await?
         .is_some_and(|u| crate::formatting::is_erased(&u.display_name));
     let plans = ctx.repo.list_plans_for_user(&user_id).await?;
-    // The host of a plan they left before, with nothing owed, has heard of that.
-    let mut names = Vec::new();
+    // Capture names before erasure; hosts of plans they already left with 0 owed have heard.
+    let mut host_notices = Vec::new();
     for rec in &plans {
-        let name = member_name(ctx, &rec.plan.id, &user_id).await;
-        let is_involved = !already_erased && is_still_involved(ctx, &rec.plan.id, &user_id).await?;
-        names.push(is_involved.then_some(name));
-    }
-    if let ForgetResult::BlockedByActivePlans { plan_names } =
-        ctx.repo.forget_user(&user_id, ctx.now_iso).await?
-    {
-        if !is_private {
-            return Ok("⚠️ You still host a plan. Archive it first with /editplan.".to_owned());
-        }
-        let list: Vec<String> = plan_names
-            .iter()
-            .map(|name| format!("• <b>{}</b>", escape_html(name)))
-            .collect();
-        return Ok(format!(
-            "⚠️ Archive your hosted plans via /editplan first:\n{}",
-            list.join("\n")
-        ));
-    }
-    for (rec, name) in plans.iter().zip(names) {
-        if rec.plan.host_user_id == user_id {
+        if rec.plan.host_user_id == user_id || already_erased {
             continue;
         }
-        if let Some(name) = name {
+        if is_still_involved(ctx, &rec.plan.id, &user_id).await? {
+            let name = member_name(ctx, &rec.plan.id, &user_id).await;
             let text = format!(
                 "🚪 <b>{}</b> erased their data and left <b>{}</b>.",
                 escape_html(&name),
                 escape_html(&rec.plan.name)
             );
-            tell_host(ctx, rec, text).await;
+            host_notices.push((rec.clone(), text));
         }
-        let _ = refresh_cycle_summary_card(ctx, rec).await;
     }
-    Ok("🧹 Done — your profile is erased, DMs off, and saved PayNow details removed.".to_owned())
+    if let ForgetResult::BlockedByActivePlans { plan_names } =
+        ctx.repo.forget_user(&user_id, ctx.now_iso).await?
+    {
+        if !is_private {
+            return Ok((
+                "⚠️ You still host a plan. Archive it first with /editplan.".to_owned(),
+                None,
+            ));
+        }
+        let list: Vec<String> = plan_names
+            .iter()
+            .map(|name| format!("• <b>{}</b>", escape_html(name)))
+            .collect();
+        return Ok((
+            format!(
+                "⚠️ Archive your hosted plans via /editplan first:\n{}",
+                clip_lines(&list.join("\n")).trim_end()
+            ),
+            None,
+        ));
+    }
+    // Reload every group plan (active, paused, archived, credit-balance) that has a posted card
+    // so both erased names and redacted host proxy masks are scrubbed on Telegram.
+    let card_refresh_plans = ctx.repo.list_group_plans_for_card_refresh(&user_id).await?;
+    Ok((
+        "🧹 Done — your profile is erased, DMs off, and saved PayNow details removed.".to_owned(),
+        Some(EraseFollowUp {
+            host_notices,
+            card_refresh_plans,
+        }),
+    ))
 }

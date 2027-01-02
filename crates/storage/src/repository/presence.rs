@@ -187,7 +187,12 @@ impl<E: SqlExecutor> CenvyRepository<E> {
             return Ok(false);
         };
         let stored = row.get_str(0)?;
-        let proxy = self.cipher.decrypt(stored, old_chat_id)?;
+        let reencrypted = if stored.is_empty() {
+            String::new()
+        } else {
+            let proxy = self.cipher.decrypt_zeroizing(stored, old_chat_id)?;
+            self.cipher.encrypt(&proxy, new_chat_id)?
+        };
         let title = new_title.and_then(normalize_non_empty);
         let moved = self
             .exec
@@ -199,7 +204,7 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                     vec![
                         text(new_chat_id),
                         title.map_or(SqlValue::Null, SqlValue::Text),
-                        SqlValue::Text(self.cipher.encrypt(&proxy, new_chat_id)?),
+                        SqlValue::Text(reencrypted),
                         text(now_iso),
                         text(plan_id),
                         text(old_chat_id),
@@ -212,14 +217,27 @@ impl<E: SqlExecutor> CenvyRepository<E> {
                     "UPDATE billing_cycles SET summary_message_id = NULL WHERE plan_id = ?1",
                     vec![text(plan_id)],
                 ),
-                // A card that is still waiting goes to the new chat, written again when it is sent.
+                // Drop queued group reminders for the old chat: moving to another group or DMs
+                // must never leak old-group debt lists into a different chat.
+                SqlStatement::new(
+                    "DELETE FROM outbox_messages
+                     WHERE status IN ('pending', 'failed') AND chat_id = ?2
+                       AND substr(dedupe_key, 1, length(?1) + 5) = 'rem:' || ?1 || ':'",
+                    vec![text(plan_id), text(old_chat_id)],
+                ),
+                // A bill or claim card that is still waiting goes to the new chat, rendered fresh.
                 SqlStatement::new(
                     "UPDATE outbox_messages SET chat_id = ?2, payload_json = ''
-                     WHERE status != 'sent' AND chat_id = ?3
+                     WHERE status IN ('pending', 'failed') AND chat_id = ?3
                        AND (substr(dedupe_key, 1, length(?1) + 6) = 'bill:' || ?1 || ':'
-                         OR substr(dedupe_key, 1, length(?1) + 5) = 'rem:' || ?1 || ':'
-                         OR (substr(?3, 1, 1) = '-' AND dedupe_key IN
-                             (SELECT 'claim:' || id FROM payment_claims WHERE plan_id = ?1)))",
+                         OR (substr(?3, 1, 1) = '-'
+                             AND substr(outbox_messages.dedupe_key, 1, 6) = 'claim:'
+                             AND EXISTS (
+                                 SELECT 1 FROM payment_claims pc
+                                 WHERE pc.plan_id = ?1 AND pc.status = 'pending'
+                                   AND (outbox_messages.dedupe_key = 'claim:' || pc.id
+                                     OR substr(outbox_messages.dedupe_key, 1, length(pc.id) + 7) = 'claim:' || pc.id || ':')
+                             )))",
                     vec![text(plan_id), text(new_chat_id), text(old_chat_id)],
                 ),
             ])

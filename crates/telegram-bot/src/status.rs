@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ledger_core::{
-    MemberStatus, PlanStatus, amount_due, compute_member_balances, preview_member_share_cents,
+    LedgerEntryKind, MemberStatus, PlanStatus, amount_due, compute_member_balances,
+    preview_member_share_cents,
 };
-use storage::{PlanPatch, PlanRecord, SqlExecutor};
+use storage::{PlanRecord, SqlExecutor};
 
 use crate::access::{is_other_group, may_see_plan};
 use crate::callbacks::CallbackAction;
@@ -13,7 +14,7 @@ use crate::commands::{MAX_PLAN_BUTTONS, count_active_slots, plan_location_label}
 use crate::context::{BotContext, BotError, IdGenerator};
 use crate::formatting::{
     MemberBalanceDisplay, PlanStatusSummary, counted, escape_html, format_sgd, format_status_text,
-    member_labels, month_label,
+    member_labels, month_label, visible_len,
 };
 use crate::keyboard::label_with_name;
 use crate::reach::{GroupRoll, Presence};
@@ -67,7 +68,7 @@ struct PlanStatusInputs {
     per_person_cents: Option<u64>,
     active_slots: u64,
     latest_cycle_key: Option<String>,
-    latest_cycle_billed_ids: Vec<String>,
+    latest_cycle_billed_count: usize,
     sees_only_self: bool,
 }
 
@@ -185,25 +186,22 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
         return Ok(());
     }
 
-    // Lazily refresh stored group title when viewing a group chat with an updated title.
+    // Lazily refresh stored group title in one bulk update when viewing a group chat.
     if !is_private && let Some(live_title) = chat_title.map(str::trim).filter(|s| !s.is_empty()) {
-        for plan_rec in &mut plans {
-            if plan_rec.plan.chat_id == chat_id_str
-                && plan_rec.chat_title.as_deref() != Some(live_title)
-                && ctx
-                    .repo
-                    .update_plan(
-                        &plan_rec.plan.id,
-                        &PlanPatch {
-                            chat_title: Some(live_title.to_owned()),
-                            ..PlanPatch::default()
-                        },
-                        ctx.now_iso,
-                    )
-                    .await
-                    .is_ok()
-            {
-                plan_rec.chat_title = Some(live_title.to_owned());
+        let needs_backfill = plans
+            .iter()
+            .any(|p| p.plan.chat_id == chat_id_str && p.chat_title.as_deref() != Some(live_title));
+        if needs_backfill
+            && ctx
+                .repo
+                .backfill_chat_title(&chat_id_str, live_title, ctx.now_iso)
+                .await
+                .is_ok()
+        {
+            for plan_rec in &mut plans {
+                if plan_rec.plan.chat_id == chat_id_str {
+                    plan_rec.chat_title = Some(live_title.to_owned());
+                }
             }
         }
     }
@@ -280,13 +278,20 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
             }
         }
 
-        let (latest_cycle_key, latest_cycle_billed_ids) = if sees_only_self {
-            (None, Vec::new())
+        let (latest_cycle_key, latest_cycle_billed_count) = if sees_only_self {
+            (None, 0)
         } else if let Some(cycle) = ctx.repo.get_latest_cycle(&plan_rec.plan.id).await? {
-            let billed = ctx.repo.list_billed_member_ids_for_cycle(&cycle.id).await?;
-            (Some(cycle.cycle_key), billed)
+            let billed_count: usize = entries
+                .iter()
+                .filter(|e| {
+                    e.kind == LedgerEntryKind::Debit && e.cycle_id.as_deref() == Some(&cycle.id)
+                })
+                .map(|e| e.member_user_id.as_str())
+                .collect::<BTreeSet<_>>()
+                .len();
+            (Some(cycle.cycle_key), billed_count)
         } else {
-            (None, Vec::new())
+            (None, 0)
         };
 
         let active_slots = count_active_slots(&plan_rec.plan, &members);
@@ -310,7 +315,7 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
             per_person_cents,
             active_slots,
             latest_cycle_key,
-            latest_cycle_billed_ids,
+            latest_cycle_billed_count,
             sees_only_self,
         });
     }
@@ -380,7 +385,7 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
         let cycle_summary = if inputs.sees_only_self {
             None
         } else if let Some(cycle_key) = &inputs.latest_cycle_key {
-            let total = inputs.latest_cycle_billed_ids.len();
+            let total = inputs.latest_cycle_billed_count;
             if total > 0 {
                 Some(format!("{} ({total} billed)", month_label(cycle_key)))
             } else {
@@ -444,7 +449,7 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
         if total_plans > 1 {
             candidate.push_str("\n\nTap a plan to open it.");
         }
-        if render_count <= 1 || candidate.chars().count() <= MAX_STATUS_HTML_CHARS {
+        if render_count <= 1 || visible_len(&candidate) <= MAX_STATUS_HTML_CHARS {
             break candidate;
         }
         render_count -= 1;

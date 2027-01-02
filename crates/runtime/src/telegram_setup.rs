@@ -95,21 +95,12 @@ pub async fn register_webhook<A: TelegramApi>(
     let trimmed_url = webhook_url.trim();
     let after_scheme = trimmed_url.strip_prefix("https://").unwrap_or("");
     let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    let host = if authority.starts_with('[') {
-        authority
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('[')
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
+    let valid_authority = crate::config::validate_url_authority(authority).is_ok();
     if !trimmed_url.starts_with("https://")
-        || host.is_empty()
-        || authority.contains('@')
+        || !valid_authority
         || trimmed_url
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
     {
         return Err(RuntimeError::Config(
             "webhook URL must start with https:// and include a valid host without whitespace"

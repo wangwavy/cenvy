@@ -119,6 +119,7 @@ pub(crate) async fn handle_credit<E: SqlExecutor, A: TelegramApi, I: IdGenerator
             );
             let rows = several
                 .iter()
+                .take(crate::commands::MAX_PLAN_BUTTONS)
                 .filter_map(|record| {
                     let open = CallbackAction::MemberAction {
                         plan_id: record.plan.id.clone(),

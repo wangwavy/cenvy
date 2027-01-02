@@ -68,7 +68,10 @@ pub async fn run_scheduled_tick<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     let (today_sgt, sgt_hour) = sgt_date_and_hour_from_unix_secs(ctx.now_unix_secs)?;
     let mut stats = TickStats::default();
     let mut first_error = None;
-    let mut lookups_left = MAX_MEMBER_LOOKUPS;
+    // Bound presence lookups to options.max_batch (capped at MAX_MEMBER_LOOKUPS) so Workers
+    // invocations (max_batch = 12..=15) stay strictly within the 50-subrequest budget.
+    let lookup_cap = options.max_batch.clamp(1, MAX_MEMBER_LOOKUPS);
+    let mut lookups_left = lookup_cap;
 
     if sgt_hour >= options.billing_hour_sgt {
         let old_iso = ctx.iso_plus_secs(-KEEP_HISTORY_SECS);
@@ -100,7 +103,15 @@ pub async fn run_scheduled_tick<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
                 for candidate in candidates {
                     let reminded = match candidate {
                         Ok((plan_rec, cycle)) => {
-                            remind_plan(ctx, &plan_rec, &cycle, today_sgt, &mut lookups_left).await
+                            remind_plan(
+                                ctx,
+                                &plan_rec,
+                                &cycle,
+                                today_sgt,
+                                &mut lookups_left,
+                                lookup_cap,
+                            )
+                            .await
                         }
                         Err(err) => Err(err.into()),
                     };
@@ -228,6 +239,7 @@ async fn remind_plan<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     cycle: &BillingCycleRecord,
     today_sgt: CivilDate,
     lookups_left: &mut usize,
+    lookup_cap: usize,
 ) -> Result<usize, BotError> {
     let plan = &plan_rec.plan;
     if due_reminder_offset(&plan.reminder_days, cycle.due_date, today_sgt).is_none() {
@@ -247,7 +259,7 @@ async fn remind_plan<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
             .map(|action| action.member_user_id.as_str())
             .filter(|uid| roll.known(ctx, uid).is_none())
             .collect();
-        if *lookups_left < unknown.len() && *lookups_left < MAX_MEMBER_LOOKUPS {
+        if *lookups_left < unknown.len() && *lookups_left < lookup_cap {
             return Ok(0);
         }
         roll.check_all(ctx, &unknown, lookups_left).await;

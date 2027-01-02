@@ -45,10 +45,14 @@ pub async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response
                 .secret("TELEGRAM_WEBHOOK_SECRET")
                 .map(|s| s.to_string().trim().to_owned())
                 .unwrap_or_default();
+            if expected.starts_with("REPLACE_WITH_") || !is_valid_webhook_secret(&expected) {
+                console_error!(
+                    "[cenvy] TELEGRAM_WEBHOOK_SECRET is missing, placeholder, or invalid (expected 32..=256 ASCII [A-Za-z0-9_-])"
+                );
+                return json_response(401, r#"{"ok":false,"error":"unauthorized"}"#);
+            }
             let provided = req.headers().get(SECRET_HEADER).ok().flatten();
-            if expected.starts_with("REPLACE_WITH_")
-                || !verify_secret(provided.as_deref(), &expected)
-            {
+            if !verify_secret(provided.as_deref(), &expected) {
                 return json_response(401, r#"{"ok":false,"error":"unauthorized"}"#);
             }
             let body = match read_body_capped(&mut req, MAX_WEBHOOK_BODY_BYTES).await {
@@ -64,6 +68,12 @@ pub async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response
                 .unwrap_or_default();
             if expected.is_empty() || expected.starts_with("REPLACE_WITH_") {
                 return json_response(404, r#"{"ok":false,"error":"not_found"}"#);
+            }
+            if !is_valid_webhook_secret(&expected) {
+                console_error!(
+                    "[cenvy] ADMIN_MIGRATE_SECRET is invalid (expected 32..=256 ASCII [A-Za-z0-9_-])"
+                );
+                return json_response(401, r#"{"ok":false,"error":"unauthorized"}"#);
             }
             let provided = req.headers().get(ADMIN_HEADER).ok().flatten();
             if !verify_secret(provided.as_deref(), &expected) {
@@ -102,14 +112,18 @@ async fn read_body_capped(
     req: &mut Request,
     max_bytes: usize,
 ) -> std::result::Result<Vec<u8>, Result<Response>> {
+    let mut initial_cap = 0usize;
     if let Ok(Some(len_hdr)) = req.headers().get("content-length")
         && let Ok(declared) = len_hdr.trim().parse::<usize>()
-        && declared > max_bytes
     {
-        return Err(json_response(
-            413,
-            r#"{"ok":false,"error":"payload_too_large"}"#,
-        ));
+        if declared > max_bytes {
+            return Err(json_response(
+                413,
+                r#"{"ok":false,"error":"payload_too_large"}"#,
+            ));
+        }
+        // Cap pre-allocation so a spoofed Content-Length with an empty body cannot trigger a huge allocation.
+        initial_cap = declared.min(64 * 1024);
     }
 
     let mut stream = match req.stream() {
@@ -117,7 +131,7 @@ async fn read_body_capped(
         Err(_) => return Err(json_response(400, r#"{"ok":false,"error":"invalid_body"}"#)),
     };
 
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(initial_cap);
     while let Some(chunk) = stream.next().await {
         let bytes = match chunk {
             Ok(b) => b,
@@ -132,6 +146,35 @@ async fn read_body_capped(
         buf.extend_from_slice(&bytes);
     }
     Ok(buf)
+}
+
+/// Fast-path body read for internal Worker->DO requests whose body is already a bounded `Uint8Array`.
+async fn read_internal_body_capped(
+    req: &mut Request,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, Result<Response>> {
+    if let Ok(Some(len_hdr)) = req.headers().get("content-length")
+        && let Ok(declared) = len_hdr.trim().parse::<usize>()
+    {
+        if declared > max_bytes {
+            return Err(json_response(
+                413,
+                r#"{"ok":false,"error":"payload_too_large"}"#,
+            ));
+        }
+        let bytes = match req.bytes().await {
+            Ok(b) => b,
+            Err(_) => return Err(json_response(400, r#"{"ok":false,"error":"invalid_body"}"#)),
+        };
+        if bytes.len() > max_bytes {
+            return Err(json_response(
+                413,
+                r#"{"ok":false,"error":"payload_too_large"}"#,
+            ));
+        }
+        return Ok(bytes);
+    }
+    read_body_capped(req, max_bytes).await
 }
 
 async fn forward_to_store(
@@ -169,6 +212,7 @@ pub struct CenvyStore {
     state: State,
     env: Env,
     migrated: Cell<bool>,
+    key_verified: Cell<bool>,
     deps: OnceCell<StoreDeps>,
     turn: AsyncTurnLock,
     ids: WasmIdGenerator,
@@ -180,6 +224,7 @@ impl DurableObject for CenvyStore {
             state,
             env,
             migrated: Cell::new(false),
+            key_verified: Cell::new(false),
             deps: OnceCell::new(),
             turn: AsyncTurnLock::new(),
             ids: WasmIdGenerator::new(),
@@ -206,7 +251,7 @@ impl DurableObject for CenvyStore {
                 }
             }
             (Method::Post, "/webhook") => {
-                let body = match read_body_capped(&mut req, MAX_WEBHOOK_BODY_BYTES).await {
+                let body = match read_internal_body_capped(&mut req, MAX_WEBHOOK_BODY_BYTES).await {
                     Ok(b) => b,
                     Err(resp) => return resp,
                 };
@@ -218,33 +263,34 @@ impl DurableObject for CenvyStore {
                 self.handle_scheduled().await
             }
             (Method::Post, "/admin/import") => {
-                let body = match read_body_capped(&mut req, MAX_IMPORT_BODY_BYTES).await {
+                let body = match read_internal_body_capped(&mut req, MAX_IMPORT_BODY_BYTES).await {
                     Ok(b) => b,
                     Err(resp) => return resp,
                 };
+                let snapshot = match serde_json::from_slice::<DbSnapshot>(&body) {
+                    Ok(s) => s,
+                    Err(_) => return json_response(400, r#"{"ok":false,"error":"invalid_json"}"#),
+                };
+                drop(body);
                 let _guard = self.turn.acquire().await;
-                let deps = match self.ensure_deps(false).await {
-                    Ok(d) => d,
+                // Load only the encryption key so offline/pre-bot snapshot imports never invoke `getMe`.
+                let cipher = match self.load_cipher() {
+                    Ok(c) => c,
                     Err(msg) => {
                         console_error!("[cenvy] config error: {msg}");
                         return json_response(500, r#"{"ok":false,"error":"config_error"}"#);
                     }
                 };
-                match serde_json::from_slice::<DbSnapshot>(&body) {
-                    Ok(snapshot) => {
-                        match import_snapshot(
-                            deps.repo.executor().storage(),
-                            &deps.cipher,
-                            &snapshot,
-                        ) {
-                            Ok(summary) => Response::from_json(&summary),
-                            Err(err) => {
-                                console_error!("[cenvy] snapshot import failed: {err}");
-                                json_response(400, r#"{"ok":false,"error":"import_failed"}"#)
-                            }
-                        }
+                self.key_verified.set(false);
+                match import_snapshot(&self.state.storage(), &cipher, &snapshot) {
+                    Ok(summary) => {
+                        self.key_verified.set(true);
+                        Response::from_json(&summary)
                     }
-                    Err(_) => json_response(400, r#"{"ok":false,"error":"invalid_json"}"#),
+                    Err(err) => {
+                        console_error!("[cenvy] snapshot import failed: {err}");
+                        json_response(400, r#"{"ok":false,"error":"import_failed"}"#)
+                    }
                 }
             }
             _ => json_response(404, r#"{"ok":false,"error":"not_found"}"#),
@@ -253,9 +299,32 @@ impl DurableObject for CenvyStore {
 }
 
 impl CenvyStore {
+    fn load_cipher(&self) -> std::result::Result<ProxyCipher, String> {
+        if let Some(deps) = self.deps.get() {
+            return Ok(deps.cipher.clone());
+        }
+        let key_b64 = self
+            .env
+            .secret("PROXY_ENCRYPTION_KEY_B64")
+            .map(|v| v.to_string().trim().to_owned())
+            .map_err(|_| "PROXY_ENCRYPTION_KEY_B64 is not set".to_owned())?;
+        if key_b64.is_empty() || key_b64.starts_with("REPLACE_WITH_") {
+            return Err("PROXY_ENCRYPTION_KEY_B64 is empty or placeholder".to_owned());
+        }
+        ProxyCipher::from_base64_key(&key_b64)
+            .map_err(|e| format!("invalid PROXY_ENCRYPTION_KEY_B64: {e}"))
+    }
+
     async fn ensure_deps(&self, check_key: bool) -> std::result::Result<&StoreDeps, String> {
         if let Some(deps) = self.deps.get() {
             deps.api.reset_subrequest_budget();
+            if check_key && !self.key_verified.get() {
+                deps.repo
+                    .check_encryption_key()
+                    .await
+                    .map_err(|e| format!("encryption key check failed: {e}"))?;
+                self.key_verified.set(true);
+            }
             return Ok(deps);
         }
 
@@ -268,16 +337,7 @@ impl CenvyStore {
             return Err("TELEGRAM_BOT_TOKEN is empty or placeholder".to_owned());
         }
 
-        let key_b64 = self
-            .env
-            .secret("PROXY_ENCRYPTION_KEY_B64")
-            .map(|v| v.to_string().trim().to_owned())
-            .map_err(|_| "PROXY_ENCRYPTION_KEY_B64 is not set".to_owned())?;
-        if key_b64.is_empty() || key_b64.starts_with("REPLACE_WITH_") {
-            return Err("PROXY_ENCRYPTION_KEY_B64 is empty or placeholder".to_owned());
-        }
-        let cipher = ProxyCipher::from_base64_key(&key_b64)
-            .map_err(|e| format!("invalid PROXY_ENCRYPTION_KEY_B64: {e}"))?;
+        let cipher = self.load_cipher()?;
 
         let api_url = self
             .env
@@ -288,20 +348,44 @@ impl CenvyStore {
             .unwrap_or_else(|| "https://api.telegram.org".to_owned());
         validate_telegram_api_url(&api_url)?;
 
-        let billing_hour_sgt = self
-            .env
-            .var("BILLING_HOUR_SGT")
-            .ok()
-            .and_then(|v| v.to_string().trim().parse::<u8>().ok())
-            .unwrap_or(DEFAULT_BILLING_HOUR_SGT)
-            .min(23);
-        let cron_batch_limit = self
-            .env
-            .var("CRON_BATCH_LIMIT")
-            .ok()
-            .and_then(|v| v.to_string().trim().parse::<usize>().ok())
-            .unwrap_or(DEFAULT_CRON_BATCH_LIMIT)
-            .clamp(1, MAX_CRON_BATCH_LIMIT);
+        let billing_hour_sgt = match self.env.var("BILLING_HOUR_SGT") {
+            Ok(v) => {
+                let raw = v.to_string();
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    DEFAULT_BILLING_HOUR_SGT
+                } else {
+                    let parsed = trimmed
+                        .parse::<u8>()
+                        .map_err(|_| "invalid BILLING_HOUR_SGT: expected 0..=23".to_owned())?;
+                    if parsed > 23 {
+                        return Err("invalid BILLING_HOUR_SGT: expected 0..=23".to_owned());
+                    }
+                    parsed
+                }
+            }
+            Err(_) => DEFAULT_BILLING_HOUR_SGT,
+        };
+        let cron_batch_limit = match self.env.var("CRON_BATCH_LIMIT") {
+            Ok(v) => {
+                let raw = v.to_string();
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    DEFAULT_CRON_BATCH_LIMIT
+                } else {
+                    let parsed = trimmed.parse::<usize>().map_err(|_| {
+                        format!("invalid CRON_BATCH_LIMIT: expected 1..={MAX_CRON_BATCH_LIMIT}")
+                    })?;
+                    if !(1..=MAX_CRON_BATCH_LIMIT).contains(&parsed) {
+                        return Err(format!(
+                            "invalid CRON_BATCH_LIMIT: expected 1..={MAX_CRON_BATCH_LIMIT}"
+                        ));
+                    }
+                    parsed
+                }
+            }
+            Err(_) => DEFAULT_CRON_BATCH_LIMIT,
+        };
 
         let api = FetchTelegramClient::new(bot_token, api_url);
         let repo = CenvyRepository::new(DoSqlExecutor::new(self.state.storage()), cipher.clone());
@@ -310,28 +394,39 @@ impl CenvyStore {
             repo.check_encryption_key()
                 .await
                 .map_err(|e| format!("encryption key check failed: {e}"))?;
+            self.key_verified.set(true);
         }
 
         let mut bot_username = self
             .env
             .var("BOT_USERNAME")
             .or_else(|_| self.env.secret("BOT_USERNAME"))
-            .map(|v| v.to_string().trim().trim_start_matches('@').to_owned())
+            .map(|v| {
+                v.to_string()
+                    .trim()
+                    .trim_start_matches('@')
+                    .trim()
+                    .to_owned()
+            })
             .unwrap_or_default();
-        if bot_username.is_empty()
-            && let Ok(me) = api.raw_call("getMe", &serde_json::json!({})).await
-            && let Some(u) = me.get("username").and_then(|v| v.as_str())
-        {
-            let trimmed = u.trim().trim_start_matches('@');
-            if is_valid_bot_username(trimmed) {
-                bot_username = trimmed.to_owned();
+        if bot_username.is_empty() {
+            let me = api
+                .raw_call("getMe", &serde_json::json!({}))
+                .await
+                .map_err(|e| format!("getMe failed while resolving BOT_USERNAME: {e}"))?;
+            let resolved = me
+                .get("username")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().trim_start_matches('@').trim())
+                .unwrap_or_default();
+            if !is_valid_bot_username(resolved) {
+                return Err("getMe returned invalid or missing bot username".to_owned());
             }
-        }
-        if !bot_username.is_empty() && !is_valid_bot_username(&bot_username) {
+            bot_username = resolved.to_owned();
+        } else if !is_valid_bot_username(&bot_username) {
             return Err("invalid BOT_USERNAME".to_owned());
         }
 
-        api.reset_subrequest_budget();
         let _ = self.deps.set(StoreDeps {
             repo,
             api,
@@ -494,8 +589,47 @@ impl AsyncTurnLock {
             st.waiters.push_back(tx);
             rx
         };
-        let _ = rx.await;
-        TurnGuard(self)
+        // Cancellation-safe handoff: if this future is dropped after `release()` delivered the
+        // lock token into `rx` but before the next poll, `WaitGuard::drop` passes the lock on.
+        struct WaitGuard<'a> {
+            lock: &'a AsyncTurnLock,
+            rx: oneshot::Receiver<()>,
+            acquired: bool,
+        }
+        impl Drop for WaitGuard<'_> {
+            fn drop(&mut self) {
+                self.rx.close();
+                if !self.acquired && matches!(self.rx.try_recv(), Ok(Some(()))) {
+                    self.lock.release();
+                }
+            }
+        }
+        let mut wait = WaitGuard {
+            lock: self,
+            rx,
+            acquired: false,
+        };
+        if (&mut wait.rx).await.is_ok() {
+            wait.acquired = true;
+            return TurnGuard(self);
+        }
+        loop {
+            let next_rx = {
+                let mut st = self.state.borrow_mut();
+                if !st.locked {
+                    st.locked = true;
+                    return TurnGuard(self);
+                }
+                let (tx, rx) = oneshot::channel();
+                st.waiters.push_back(tx);
+                rx
+            };
+            wait.rx = next_rx;
+            if (&mut wait.rx).await.is_ok() {
+                wait.acquired = true;
+                return TurnGuard(self);
+            }
+        }
     }
 
     fn release(&self) {
@@ -548,6 +682,13 @@ impl IdGenerator for WasmIdGenerator {
     }
 }
 
+fn is_valid_webhook_secret(secret: &str) -> bool {
+    (32..=256).contains(&secret.len())
+        && secret
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 fn is_valid_bot_username(name: &str) -> bool {
     (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
@@ -555,7 +696,7 @@ fn is_valid_bot_username(name: &str) -> bool {
 fn validate_telegram_api_url(url: &str) -> std::result::Result<(), String> {
     if url
         .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#'))
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\'))
     {
         return Err("invalid TELEGRAM_API_URL: forbidden character".to_owned());
     }
@@ -570,19 +711,37 @@ fn validate_telegram_api_url(url: &str) -> std::result::Result<(), String> {
     if authority.is_empty() || authority.contains('@') {
         return Err("invalid TELEGRAM_API_URL: missing host or contains userinfo".to_owned());
     }
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
         let Some((ipv6, tail)) = bracketed.split_once(']') else {
             return Err("invalid TELEGRAM_API_URL: malformed IPv6 host".to_owned());
         };
-        if !tail.is_empty() && !tail.starts_with(':') {
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("invalid TELEGRAM_API_URL: invalid IPv6 address".to_owned());
+        }
+        if tail.is_empty() {
+            (ipv6, None)
+        } else if let Some(port_str) = tail.strip_prefix(':') {
+            (ipv6, Some(port_str))
+        } else {
             return Err("invalid TELEGRAM_API_URL: malformed port".to_owned());
         }
-        ipv6
     } else {
-        authority.split(':').next().unwrap_or("")
+        let (h, port) = match authority.split_once(':') {
+            Some((h, port_str)) => (h, Some(port_str)),
+            None => (authority, None),
+        };
+        if h.is_empty() || h.contains(['[', ']', ':']) {
+            return Err("invalid TELEGRAM_API_URL: invalid host".to_owned());
+        }
+        (h, port)
     };
-    if host.is_empty() {
-        return Err("invalid TELEGRAM_API_URL: missing host".to_owned());
+    if let Some(port_str) = port {
+        let valid_port = !port_str.is_empty()
+            && port_str.bytes().all(|b| b.is_ascii_digit())
+            && port_str.parse::<u16>().is_ok_and(|p| p >= 1);
+        if !valid_port {
+            return Err("invalid TELEGRAM_API_URL: invalid port".to_owned());
+        }
     }
     if is_http && !matches!(host, "127.0.0.1" | "localhost" | "::1") {
         return Err(

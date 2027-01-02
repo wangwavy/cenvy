@@ -315,7 +315,8 @@ async fn claim_card<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     Ok((text, host_confirm_keyboard(&claim.id, &plan.id, has_others)))
 }
 
-/// Writes the queued card about a claim. `None` if it no longer waits for the host.
+/// Writes the queued card about a claim. `None` if it no longer waits for the host, was moved to
+/// another chat, or the host has erased their account.
 pub(crate) async fn render_queued_claim<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     claim_id: &str,
@@ -328,6 +329,18 @@ pub(crate) async fn render_queued_claim<E: SqlExecutor, A: TelegramApi, I: IdGen
     let Some(plan_record) = ctx.repo.get_plan(&claim.plan_id).await? else {
         return Ok(None);
     };
+    let plan = &plan_record.plan;
+    if chat_id != plan.host_user_id && chat_id != plan.chat_id {
+        return Ok(None);
+    }
+    if ctx
+        .repo
+        .get_user(&plan.host_user_id)
+        .await?
+        .is_some_and(|user| is_erased(&user.display_name))
+    {
+        return Ok(None);
+    }
     let (text, keyboard) = claim_card(ctx, &plan_record, &claim).await?;
     message_json(chat_id, plan_record.topic_id, text, keyboard).map(Some)
 }
@@ -440,6 +453,7 @@ async fn ask_in_place<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
 }
 
 /// Replaces the tapped message. One that only the person who tapped could see stays private.
+/// All callers answer `cq` before calling this, so `callback_query_id` must be `None`.
 async fn replace_tapped<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     cq: &TelegramCallbackQuery,
@@ -449,14 +463,7 @@ async fn replace_tapped<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     let (chat_id, is_private) = tapped_in(cq);
     let message_id = cq.message.as_ref().map_or(0, |msg| msg.message_id);
     edit_or_send_private(
-        ctx,
-        chat_id,
-        is_private,
-        cq.from.id,
-        Some(&cq.id),
-        message_id,
-        text,
-        keyboard,
+        ctx, chat_id, is_private, cq.from.id, None, message_id, text, keyboard,
     )
     .await?;
     Ok(())
@@ -627,7 +634,11 @@ pub(crate) async fn handle_confirm_custom_amt_text_reply<
     record: &SetupSessionRecord,
     text: &str,
 ) -> Result<bool, BotError> {
-    let mut session: ConfirmCustomAmtSession = serde_json::from_str(&record.state_json)?;
+    let Ok(mut session) = serde_json::from_str::<ConfirmCustomAmtSession>(&record.state_json)
+    else {
+        let _ = ctx.repo.delete_setup_session(session_key).await;
+        return Ok(false);
+    };
     let chat_id = msg.chat.id;
     let chat_id_str = chat_id.to_string();
     let is_private = msg.chat.chat_type == "private";
@@ -825,7 +836,7 @@ pub(crate) async fn handle_cancel_claim<E: SqlExecutor, A: TelegramApi, I: IdGen
         tap_chat_id,
         tap_is_private,
         cq.from.id,
-        Some(&cq.id),
+        None,
         // In a group this could be a message that everyone reads.
         cq.message
             .as_ref()

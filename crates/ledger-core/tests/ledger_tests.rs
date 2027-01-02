@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use ledger_core::{
     Cadence, CivilDate, ClaimAction, ClaimStatus, ClaimTransition, CycleDebitRequest, LedgerEntry,
     LedgerEntryKind, LedgerError, MemberStatus, PaymentClaim, Plan, PlanMember, PlanStatus,
-    RoundingMode, build_cycle_debits, compute_member_balances, preview_member_share_cents,
-    transition_claim,
+    RoundingMode, build_cycle_debits, compute_member_balances, debts_since,
+    preview_member_share_cents, transition_claim,
 };
 
 fn entry(id: &str, member_user_id: &str, kind: LedgerEntryKind, amount_cents: i64) -> LedgerEntry {
@@ -773,4 +773,98 @@ fn preview_member_share_cents_returns_share_for_seats_or_members_and_none_when_e
     let mut zero_seats = plan.clone();
     zero_seats.split_seats = Some(0);
     assert_eq!(preview_member_share_cents(&zero_seats, &[], ""), None);
+
+    // Member and non-member previews agree on blank-ID rejection and u64::MAX HostSafeCeil.
+    let blank_members = vec![
+        member("alice", MemberStatus::Active),
+        member("  ", MemberStatus::Active),
+    ];
+    assert_eq!(
+        preview_member_share_cents(&plan, &blank_members, "alice"),
+        None
+    );
+    assert_eq!(preview_member_share_cents(&plan, &blank_members, ""), None);
+
+    let mut max_plan = sample_plan(true, RoundingMode::HostSafeCeil, u64::MAX);
+    max_plan.split_seats = None;
+    let one_member = vec![member("alice", MemberStatus::Active)];
+    assert_eq!(
+        preview_member_share_cents(&max_plan, &one_member, "alice"),
+        preview_member_share_cents(&max_plan, &one_member, "")
+    );
+}
+
+#[test]
+fn debts_since_tracks_oldest_unpaid_sgt_day_and_resets_after_settlement() {
+    let at = |id: &str, kind: LedgerEntryKind, cents: i64, ts: &str| {
+        let mut e = entry(id, "alice", kind, cents);
+        e.created_at = ts.to_owned();
+        e
+    };
+    let entries = vec![
+        at("e1", LedgerEntryKind::Debit, 500, "2027-01-01T01:00:00Z"),
+        at(
+            "e2",
+            LedgerEntryKind::PaymentConfirmed,
+            500,
+            "2027-01-02T01:00:00Z",
+        ),
+        // 16:00:00Z on Jan 10 is Jan 11 SGT
+        at("e3", LedgerEntryKind::Debit, 350, "2027-01-10T16:00:00Z"),
+        at("e4", LedgerEntryKind::Debit, 350, "2027-01-15T01:00:00Z"),
+    ];
+    let since = debts_since(&entries).expect("debts_since");
+    assert_eq!(
+        since.get("alice").copied(),
+        Some(CivilDate::new(2027, 1, 11).unwrap())
+    );
+}
+
+#[test]
+fn preview_member_share_cents_handles_fair_rotation_seats_and_blank_claim_member_rejected() {
+    // FairRotation with 3 active members, split_seats=Some(1), total_cents=1000 ->
+    // effective_n=3, cycle_count=1 -> sorted [alice, bob, carol], shift=1 -> bob gets 334.
+    let mut plan = sample_plan(false, RoundingMode::FairRotation, 1000);
+    plan.split_seats = Some(1);
+    plan.cycle_count = 1;
+    let members = vec![
+        member("carol", MemberStatus::Active),
+        member("alice", MemberStatus::Active),
+        member("bob", MemberStatus::Active),
+    ];
+    assert_eq!(
+        preview_member_share_cents(&plan, &members, "alice"),
+        Some(333)
+    );
+    assert_eq!(
+        preview_member_share_cents(&plan, &members, "bob"),
+        Some(334)
+    );
+    assert_eq!(
+        preview_member_share_cents(&plan, &members, "carol"),
+        Some(333)
+    );
+
+    // transition_claim rejects blank claim.member_user_id on Confirm.
+    let claim = PaymentClaim {
+        id: "clm-blank".to_owned(),
+        plan_id: "plan-1".to_owned(),
+        member_user_id: "   ".to_owned(),
+        amount_cents: 500,
+        status: ClaimStatus::Pending,
+        proof_file_id: None,
+        created_at: "2027-01-01T00:00:00Z".to_owned(),
+        reviewed_by: None,
+        reviewed_at: None,
+    };
+    let err = transition_claim(
+        &claim,
+        ClaimAction::Confirm,
+        "host-1",
+        "host-1",
+        "2027-01-02T00:00:00Z",
+        "led-blank".to_owned(),
+    )
+    .expect_err("blank member_user_id must be rejected");
+    assert_eq!(err, LedgerError::InvalidParticipants);
 }

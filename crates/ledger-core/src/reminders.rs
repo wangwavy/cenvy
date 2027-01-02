@@ -96,6 +96,16 @@ pub fn overdue_members<'a>(
             .or_insert(member);
     }
 
+    let mut pending_by_user: BTreeMap<&str, u64> = BTreeMap::new();
+    for claim in pending_claims {
+        if claim.plan_id == plan.id && claim.status == ClaimStatus::Pending {
+            let entry = pending_by_user
+                .entry(claim.member_user_id.as_str())
+                .or_insert(0);
+            *entry = entry.saturating_add(claim.amount_cents);
+        }
+    }
+
     members_by_id
         .into_values()
         .filter(|member| member.user_id != plan.host_user_id)
@@ -107,7 +117,12 @@ pub fn overdue_members<'a>(
         .filter_map(|member| {
             let user_id = member.user_id.as_str();
             let balance = balances.get(user_id).copied().unwrap_or(0);
-            let due = amount_due(&plan.id, user_id, balance, pending_claims);
+            if balance <= 0 {
+                return None;
+            }
+            let pending = pending_by_user.get(user_id).copied().unwrap_or(0);
+            let pending_i64 = i64::try_from(pending).unwrap_or(i64::MAX);
+            let due = balance.saturating_sub(pending_i64);
             let due = u64::try_from(due).ok().filter(|&cents| cents > 0)?;
             Some((user_id, due))
         })
@@ -132,7 +147,14 @@ pub fn member_reminder_offset(
 /// Callers must ensure `input.balances` is scoped to `input.plan.id` and `input.sent_offsets`
 /// is scoped to `input.plan.id` / `input.latest_cycle.id`.
 pub fn evaluate_reminders(input: &ReminderEvalInput<'_>) -> Vec<ReminderAction> {
-    if input.plan.status == PlanStatus::Archived {
+    if input.plan.status == PlanStatus::Archived
+        || due_reminder_offset(
+            &input.plan.reminder_days,
+            input.latest_cycle.due_date,
+            input.today_sgt,
+        )
+        .is_none()
+    {
         return Vec::new();
     }
 
@@ -151,12 +173,18 @@ pub fn evaluate_reminders(input: &ReminderEvalInput<'_>) -> Vec<ReminderAction> 
             input.debts_since.get(user_id).copied(),
             input.today_sgt,
         )?;
-        let member_user_id = user_id.to_owned();
-        let sent = (member_user_id.clone(), offset_days);
-        (!input.sent_offsets.contains(&sent)).then(|| ReminderAction {
+        let key = (user_id.to_owned(), offset_days);
+        // Treat any already-sent offset >= offset_days as sent so lowering reminder_days mid-cycle
+        // never regresses to a lower-tier reminder.
+        let already_sent = input
+            .sent_offsets
+            .range(&key..)
+            .next()
+            .is_some_and(|(uid, _)| uid == &key.0);
+        (!already_sent).then(|| ReminderAction {
             plan_id: input.plan.id.clone(),
             cycle_id: input.latest_cycle.id.to_owned(),
-            member_user_id,
+            member_user_id: key.0,
             offset_days,
             tone: tone_for_offset(offset_days),
             amount_owed_cents,

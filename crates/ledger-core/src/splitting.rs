@@ -83,12 +83,10 @@ pub fn compute_cycle_shares(input: &CycleSplitInput<'_>) -> Result<CycleSplitRes
     match input.rounding_mode {
         RoundingMode::HostSafeCeil => {
             let per_slot = input.total_cents.div_ceil(slot_count);
-            let total_collected = per_slot
-                .checked_mul(slot_count)
+            let active_collected = per_slot
+                .checked_mul(active_slots)
                 .ok_or(LedgerError::ArithmeticOverflow)?;
-            let over_collection_cents = total_collected
-                .checked_sub(input.total_cents)
-                .ok_or(LedgerError::ArithmeticOverflow)?;
+            let over_collection_cents = active_collected.saturating_sub(input.total_cents);
 
             let mut shares = BTreeMap::new();
             for member_id in unique_members {

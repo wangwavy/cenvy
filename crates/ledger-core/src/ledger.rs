@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::calendar::{CivilDate, sgt_date_from_utc_rfc3339};
 use crate::error::LedgerError;
@@ -132,7 +132,9 @@ pub fn debts_since(entries: &[LedgerEntry]) -> Result<BTreeMap<String, CivilDate
         let owed_before = *balance > 0;
         *balance = apply_entry(*balance, entry)?;
         if *balance <= 0 {
-            since.remove(&entry.member_user_id);
+            if owed_before {
+                since.remove(&entry.member_user_id);
+            }
         } else if !owed_before {
             let day = sgt_date_from_utc_rfc3339(&entry.created_at)?;
             since.insert(entry.member_user_id.clone(), day);
@@ -155,15 +157,17 @@ pub fn preview_member_share_cents(
         return None;
     }
 
-    let unique_billable: BTreeSet<&str> = members
-        .iter()
-        .filter(|m| {
-            m.plan_id == plan.id
-                && m.status == MemberStatus::Active
-                && m.user_id != plan.host_user_id
-        })
-        .map(|m| m.user_id.as_str())
-        .collect();
+    let mut unique_billable: Vec<&str> = Vec::with_capacity(members.len());
+    for m in members.iter().filter(|m| {
+        m.plan_id == plan.id && m.status == MemberStatus::Active && m.user_id != plan.host_user_id
+    }) {
+        if m.user_id.trim().is_empty() {
+            return None;
+        }
+        unique_billable.push(m.user_id.as_str());
+    }
+    unique_billable.sort_unstable();
+    unique_billable.dedup();
     let billable_count = u64::try_from(unique_billable.len()).ok()?;
 
     if plan.split_seats.is_none() && billable_count == 0 {
@@ -176,23 +180,15 @@ pub fn preview_member_share_cents(
         return None;
     }
 
-    if unique_billable.contains(member_user_id) {
-        let ids: Vec<&str> = unique_billable.into_iter().collect();
-        let split = compute_cycle_shares(&CycleSplitInput {
-            total_cents: plan.total_cents,
-            billable_member_ids: &ids,
-            host_participates: plan.host_participates,
-            rounding_mode: plan.rounding_mode,
-            cycle_index: plan.cycle_count,
-            split_seats: plan.split_seats,
-        });
-        return split.ok()?.shares.get(member_user_id).copied();
-    }
-
     match plan.rounding_mode {
         RoundingMode::HostSafeCeil => Some(plan.total_cents.div_ceil(slot_count)),
         RoundingMode::FairRotation => {
-            let slot_idx = u64::from(plan.host_participates) % slot_count;
+            let slot_idx = match unique_billable.binary_search(&member_user_id) {
+                Ok(idx) => u64::try_from(idx)
+                    .ok()?
+                    .checked_add(u64::from(plan.host_participates))?,
+                Err(_) => u64::from(plan.host_participates) % slot_count,
+            };
             fair_rotation_slot_share(plan.total_cents, slot_count, plan.cycle_count, slot_idx).ok()
         }
     }
@@ -228,6 +224,9 @@ pub fn transition_claim(
 
     let (next_status, ledger_entry) = match action {
         ClaimAction::Confirm => {
+            if claim.member_user_id.trim().is_empty() {
+                return Err(LedgerError::InvalidParticipants);
+            }
             if claim.amount_cents == 0 {
                 return Err(LedgerError::InvalidAmount);
             }

@@ -62,7 +62,7 @@ pub fn build_paynow_payload(opts: &PayNowPayloadOptions<'_>) -> Result<String, P
 
     // 00: Payload Format Indicator, 01: Point of Initiation Method ("12" dynamic, "11" static)
     push_tlv(&mut payload, "00", "01")?;
-    let initiation_method = if opts.amount_cents.is_some() {
+    let initiation_method = if opts.amount_cents.is_some() || opts.expiry_sgt.is_some() {
         "12"
     } else {
         "11"
@@ -75,9 +75,6 @@ pub fn build_paynow_payload(opts: &PayNowPayloadOptions<'_>) -> Result<String, P
         ProxyKind::Uen => "2",
     };
     let proxy_val = opts.proxy.value();
-    if proxy_val.len() > MAX_FIELD_LEN {
-        return Err(PayNowError::PayloadTooLong);
-    }
     let editable_flag = if opts.amount_cents.is_none() || opts.editable {
         "1"
     } else {
@@ -165,12 +162,9 @@ fn push_tlv(out: &mut String, tag: &str, value: &str) -> Result<(), PayNowError>
 }
 
 fn push_tlv_ascii(out: &mut String, tag: &str, value: &[u8]) -> Result<(), PayNowError> {
-    push_tlv_header(out, tag, value.len())?;
-    for &b in value {
-        debug_assert!(b.is_ascii());
-        out.push(char::from(b));
-    }
-    Ok(())
+    debug_assert!(value.is_ascii());
+    let s = std::str::from_utf8(value).map_err(|_| PayNowError::PayloadTooLong)?;
+    push_tlv(out, tag, s)
 }
 
 fn format_amount_cents(cents: u64) -> ([u8; 16], usize) {

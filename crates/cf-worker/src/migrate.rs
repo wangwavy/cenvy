@@ -47,6 +47,9 @@ pub fn import_snapshot(
     cipher: &ProxyCipher,
     snapshot: &DbSnapshot,
 ) -> Result<ImportSummary, String> {
+    if snapshot.tables.is_empty() {
+        return Err("snapshot must contain at least one table".to_owned());
+    }
     for table_name in snapshot.tables.keys() {
         if !IMPORT_TABLES.contains(&table_name.as_str()) {
             return Err(format!("unknown table in snapshot: {table_name}"));
@@ -54,89 +57,97 @@ pub fn import_snapshot(
     }
 
     let sql = storage.sql();
-    let imported =
-        storage
-            .transaction_sync(|| {
-                // Clear existing tables child-before-parent so re-imports never leave stale/orphaned rows.
-                for table in IMPORT_TABLES.iter().rev() {
-                    let cursor = sql.exec(&format!("DELETE FROM \"{table}\""), None)?;
+    let imported = storage
+        .transaction_sync(|| {
+            // Clear existing tables child-before-parent so re-imports never leave stale/orphaned rows.
+            for table in IMPORT_TABLES.iter().rev() {
+                let cursor = sql.exec(&format!("DELETE FROM \"{table}\""), None)?;
+                for r in cursor.raw() {
+                    let _ = r?;
+                }
+            }
+
+            let mut counts = BTreeMap::new();
+            for table in IMPORT_TABLES {
+                let Some(data) = snapshot.tables.get(table) else {
+                    continue;
+                };
+                if data.rows.is_empty() {
+                    counts.insert(table.to_owned(), 0);
+                    continue;
+                }
+                let allowed_cols = table_columns(&sql, table)?;
+                if data.columns.is_empty() || !data.columns.iter().all(|c| allowed_cols.contains(c))
+                {
+                    return Err(WorkerError::RustError(format!(
+                        "invalid column list for table {table}"
+                    )));
+                }
+                let cols_sql = data
+                    .columns
+                    .iter()
+                    .map(|c| format!("\"{c}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let placeholders = vec!["?"; data.columns.len()].join(", ");
+                let stmt = format!("INSERT INTO \"{table}\" ({cols_sql}) VALUES ({placeholders})");
+
+                let mut inserted = 0usize;
+                for row in &data.rows {
+                    if row.len() != data.columns.len() {
+                        return Err(WorkerError::RustError(format!(
+                            "row column count mismatch in table {table}"
+                        )));
+                    }
+                    let bindings: Vec<SqlStorageValue> = row
+                        .iter()
+                        .map(json_to_sql_value)
+                        .collect::<Result<_, _>>()
+                        .map_err(WorkerError::RustError)?;
+                    let cursor = sql.exec(&stmt, Some(bindings))?;
                     for r in cursor.raw() {
                         let _ = r?;
                     }
+                    inserted += 1;
                 }
+                counts.insert(table.to_owned(), inserted);
+            }
 
-                let mut counts = BTreeMap::new();
-                for table in IMPORT_TABLES {
-                    let Some(data) = snapshot.tables.get(table) else {
-                        continue;
-                    };
-                    if data.rows.is_empty() {
-                        counts.insert(table.to_owned(), 0);
-                        continue;
-                    }
-                    let allowed_cols = table_columns(&sql, table)?;
-                    if data.columns.is_empty()
-                        || !data.columns.iter().all(|c| allowed_cols.contains(c))
-                    {
-                        return Err(WorkerError::RustError(format!(
-                            "invalid column list for table {table}"
-                        )));
-                    }
-                    let cols_sql = data
-                        .columns
-                        .iter()
-                        .map(|c| format!("\"{c}\""))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let placeholders = vec!["?"; data.columns.len()].join(", ");
-                    let stmt =
-                        format!("INSERT INTO \"{table}\" ({cols_sql}) VALUES ({placeholders})");
-
-                    let mut inserted = 0usize;
-                    for row in &data.rows {
-                        if row.len() != data.columns.len() {
-                            return Err(WorkerError::RustError(format!(
-                                "row column count mismatch in table {table}"
-                            )));
-                        }
-                        let bindings: Vec<SqlStorageValue> = row
-                            .iter()
-                            .map(json_to_sql_value)
-                            .collect::<Result<_, _>>()
-                            .map_err(WorkerError::RustError)?;
-                        let cursor = sql.exec(&stmt, Some(bindings))?;
-                        for r in cursor.raw() {
-                            let _ = r?;
-                        }
-                        inserted += 1;
-                    }
-                    counts.insert(table.to_owned(), inserted);
-                }
-
-                // Verify PROXY_ENCRYPTION_KEY_B64 matches imported plans before committing.
-                let check =
-                    sql.exec("SELECT chat_id, paynow_proxy_enc FROM plans LIMIT 1", None)?;
-                let mut iter = check.raw();
-                let first = iter.next().transpose()?;
-                for rest in iter {
-                    let _ = rest?;
-                }
-                if let Some(cols) = first
-                    && let (
+            // Verify PROXY_ENCRYPTION_KEY_B64 decrypts stored plans before committing (matches
+            // CenvyRepository::check_encryption_key: oldest 50 + newest 50 non-redacted rows).
+            for order in ["ASC", "DESC"] {
+                let check = sql.exec(
+                    &format!(
+                        "SELECT chat_id, paynow_proxy_enc FROM plans
+                             WHERE paynow_proxy_enc != ''
+                             ORDER BY created_at {order}, id {order} LIMIT 50"
+                    ),
+                    None,
+                )?;
+                let mut checked = 0usize;
+                for row in check.raw() {
+                    let cols = row?;
+                    if let (
                         Some(SqlStorageValue::String(chat_id)),
                         Some(SqlStorageValue::String(enc)),
                     ) = (cols.first(), cols.get(1))
-                {
-                    cipher.decrypt(enc, chat_id).map_err(|_| {
-                        WorkerError::RustError(
-                            "PROXY_ENCRYPTION_KEY_B64 cannot decrypt imported plans".to_owned(),
-                        )
-                    })?;
+                    {
+                        cipher.decrypt(enc, chat_id).map_err(|_| {
+                            WorkerError::RustError(
+                                "PROXY_ENCRYPTION_KEY_B64 cannot decrypt imported plans".to_owned(),
+                            )
+                        })?;
+                    }
+                    checked += 1;
                 }
+                if checked < 50 {
+                    break;
+                }
+            }
 
-                Ok(counts)
-            })
-            .map_err(|e| e.to_string())?;
+            Ok(counts)
+        })
+        .map_err(|e| e.to_string())?;
 
     Ok(ImportSummary { ok: true, imported })
 }
@@ -157,15 +168,10 @@ fn json_to_sql_value(v: &Value) -> Result<SqlStorageValue, String> {
     match v {
         Value::Null => Ok(SqlStorageValue::Null),
         Value::Bool(b) => Ok(SqlStorageValue::Integer(i64::from(*b))),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Ok(SqlStorageValue::Integer(i))
-            } else if let Some(f) = n.as_f64() {
-                Ok(SqlStorageValue::Float(f))
-            } else {
-                Err(format!("unsupported number in snapshot: {n}"))
-            }
-        }
+        Value::Number(n) => n
+            .as_i64()
+            .map(SqlStorageValue::Integer)
+            .ok_or_else(|| format!("unsupported non-integer number in snapshot: {n}")),
         Value::String(s) => Ok(SqlStorageValue::String(s.clone())),
         other => Err(format!("unsupported JSON value in snapshot: {other}")),
     }

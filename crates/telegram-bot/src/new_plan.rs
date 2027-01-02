@@ -368,8 +368,11 @@ async fn render_review<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         (Some(n), true) => format!("Split {n} ways, and one share is yours."),
         (Some(n), false) => format!("Split {n} ways. You only collect."),
     };
-    let saved = ctx.repo.latest_paynow_of_host(&user_id.to_string()).await?;
-    let pay_to = saved.as_ref().map_or_else(String::new, |(_, mask)| {
+    let saved_mask = ctx
+        .repo
+        .latest_paynow_mask_of_host(&user_id.to_string())
+        .await?;
+    let pay_to = saved_mask.as_deref().map_or_else(String::new, |mask| {
         format!("\nFriends pay to <code>{}</code>.", escape_html(mask))
     });
     let text = format!(
@@ -429,7 +432,7 @@ async fn render_review<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         "seat",
         flip_share,
     )]);
-    if saved.is_some() {
+    if saved_mask.is_some() {
         rows.push(vec![setup_button("💳 Other PayNow", "go", "ask")]);
         rows.push(vec![setup_button("✅ Create Plan", "go", "saved")]);
     } else {

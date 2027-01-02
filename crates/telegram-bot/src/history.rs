@@ -30,12 +30,16 @@ pub(crate) async fn handle_history_callback<E: SqlExecutor, A: TelegramApi, I: I
         return answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await;
     };
     let members = ctx.repo.list_plan_members(plan_id).await?;
-    let entries = ctx.repo.list_ledger_entries(plan_id).await?;
-    let balances = compute_member_balances(&entries)?;
     let user_id = cq.from.id.to_string();
-    let balance = balances.get(&user_id).copied().unwrap_or(0);
-    if !may_see_plan(cq, &plan_record.plan, &members, balance) {
-        return answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await;
+    let mut cached_entries = None;
+    if !may_see_plan(cq, &plan_record.plan, &members, 0) {
+        let entries = ctx.repo.list_ledger_entries(plan_id).await?;
+        let balances = compute_member_balances(&entries)?;
+        let balance = balances.get(&user_id).copied().unwrap_or(0);
+        if !may_see_plan(cq, &plan_record.plan, &members, balance) {
+            return answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await;
+        }
+        cached_entries = Some(entries);
     }
 
     let is_host = user_id == plan_record.plan.host_user_id;
@@ -124,6 +128,10 @@ pub(crate) async fn handle_history_callback<E: SqlExecutor, A: TelegramApi, I: I
         }
     } else {
         // Legacy pre-0004 fallback: render latest 15 ledger_entries with SGT timestamps & nicknames.
+        let entries = match cached_entries {
+            Some(entries) => entries,
+            None => ctx.repo.list_ledger_entries(plan_id).await?,
+        };
         let recent: Vec<_> = if sees_only_self {
             entries
                 .into_iter()

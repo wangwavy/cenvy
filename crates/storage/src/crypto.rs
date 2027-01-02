@@ -4,6 +4,7 @@ use aes_gcm::aead::{Aead, OsRng, Payload};
 use aes_gcm::{AeadCore, Aes256Gcm, KeyInit, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use zeroize::Zeroizing;
 
 use crate::StorageError;
 
@@ -26,8 +27,10 @@ impl fmt::Debug for ProxyCipher {
 impl ProxyCipher {
     /// Constructs a [`ProxyCipher`] from a standard base64-encoded 32-byte key.
     pub fn from_base64_key(key_b64: &str) -> Result<Self, StorageError> {
-        let decoded = STANDARD.decode(key_b64).map_err(|_| StorageError::Crypto)?;
-        let raw: [u8; KEY_LEN] = decoded.try_into().map_err(|_| StorageError::Crypto)?;
+        let decoded = Zeroizing::new(STANDARD.decode(key_b64).map_err(|_| StorageError::Crypto)?);
+        let raw = Zeroizing::new(
+            <[u8; KEY_LEN]>::try_from(decoded.as_slice()).map_err(|_| StorageError::Crypto)?,
+        );
         Ok(Self::from_raw_key(&raw))
     }
 
@@ -63,6 +66,37 @@ impl ProxyCipher {
 
     /// Decrypts a payload produced by [`ProxyCipher::encrypt`] under the matching `chat_id`.
     pub fn decrypt(&self, encoded: &str, chat_id: &str) -> Result<String, StorageError> {
+        let plaintext = self.decrypt_zeroizing(encoded, chat_id)?;
+        Ok((*plaintext).clone())
+    }
+
+    /// Decrypts into a [`Zeroizing<String>`] without an intermediate unzeroized heap copy.
+    pub(crate) fn decrypt_zeroizing(
+        &self,
+        encoded: &str,
+        chat_id: &str,
+    ) -> Result<Zeroizing<String>, StorageError> {
+        let plaintext = self.decrypt_bytes(encoded, chat_id)?;
+        let s = String::from_utf8(plaintext.to_vec()).map_err(|_| StorageError::Crypto)?;
+        Ok(Zeroizing::new(s))
+    }
+
+    /// Authenticates and validates UTF-8 of `encoded` without leaving a plaintext `String` on heap.
+    pub(crate) fn verify_ciphertext(
+        &self,
+        encoded: &str,
+        chat_id: &str,
+    ) -> Result<(), StorageError> {
+        let plaintext = self.decrypt_bytes(encoded, chat_id)?;
+        std::str::from_utf8(&plaintext).map_err(|_| StorageError::Crypto)?;
+        Ok(())
+    }
+
+    fn decrypt_bytes(
+        &self,
+        encoded: &str,
+        chat_id: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, StorageError> {
         let decoded = STANDARD.decode(encoded).map_err(|_| StorageError::Crypto)?;
         if decoded.len() < NONCE_LEN + GCM_TAG_LEN {
             return Err(StorageError::Crypto);
@@ -81,8 +115,7 @@ impl ProxyCipher {
                 },
             )
             .map_err(|_| StorageError::Crypto)?;
-
-        String::from_utf8(plaintext).map_err(|_| StorageError::Crypto)
+        Ok(Zeroizing::new(plaintext))
     }
 }
 

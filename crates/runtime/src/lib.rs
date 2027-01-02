@@ -26,8 +26,8 @@ pub use logging::log;
 pub use polling::{PollBatchStats, poll_updates_once, run_polling_loop, wait_for_bot_username};
 pub use security::{check_webhook_secret, constant_time_eq, verify_webhook_secret};
 pub use server::{
-    NativeServerHandle, NativeServerOptions, build_native_app, build_router, start_native_server,
-    start_server_with_app,
+    NativeServerHandle, NativeServerOptions, build_native_app, build_native_app_with_client,
+    build_router, start_native_server, start_native_server_with_client, start_server_with_app,
 };
 pub use setup::run_setup;
 pub use telegram_setup::{

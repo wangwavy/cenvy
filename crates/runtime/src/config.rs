@@ -175,13 +175,52 @@ pub fn telegram_api_url(lookup: impl Fn(&str) -> Option<String>) -> String {
         .unwrap_or_else(|| DEFAULT_TELEGRAM_API_URL.to_owned())
 }
 
+pub(crate) fn validate_url_authority(authority: &str) -> Result<&str, &'static str> {
+    if authority.is_empty() || authority.contains('@') {
+        return Err("expected a host without userinfo");
+    }
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = bracketed.split_once(']') else {
+            return Err("malformed IPv6 host");
+        };
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("invalid IPv6 address");
+        }
+        if tail.is_empty() {
+            (ipv6, None)
+        } else if let Some(port_str) = tail.strip_prefix(':') {
+            (ipv6, Some(port_str))
+        } else {
+            return Err("malformed host port");
+        }
+    } else {
+        let (h, port) = match authority.split_once(':') {
+            Some((h, port_str)) => (h, Some(port_str)),
+            None => (authority, None),
+        };
+        if h.is_empty() || h.contains(['[', ']', ':']) {
+            return Err("invalid host");
+        }
+        (h, port)
+    };
+    if let Some(port_str) = port {
+        let valid_port = !port_str.is_empty()
+            && port_str.bytes().all(|b| b.is_ascii_digit())
+            && port_str.parse::<u16>().is_ok_and(|p| p >= 1);
+        if !valid_port {
+            return Err("invalid port");
+        }
+    }
+    Ok(host)
+}
+
 pub fn validate_telegram_api_url(url: &str) -> Result<(), RuntimeError> {
     if url
         .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#'))
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\'))
     {
         return Err(RuntimeError::Config(
-            "invalid TELEGRAM_API_URL: must not contain whitespace, control chars, '?' or '#'"
+            "invalid TELEGRAM_API_URL: must not contain whitespace, control chars, '\\', '?' or '#'"
                 .to_owned(),
         ));
     }
@@ -196,31 +235,8 @@ pub fn validate_telegram_api_url(url: &str) -> Result<(), RuntimeError> {
         ));
     };
     let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return Err(RuntimeError::Config(
-            "invalid TELEGRAM_API_URL: expected a host without userinfo".to_owned(),
-        ));
-    }
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        let Some((ipv6, tail)) = bracketed.split_once(']') else {
-            return Err(RuntimeError::Config(
-                "invalid TELEGRAM_API_URL: malformed IPv6 host".to_owned(),
-            ));
-        };
-        if !tail.is_empty() && !tail.starts_with(':') {
-            return Err(RuntimeError::Config(
-                "invalid TELEGRAM_API_URL: malformed host port".to_owned(),
-            ));
-        }
-        ipv6
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    if host.is_empty() {
-        return Err(RuntimeError::Config(
-            "invalid TELEGRAM_API_URL: missing host".to_owned(),
-        ));
-    }
+    let host = validate_url_authority(authority)
+        .map_err(|reason| RuntimeError::Config(format!("invalid TELEGRAM_API_URL: {reason}")))?;
     if is_http && !matches!(host, "127.0.0.1" | "localhost" | "::1") {
         return Err(RuntimeError::Config(
             "invalid TELEGRAM_API_URL: plaintext http:// is only allowed for loopback hosts (127.0.0.1, localhost, [::1])".to_owned(),
