@@ -1,18 +1,24 @@
+use std::future::poll_fn;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use storage::SqlExecutor;
 use telegram_bot::{BotError, TelegramApi, TelegramUpdate};
-use tokio::sync::oneshot;
+use tokio::sync::oneshot::{self, error::TryRecvError};
 
 use crate::app::RuntimeApp;
 use crate::error::RuntimeError;
+use crate::logging::log;
 use crate::server::{SHUTDOWN_CRON_TIMEOUT, current_unix_secs, run_scheduler_loop};
+use crate::telegram_setup::resolve_bot_username;
 
 const POLL_RETRY_BASE_BACKOFF: Duration = Duration::from_secs(2);
 const POLL_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(30);
-const ALLOWED_UPDATES: [&str; 2] = ["message", "callback_query"];
+pub(crate) const ALLOWED_UPDATES: [&str; 3] = ["message", "callback_query", "my_chat_member"];
 
 /// Summary of a single `getUpdates` long-poll batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,78 +29,8 @@ pub struct PollBatchStats {
     pub next_offset: i64,
 }
 
-/// Returns the 12 Telegram slash commands registered via `setMyCommands`.
-pub fn default_bot_commands() -> Value {
-    json!([
-        { "command": "start", "description": "Start Cenvy" },
-        { "command": "newplan", "description": "Create a shared plan" },
-        { "command": "billnow", "description": "Bill this cycle now (host)" },
-        { "command": "status", "description": "View plans and balances" },
-        { "command": "addmember", "description": "Add a friend to a plan (host)" },
-        { "command": "credit", "description": "Log advance payment (host)" },
-        { "command": "editplan", "description": "Edit, pause, or archive a plan" },
-        { "command": "snooze", "description": "Pause reminders for 48h" },
-        { "command": "export", "description": "Download group CSV" },
-        { "command": "forget", "description": "Erase your data" },
-        { "command": "cancel", "description": "Cancel current setup" },
-        { "command": "help", "description": "Show commands" }
-    ])
-}
-
-/// Registers Cenvy's 12 bot commands with Telegram's `setMyCommands` endpoint.
-pub async fn register_bot_commands<A: TelegramApi>(api: &A) -> Result<(), RuntimeError> {
-    api.raw_call(
-        "setMyCommands",
-        &json!({ "commands": default_bot_commands() }),
-    )
-    .await
-    .map_err(BotError::from)?;
-    Ok(())
-}
-
-/// Validates and registers the HTTPS webhook URL and secret token via `setWebhook`.
-pub async fn register_webhook<A: TelegramApi>(
-    api: &A,
-    webhook_url: &str,
-    secret_token: &str,
-) -> Result<(), RuntimeError> {
-    let trimmed_url = webhook_url.trim();
-    let after_scheme = trimmed_url.strip_prefix("https://").unwrap_or("");
-    let host = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    if !trimmed_url.starts_with("https://")
-        || host.is_empty()
-        || trimmed_url.chars().any(char::is_whitespace)
-    {
-        return Err(RuntimeError::Config(
-            "webhook URL must start with https:// and include a valid host without whitespace"
-                .to_owned(),
-        ));
-    }
-    if !(1..=256).contains(&secret_token.len())
-        || !secret_token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        return Err(RuntimeError::Config(
-            "webhook secret token must be 1..=256 ASCII characters matching [A-Za-z0-9_-]"
-                .to_owned(),
-        ));
-    }
-
-    api.raw_call(
-        "setWebhook",
-        &json!({
-            "url": trimmed_url,
-            "secret_token": secret_token,
-            "allowed_updates": ALLOWED_UPDATES
-        }),
-    )
-    .await
-    .map_err(BotError::from)?;
-    Ok(())
-}
-
-/// Fetches a single `getUpdates` batch, dispatches each update, and advances `next_offset` past all updates.
+/// Fetches a single `getUpdates` batch, dispatches each update, and advances `next_offset` past
+/// all of them, including any that fail or cannot be read.
 pub async fn poll_updates_once<E, A>(
     app: &RuntimeApp<E, A>,
     offset: i64,
@@ -112,7 +48,7 @@ async fn fetch_updates<A: TelegramApi>(
     api: &A,
     offset: i64,
     timeout_secs: u32,
-) -> Result<Vec<TelegramUpdate>, RuntimeError> {
+) -> Result<Vec<Value>, RuntimeError> {
     let raw = api
         .raw_call(
             "getUpdates",
@@ -132,9 +68,10 @@ async fn fetch_updates<A: TelegramApi>(
 async fn process_updates_batch<E, A>(
     app: &RuntimeApp<E, A>,
     offset: i64,
-    updates: &[TelegramUpdate],
+    updates: Vec<Value>,
     now_unix_secs: i64,
-) -> PollBatchStats
+    mut should_stop: impl FnMut() -> bool,
+) -> (PollBatchStats, bool)
 where
     E: SqlExecutor,
     A: TelegramApi,
@@ -143,29 +80,55 @@ where
     let mut updates_processed = 0_usize;
     let mut updates_failed = 0_usize;
     let mut next_offset = offset;
+    let mut not_started = false;
 
-    for update in updates {
-        match app.handle_update(update, now_unix_secs).await {
+    // Updates are decoded one by one so a single unreadable one cannot block the whole queue.
+    for raw in updates {
+        // Telegram sends what is left again after the restart.
+        if should_stop() {
+            break;
+        }
+        let update_id = raw.get("update_id").and_then(Value::as_i64);
+        let result = match serde_json::from_value::<TelegramUpdate>(raw) {
+            Ok(update) => catch_panic(app.handle_update(&update, now_unix_secs)).await,
+            // The decode error can quote the message text, so it stays out of the log.
+            Err(_) => Err(RuntimeError::Io("unexpected shape".to_owned())),
+        };
+        match result {
             Ok(()) => updates_processed += 1,
+            // Nothing has been done for this update yet, so it has to come again.
+            Err(RuntimeError::NotStarted(err)) => {
+                updates_failed += 1;
+                not_started = true;
+                log(format_args!(
+                    "could not take on an update, trying it again: {err}"
+                ));
+                break;
+            }
             Err(err) => {
                 updates_failed += 1;
-                eprintln!(
-                    "[cenvy] failed to handle update {}: {err}",
-                    update.update_id
-                );
+                log(format_args!(
+                    "failed to handle update {}: {err}",
+                    update_id.unwrap_or_default()
+                ));
             }
         }
-        if let Some(candidate) = update.update_id.checked_add(1) {
-            next_offset = next_offset.max(candidate);
+        if let Some(candidate) = update_id.and_then(|id| id.checked_add(1)) {
+            // This can be lower than before: after a week without updates, Telegram starts their
+            // IDs again at a random number.
+            next_offset = candidate;
         }
     }
 
-    PollBatchStats {
-        updates_received,
-        updates_processed,
-        updates_failed,
-        next_offset,
-    }
+    (
+        PollBatchStats {
+            updates_received,
+            updates_processed,
+            updates_failed,
+            next_offset,
+        },
+        not_started,
+    )
 }
 
 pub(crate) async fn poll_updates_once_with_clock<E, A, F>(
@@ -182,7 +145,22 @@ where
     let updates = fetch_updates(app.api(), offset, timeout_secs).await?;
     // Sample the clock only after getUpdates resolves so timestamps reflect delivery time, not poll start.
     let now_unix_secs = clock();
-    Ok(process_updates_batch(app, offset, &updates, now_unix_secs).await)
+    let (stats, _) = process_updates_batch(app, offset, updates, now_unix_secs, || false).await;
+    Ok(stats)
+}
+
+/// Runs `work`, and turns a panic in it into an error so that one update cannot stop the bot.
+async fn catch_panic(
+    work: impl Future<Output = Result<(), RuntimeError>>,
+) -> Result<(), RuntimeError> {
+    let mut work = pin!(work);
+    poll_fn(|cx| {
+        let polled = catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(cx)));
+        polled.unwrap_or_else(|_| {
+            Poll::Ready(Err(RuntimeError::Io("stopped unexpectedly".to_owned())))
+        })
+    })
+    .await
 }
 
 /// Removes any active webhook (best-effort) and runs long-polling plus optional scheduled ticks until shutdown.
@@ -196,15 +174,10 @@ where
     E: SqlExecutor + Send + Sync + 'static,
     A: TelegramApi + Send + Sync + 'static,
 {
-    let delete_payload = json!({ "drop_pending_updates": false });
     tokio::select! {
         biased;
         _ = &mut shutdown_rx => return Ok(()),
-        res = app.api().raw_call("deleteWebhook", &delete_payload) => {
-            if let Err(err) = res {
-                eprintln!("[cenvy] deleteWebhook warning: status={}", err.status_code);
-            }
-        }
+        () = remove_webhook(app.api()) => {}
     }
 
     let (cron_stop_tx, cron_stop_rx) = oneshot::channel::<()>();
@@ -229,22 +202,49 @@ where
 
         match fetch_result {
             Ok(updates) => {
-                let now_unix_secs = current_unix_secs();
-                let stats = process_updates_batch(&app, offset, &updates, now_unix_secs).await;
+                let mut stopping = false;
+                let should_stop = || {
+                    stopping = !matches!(shutdown_rx.try_recv(), Err(TryRecvError::Empty));
+                    stopping
+                };
+                let now = current_unix_secs();
+                let (stats, not_started) =
+                    process_updates_batch(&app, offset, updates, now, should_stop).await;
                 offset = stats.next_offset;
-                retry_backoff = POLL_RETRY_BASE_BACKOFF;
+                if stopping {
+                    break;
+                }
+                if !not_started {
+                    retry_backoff = POLL_RETRY_BASE_BACKOFF;
+                    continue;
+                }
+                // The database is not taking writes. Give it a moment.
+                let wait = retry_backoff;
+                retry_backoff = next_retry_backoff(retry_backoff);
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown_rx => break,
+                    _ = tokio::time::sleep(wait) => {}
+                }
             }
             Err(err) => {
                 let sleep_dur = poll_error_sleep(&err, retry_backoff);
                 retry_backoff = next_retry_backoff(retry_backoff);
-                eprintln!(
-                    "[cenvy] polling batch failed (retrying in {}s): {err}",
+                log(format_args!(
+                    "polling batch failed (retrying in {}s): {err}",
                     sleep_dur.as_secs()
-                );
+                ));
+                let is_conflict = is_conflict(&err);
                 tokio::select! {
                     biased;
                     _ = &mut shutdown_rx => break,
-                    _ = tokio::time::sleep(sleep_dur) => {}
+                    () = async {
+                        if is_conflict {
+                            log("another copy of this bot is running, or a webhook was set. Removing the webhook.");
+                            remove_webhook(app.api()).await;
+                        }
+                        tokio::time::sleep(sleep_dur).await;
+                    } => {}
                 }
             }
         }
@@ -260,6 +260,43 @@ where
     }
 
     Ok(())
+}
+
+/// Finds out what the bot is called, trying again for as long as Telegram can't be reached and no
+/// name is `configured`. A PC is often online only some time after it starts.
+pub async fn wait_for_bot_username<A: TelegramApi>(
+    api: &A,
+    configured: Option<&str>,
+) -> Result<String, RuntimeError> {
+    let mut backoff = POLL_RETRY_BASE_BACKOFF;
+    loop {
+        match resolve_bot_username(api, configured).await {
+            Err(RuntimeError::Io(err)) => {
+                log(format_args!(
+                    "{err} Trying again in {}s.",
+                    backoff.as_secs()
+                ));
+                tokio::time::sleep(backoff).await;
+                backoff = next_retry_backoff(backoff);
+            }
+            settled => return settled,
+        }
+    }
+}
+
+/// Polling only works without a webhook.
+async fn remove_webhook<A: TelegramApi>(api: &A) {
+    let payload = json!({ "drop_pending_updates": false });
+    if let Err(err) = api.raw_call("deleteWebhook", &payload).await {
+        log(format_args!(
+            "deleteWebhook warning: status={}",
+            err.status_code
+        ));
+    }
+}
+
+fn is_conflict(err: &RuntimeError) -> bool {
+    matches!(err, RuntimeError::Bot(BotError::Telegram(err)) if err.status_code == 409)
 }
 
 fn next_retry_backoff(current: Duration) -> Duration {
@@ -304,6 +341,12 @@ mod tests {
     impl AdvancingClockApi {
         fn fake_message(chat_id: i64) -> TelegramMessage {
             TelegramMessage {
+                document: None,
+                message_thread_id: None,
+                is_topic_message: false,
+                contact: None,
+                new_chat_members: Vec::new(),
+                left_chat_member: None,
                 message_id: 1,
                 ephemeral_message_id: None,
                 from: None,
@@ -319,6 +362,7 @@ mod tests {
                 reply_to_message: None,
                 entities: Vec::new(),
                 users_shared: None,
+                migrate_to_chat_id: None,
             }
         }
     }
@@ -484,6 +528,7 @@ mod tests {
             status_code: 429,
             description: "Too Many Requests".to_owned(),
             retry_after_sec: Some(12),
+            migrate_to_chat_id: None,
         }));
         assert_eq!(
             poll_error_sleep(&rate_limited, Duration::from_secs(4)),
@@ -494,6 +539,7 @@ mod tests {
             status_code: 429,
             description: "Too Many Requests".to_owned(),
             retry_after_sec: Some(0),
+            migrate_to_chat_id: None,
         }));
         assert_eq!(
             poll_error_sleep(&rate_limited_zero, Duration::from_secs(4)),
@@ -504,6 +550,7 @@ mod tests {
             status_code: 500,
             description: "Internal Server Error".to_owned(),
             retry_after_sec: Some(99),
+            migrate_to_chat_id: None,
         }));
         assert_eq!(
             poll_error_sleep(&server_err, Duration::from_secs(4)),

@@ -1,10 +1,7 @@
-/target
-/.superpowers
+/target/
 /docs/
-/tmp-test-qrs
-tmp-test-qrs/
-.dev.vars
-**/.dev.vars
+/.superpowers/
+/tmp-test-qrs/
 .env
 .env.*
 !.env.example

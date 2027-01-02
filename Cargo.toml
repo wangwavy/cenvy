@@ -4,6 +4,10 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
+rust-version = "1.89"
+license = "FSL-1.1-MIT"
+repository = "https://github.com/wangwavy/cenvy"
+publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -11,5 +15,6 @@ unsafe_code = "forbid"
 [profile.release]
 lto = true
 codegen-units = 1
-opt-level = 3
+# A bot waits for the network, so a smaller program costs no speed.
+opt-level = "s"
 strip = true

@@ -7,14 +7,17 @@ use storage::ProxyCipher;
 
 use crate::error::RuntimeError;
 
-pub const DEFAULT_BOT_USERNAME: &str = "CenvyBot";
 pub const DEFAULT_CRON_BATCH_LIMIT: usize = 20;
 pub const MAX_CRON_BATCH_LIMIT: usize = 25;
 pub const DEFAULT_BILLING_HOUR_SGT: u8 = 9;
 pub const MAX_WEBHOOK_BODY_BYTES: usize = 1_048_576;
 
-const DEFAULT_DB_PATH: &str = "cenvy.db";
-const DEFAULT_BIND_ADDR: &str = "0.0.0.0:8080";
+pub const DEFAULT_DB_PATH: &str = "cenvy.db";
+/// Only this computer can reach the server unless it is told otherwise.
+pub(crate) const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
+const DEFAULT_TELEGRAM_API_URL: &str = "https://api.telegram.org";
+/// How the values to fill in start in `.env.example`.
+const PLACEHOLDER_PREFIX: &str = "REPLACE_WITH_";
 pub(crate) const MAX_BILLING_HOUR_SGT: u8 = 23;
 const SECRET_BYTES_LEN: usize = 32;
 
@@ -24,11 +27,13 @@ pub struct RuntimeConfig {
     pub bot_token: String,
     pub webhook_secret: String,
     pub proxy_encryption_key_b64: String,
-    pub bot_username: String,
+    /// Only needed to start while Telegram cannot be reached. Otherwise Telegram's answer counts.
+    pub bot_username: Option<String>,
     pub cron_batch_limit: usize,
     pub billing_hour_sgt: u8,
     pub db_path: String,
     pub bind_addr: String,
+    pub telegram_api_url: String,
 }
 
 impl fmt::Debug for RuntimeConfig {
@@ -42,6 +47,7 @@ impl fmt::Debug for RuntimeConfig {
             .field("billing_hour_sgt", &self.billing_hour_sgt)
             .field("db_path", &self.db_path)
             .field("bind_addr", &self.bind_addr)
+            .field("telegram_api_url", &self.telegram_api_url)
             .finish()
     }
 }
@@ -55,9 +61,9 @@ impl RuntimeConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let bot_token = require_non_empty(&lookup, "TELEGRAM_BOT_TOKEN")?;
-        let webhook_secret = require_non_empty(&lookup, "TELEGRAM_WEBHOOK_SECRET")?;
-        let proxy_encryption_key_b64 = require_non_empty(&lookup, "PROXY_ENCRYPTION_KEY_B64")?;
+        let bot_token = require_secret(&lookup, "TELEGRAM_BOT_TOKEN")?;
+        let webhook_secret = require_secret(&lookup, "TELEGRAM_WEBHOOK_SECRET")?;
+        let proxy_encryption_key_b64 = require_secret(&lookup, "PROXY_ENCRYPTION_KEY_B64")?;
 
         ProxyCipher::from_base64_key(&proxy_encryption_key_b64).map_err(|_| {
             RuntimeError::Config(
@@ -66,7 +72,17 @@ impl RuntimeConfig {
             )
         })?;
 
-        let bot_username = normalize_bot_username(lookup("BOT_USERNAME").as_deref());
+        let bot_username = optional_trimmed(&lookup, "BOT_USERNAME")
+            .map(|name| name.trim_start_matches('@').trim().to_owned())
+            .filter(|name| !name.is_empty());
+        if let Some(name) = &bot_username
+            && !crate::telegram_setup::is_valid_bot_username(name)
+        {
+            return Err(RuntimeError::Config(
+                "invalid BOT_USERNAME: expected 1..=64 ASCII letters, digits, or underscores"
+                    .to_owned(),
+            ));
+        }
 
         let cron_batch_limit = match optional_trimmed(&lookup, "CRON_BATCH_LIMIT") {
             Some(raw) => raw
@@ -82,13 +98,14 @@ impl RuntimeConfig {
 
         let billing_hour_sgt = match optional_trimmed(&lookup, "BILLING_HOUR_SGT") {
             Some(raw) => raw
-                .parse::<usize>()
-                .map_err(|_| {
-                    RuntimeError::Config(
-                        "invalid BILLING_HOUR_SGT: expected non-negative integer".to_owned(),
-                    )
-                })?
-                .min(usize::from(MAX_BILLING_HOUR_SGT)) as u8,
+                .parse::<u8>()
+                .ok()
+                .filter(|&hour| hour <= MAX_BILLING_HOUR_SGT)
+                .ok_or_else(|| {
+                    RuntimeError::Config(format!(
+                        "invalid BILLING_HOUR_SGT: expected 0 to {MAX_BILLING_HOUR_SGT}"
+                    ))
+                })?,
             None => DEFAULT_BILLING_HOUR_SGT,
         };
 
@@ -96,6 +113,8 @@ impl RuntimeConfig {
             .unwrap_or_else(|| DEFAULT_DB_PATH.to_owned());
         let bind_addr = optional_trimmed(&lookup, "CENVY_BIND_ADDR")
             .unwrap_or_else(|| DEFAULT_BIND_ADDR.to_owned());
+        let telegram_api_url = telegram_api_url(&lookup);
+        validate_telegram_api_url(&telegram_api_url)?;
 
         Ok(Self {
             bot_token,
@@ -106,16 +125,12 @@ impl RuntimeConfig {
             billing_hour_sgt,
             db_path,
             bind_addr,
+            telegram_api_url,
         })
-    }
-
-    /// Loads and validates runtime configuration from the process environment.
-    pub fn from_env() -> Result<Self, RuntimeError> {
-        Self::from_lookup(|key| std::env::var(key).ok())
     }
 }
 
-/// Freshly generated cryptographic secrets suitable for `.env` or Worker secret setup.
+/// Freshly generated cryptographic secrets for `.env`.
 #[derive(Clone)]
 pub struct GeneratedSecrets {
     pub proxy_encryption_key_b64: String,
@@ -154,19 +169,74 @@ pub fn generate_random_secrets() -> Result<GeneratedSecrets, RuntimeError> {
     })
 }
 
-pub(crate) fn normalize_bot_username(raw: Option<&str>) -> String {
-    match raw.map(|s| s.trim().trim_start_matches('@').trim()) {
-        Some(name) if !name.is_empty() => name.to_owned(),
-        _ => DEFAULT_BOT_USERNAME.to_owned(),
-    }
+/// Returns where the Bot API is, which is Telegram itself unless someone runs their own server.
+pub fn telegram_api_url(lookup: impl Fn(&str) -> Option<String>) -> String {
+    optional_trimmed(&lookup, "TELEGRAM_API_URL")
+        .unwrap_or_else(|| DEFAULT_TELEGRAM_API_URL.to_owned())
 }
 
-fn require_non_empty<F>(lookup: &F, key: &str) -> Result<String, RuntimeError>
+pub fn validate_telegram_api_url(url: &str) -> Result<(), RuntimeError> {
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#'))
+    {
+        return Err(RuntimeError::Config(
+            "invalid TELEGRAM_API_URL: must not contain whitespace, control chars, '?' or '#'"
+                .to_owned(),
+        ));
+    }
+    let (is_http, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        (false, rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        (true, rest)
+    } else {
+        return Err(RuntimeError::Config(
+            "invalid TELEGRAM_API_URL: must start with https:// (or http:// for localhost only)"
+                .to_owned(),
+        ));
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(RuntimeError::Config(
+            "invalid TELEGRAM_API_URL: expected a host without userinfo".to_owned(),
+        ));
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = bracketed.split_once(']') else {
+            return Err(RuntimeError::Config(
+                "invalid TELEGRAM_API_URL: malformed IPv6 host".to_owned(),
+            ));
+        };
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return Err(RuntimeError::Config(
+                "invalid TELEGRAM_API_URL: malformed host port".to_owned(),
+            ));
+        }
+        ipv6
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err(RuntimeError::Config(
+            "invalid TELEGRAM_API_URL: missing host".to_owned(),
+        ));
+    }
+    if is_http && !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return Err(RuntimeError::Config(
+            "invalid TELEGRAM_API_URL: plaintext http:// is only allowed for loopback hosts (127.0.0.1, localhost, [::1])".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Returns a secret that has to be set, and refuses one still left as in `.env.example`.
+pub fn require_secret<F>(lookup: &F, key: &str) -> Result<String, RuntimeError>
 where
     F: Fn(&str) -> Option<String>,
 {
     optional_trimmed(lookup, key)
-        .ok_or_else(|| RuntimeError::Config(format!("missing or empty required env var {key}")))
+        .filter(|value| !value.starts_with(PLACEHOLDER_PREFIX))
+        .ok_or_else(|| RuntimeError::Config(format!("{key} is not set")))
 }
 
 fn optional_trimmed<F>(lookup: &F, key: &str) -> Option<String>

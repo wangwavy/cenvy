@@ -31,13 +31,10 @@ impl IdGenerator for SystemIdGenerator {
 fn fallback_entropy_bytes(counter: &AtomicU64) -> [u8; 12] {
     let seq = counter.fetch_add(1, Ordering::Relaxed);
     let ptr_entropy = std::ptr::from_ref(counter) as usize as u64;
-    #[cfg(not(target_arch = "wasm32"))]
     let time_nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    #[cfg(target_arch = "wasm32")]
-    let time_nanos = 0_u128;
 
     let time_lo = time_nanos as u64;
     let time_hi = (time_nanos >> 64) as u64;

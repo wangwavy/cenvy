@@ -1,13 +1,11 @@
-#![cfg(feature = "sqlite")]
-
 use ledger_core::{
     Cadence, CivilDate, ClaimStatus, LedgerEntry, LedgerEntryKind, MemberStatus, PaymentClaim,
     PlanStatus, RoundingMode,
 };
 use paynow_qr::{PayNowProxy, ProxyKind};
 use storage::{
-    CenvyRepository, CreatePlanInput, PlanPatch, ProxyCipher, RecordCycleInput, SqlExecutor,
-    SqlValue, SqliteExecutor, StorageError, run_migrations,
+    CenvyRepository, CreatePlanInput, OutboxOutcome, PlanPatch, ProxyCipher, RecordCycleInput,
+    RecordCycleOutcome, SqlExecutor, SqlValue, SqliteExecutor, StorageError, run_migrations,
 };
 
 fn test_cipher() -> ProxyCipher {
@@ -43,6 +41,34 @@ fn sample_plan_input(id: &str, chat_id: &str, next_bill_date: CivilDate) -> Crea
         next_bill_date,
         now_iso: "2026-01-01T00:00:00Z".to_owned(),
     }
+}
+
+/// Saves a bill after making the plan match it, and returns whether it was new.
+async fn record_cycle(
+    repo: &CenvyRepository<SqliteExecutor>,
+    input: &RecordCycleInput,
+) -> Result<bool, StorageError> {
+    repo.executor()
+        .execute(
+            "UPDATE plans SET total_cents = ?, next_bill_date = ?, cycle_count = ? WHERE id = ?
+             AND NOT EXISTS (SELECT 1 FROM billing_cycles WHERE plan_id = plans.id AND cycle_key = ?)",
+            &[
+                SqlValue::Int(i64::try_from(input.total_cents).expect("total")),
+                SqlValue::Text(input.due_date.to_string()),
+                SqlValue::Int(i64::try_from(input.cycle_index).expect("index")),
+                SqlValue::Text(input.plan_id.clone()),
+                SqlValue::Text(input.cycle_key.clone()),
+            ],
+        )
+        .await?;
+    let snapshot = repo.billing_snapshot(&input.plan_id).await?;
+    let input = RecordCycleInput {
+        snapshot: snapshot.expect("plan"),
+        ..input.clone()
+    };
+    let outcome = repo.record_cycle_with_messages(&input, &[]).await?;
+    assert_ne!(outcome, RecordCycleOutcome::Changed);
+    Ok(outcome == RecordCycleOutcome::Recorded)
 }
 
 #[tokio::test]
@@ -299,7 +325,7 @@ async fn plan_members_upsert_and_snooze_preserve_state() {
 }
 
 #[tokio::test]
-async fn record_cycle_with_debits_is_idempotent_and_atomic() {
+async fn record_cycle_is_idempotent_and_atomic() {
     let repo = setup_repo().await;
     let first_due = CivilDate::new(2026, 2, 15).expect("due");
     let next_due = CivilDate::new(2026, 3, 15).expect("next due");
@@ -307,6 +333,8 @@ async fn record_cycle_with_debits_is_idempotent_and_atomic() {
     repo.create_plan(&plan_input).await.expect("create plan");
 
     let make_input = |cycle_id: &str, d1: &str, d2: &str| RecordCycleInput {
+        snapshot: String::new(),
+        charged_ahead_ids: Vec::new(),
         cycle_id: cycle_id.to_owned(),
         plan_id: "plan_cycle".to_owned(),
         cycle_key: "2026-02".to_owned(),
@@ -341,15 +369,22 @@ async fn record_cycle_with_debits_is_idempotent_and_atomic() {
         now_iso: "2026-02-15T01:00:00Z".to_owned(),
     };
 
-    let created_first = repo
-        .record_cycle_with_debits(&make_input("cyc_1", "led_1", "led_2"))
+    let created_first = record_cycle(&repo, &make_input("cyc_1", "led_1", "led_2"))
         .await
         .expect("first cycle write");
     assert!(created_first);
 
-    repo.set_cycle_summary_message_id("cyc_1", 987_654)
-        .await
-        .expect("set summary message id");
+    repo.apply_outbox_outcomes_and_disable_dms(
+        &[OutboxOutcome::BillingCardPosted {
+            plan_id: "plan_cycle".to_owned(),
+            cycle_key: "2026-02".to_owned(),
+            message_id: 987_654,
+        }],
+        &[],
+        "2026-02-15T01:00:00Z",
+    )
+    .await
+    .expect("set summary message id");
 
     let latest = repo
         .get_latest_cycle("plan_cycle")
@@ -363,13 +398,40 @@ async fn record_cycle_with_debits_is_idempotent_and_atomic() {
     assert_eq!(latest.cycle_index, 0);
     assert_eq!(latest.summary_message_id, Some(987_654));
 
-    // Duplicate cron tick with same (plan_id, cycle_key) but distinct IDs must return Ok(false)
-    // and write zero duplicate debits or extra cycle_count increments.
-    let created_second = repo
-        .record_cycle_with_debits(&make_input("cyc_dup", "led_dup_1", "led_dup_2"))
+    // A second tick with the same bill writes nothing, because the plan has moved on.
+    let again = make_input("cyc_dup", "led_dup_1", "led_dup_2");
+    let outcome = repo
+        .record_cycle_with_messages(&again, &[])
         .await
-        .expect("duplicate cycle write should be idempotent");
-    assert!(!created_second);
+        .expect("second write");
+    assert_eq!(outcome, RecordCycleOutcome::Changed);
+
+    // Nor does it if the plan is moved back to the billed month by hand.
+    let set_date = |date: CivilDate| PlanPatch {
+        next_bill_date: Some(date),
+        ..PlanPatch::default()
+    };
+    let now = "2026-02-15T02:00:00Z";
+    repo.update_plan("plan_cycle", &set_date(first_due), now)
+        .await
+        .expect("move back");
+    let again = RecordCycleInput {
+        cycle_index: 1,
+        snapshot: repo
+            .billing_snapshot("plan_cycle")
+            .await
+            .expect("snapshot")
+            .expect("plan"),
+        ..again
+    };
+    let outcome = repo
+        .record_cycle_with_messages(&again, &[])
+        .await
+        .expect("third write");
+    assert_eq!(outcome, RecordCycleOutcome::AlreadyBilled);
+    repo.update_plan("plan_cycle", &set_date(next_due), now)
+        .await
+        .expect("move on");
 
     let entries = repo
         .list_ledger_entries("plan_cycle")
@@ -766,7 +828,7 @@ async fn list_due_active_plans_and_chat_listings_filter_by_status_and_date() {
         .await
         .expect("list_due_active_plans")
         .into_iter()
-        .map(|r| r.plan.id)
+        .map(|r| r.expect("plan").plan.id)
         .collect();
     assert_eq!(
         due_ids,
@@ -774,41 +836,6 @@ async fn list_due_active_plans_and_chat_listings_filter_by_status_and_date() {
             "p_active_past".to_owned(),
             "p_active_today".to_owned(),
             "p_other_chat".to_owned(),
-        ]
-    );
-
-    let active_all_ids: Vec<String> = repo
-        .list_active_plans_all()
-        .await
-        .expect("list_active_plans_all")
-        .into_iter()
-        .map(|r| r.plan.id)
-        .collect();
-    assert_eq!(
-        active_all_ids,
-        vec![
-            "p_active_past".to_owned(),
-            "p_active_today".to_owned(),
-            "p_other_chat".to_owned(),
-            "p_active_future".to_owned(),
-        ]
-    );
-
-    let non_archived_all_ids: Vec<String> = repo
-        .list_non_archived_plans_all()
-        .await
-        .expect("list_non_archived_plans_all")
-        .into_iter()
-        .map(|r| r.plan.id)
-        .collect();
-    assert_eq!(
-        non_archived_all_ids,
-        vec![
-            "p_active_past".to_owned(),
-            "p_paused_due".to_owned(),
-            "p_active_today".to_owned(),
-            "p_other_chat".to_owned(),
-            "p_active_future".to_owned(),
         ]
     );
 
@@ -873,7 +900,7 @@ async fn get_users_by_ids_handles_empty_duplicates_missing_and_chunking() {
 }
 
 #[tokio::test]
-async fn set_member_snooze_if_active_only_updates_active_members() {
+async fn set_member_snooze_skips_removed_and_unknown_members() {
     let repo = setup_repo().await;
     let plan_input = sample_plan_input(
         "plan_snz",
@@ -909,25 +936,24 @@ async fn set_member_snooze_if_active_only_updates_active_members() {
 
     let snooze = CivilDate::new(2026, 2, 10).expect("snooze date");
     assert!(
-        repo.set_member_snooze_if_active("plan_snz", "active_u", snooze, "2026-01-02T00:00:00Z")
+        repo.set_member_snooze("plan_snz", "active_u", snooze, "2026-01-02T00:00:00Z")
             .await
             .expect("snooze active_u")
     );
     assert!(
-        !repo
-            .set_member_snooze_if_active("plan_snz", "paused_u", snooze, "2026-01-02T00:00:00Z")
+        repo.set_member_snooze("plan_snz", "paused_u", snooze, "2026-01-02T00:00:00Z")
             .await
             .expect("snooze paused_u")
     );
     assert!(
         !repo
-            .set_member_snooze_if_active("plan_snz", "removed_u", snooze, "2026-01-02T00:00:00Z")
+            .set_member_snooze("plan_snz", "removed_u", snooze, "2026-01-02T00:00:00Z")
             .await
             .expect("snooze removed_u")
     );
     assert!(
         !repo
-            .set_member_snooze_if_active("plan_snz", "ghost_u", snooze, "2026-01-02T00:00:00Z")
+            .set_member_snooze("plan_snz", "ghost_u", snooze, "2026-01-02T00:00:00Z")
             .await
             .expect("snooze ghost_u")
     );
@@ -944,7 +970,7 @@ async fn set_member_snooze_if_active_only_updates_active_members() {
             .snoozed_until_sgt
     };
     assert_eq!(find("active_u"), Some(snooze));
-    assert_eq!(find("paused_u"), None);
+    assert_eq!(find("paused_u"), Some(snooze));
     assert_eq!(find("removed_u"), None);
 }
 
@@ -973,8 +999,10 @@ async fn repository_invariant_guards_reject_invalid_transitions_missing_plans_an
         StorageError::InvalidData("claim transition target cannot be pending".into())
     );
 
-    // record_cycle_with_debits rejects nonexistent plan without inserting orphaned rows.
+    // record_cycle_with_messages refuses a nonexistent plan without inserting orphaned rows.
     let missing_cycle = RecordCycleInput {
+        snapshot: String::new(),
+        charged_ahead_ids: Vec::new(),
         cycle_id: "cyc_missing".to_owned(),
         plan_id: "no_such_plan".to_owned(),
         cycle_key: "2026-02".to_owned(),
@@ -995,14 +1023,11 @@ async fn repository_invariant_guards_reject_invalid_transitions_missing_plans_an
         }],
         now_iso: "2026-02-15T00:00:00Z".to_owned(),
     };
-    let cycle_err = repo
-        .record_cycle_with_debits(&missing_cycle)
+    let outcome = repo
+        .record_cycle_with_messages(&missing_cycle, &[])
         .await
-        .expect_err("missing plan must fail");
-    assert_eq!(
-        cycle_err,
-        StorageError::InvalidData("plan not found".into())
-    );
+        .expect("record");
+    assert_eq!(outcome, RecordCycleOutcome::Changed);
     assert_eq!(
         repo.get_latest_cycle("no_such_plan")
             .await
@@ -1244,17 +1269,22 @@ async fn list_reminder_candidate_plans_and_cycles_filters_and_returns_latest_cyc
     repo.create_plan(&sample_plan_input("p_archived", "chat_1", today))
         .await
         .expect("p_archived");
-    repo.record_cycle_with_debits(&RecordCycleInput {
-        cycle_id: "cyc_arch".to_owned(),
-        plan_id: "p_archived".to_owned(),
-        cycle_key: "2026-03".to_owned(),
-        due_date: today,
-        total_cents: 1000,
-        cycle_index: 0,
-        next_bill_date: next_month,
-        debits: vec![make_debit("led_arch", "p_archived", "cyc_arch", "u1", 1000)],
-        now_iso: "2026-03-15T00:00:00Z".to_owned(),
-    })
+    record_cycle(
+        &repo,
+        &RecordCycleInput {
+            snapshot: String::new(),
+            charged_ahead_ids: Vec::new(),
+            cycle_id: "cyc_arch".to_owned(),
+            plan_id: "p_archived".to_owned(),
+            cycle_key: "2026-03".to_owned(),
+            due_date: today,
+            total_cents: 1000,
+            cycle_index: 0,
+            next_bill_date: next_month,
+            debits: vec![make_debit("led_arch", "p_archived", "cyc_arch", "u1", 1000)],
+            now_iso: "2026-03-15T00:00:00Z".to_owned(),
+        },
+    )
     .await
     .expect("cycle archived");
     repo.update_plan(
@@ -1272,23 +1302,28 @@ async fn list_reminder_candidate_plans_and_cycles_filters_and_returns_latest_cyc
     let mut empty_rem = sample_plan_input("p_empty_rem", "chat_1", today);
     empty_rem.reminder_days = vec![];
     repo.create_plan(&empty_rem).await.expect("p_empty_rem");
-    repo.record_cycle_with_debits(&RecordCycleInput {
-        cycle_id: "cyc_empty_rem".to_owned(),
-        plan_id: "p_empty_rem".to_owned(),
-        cycle_key: "2026-03".to_owned(),
-        due_date: today,
-        total_cents: 1000,
-        cycle_index: 0,
-        next_bill_date: next_month,
-        debits: vec![make_debit(
-            "led_empty_rem",
-            "p_empty_rem",
-            "cyc_empty_rem",
-            "u1",
-            1000,
-        )],
-        now_iso: "2026-03-15T00:00:00Z".to_owned(),
-    })
+    record_cycle(
+        &repo,
+        &RecordCycleInput {
+            snapshot: String::new(),
+            charged_ahead_ids: Vec::new(),
+            cycle_id: "cyc_empty_rem".to_owned(),
+            plan_id: "p_empty_rem".to_owned(),
+            cycle_key: "2026-03".to_owned(),
+            due_date: today,
+            total_cents: 1000,
+            cycle_index: 0,
+            next_bill_date: next_month,
+            debits: vec![make_debit(
+                "led_empty_rem",
+                "p_empty_rem",
+                "cyc_empty_rem",
+                "u1",
+                1000,
+            )],
+            now_iso: "2026-03-15T00:00:00Z".to_owned(),
+        },
+    )
     .await
     .expect("cycle empty_rem");
 
@@ -1296,23 +1331,28 @@ async fn list_reminder_candidate_plans_and_cycles_filters_and_returns_latest_cyc
     repo.create_plan(&sample_plan_input("p_future", "chat_1", future_due))
         .await
         .expect("p_future");
-    repo.record_cycle_with_debits(&RecordCycleInput {
-        cycle_id: "cyc_future".to_owned(),
-        plan_id: "p_future".to_owned(),
-        cycle_key: "2026-03".to_owned(),
-        due_date: future_due,
-        total_cents: 1000,
-        cycle_index: 0,
-        next_bill_date: next_month,
-        debits: vec![make_debit(
-            "led_future",
-            "p_future",
-            "cyc_future",
-            "u1",
-            1000,
-        )],
-        now_iso: "2026-03-15T00:00:00Z".to_owned(),
-    })
+    record_cycle(
+        &repo,
+        &RecordCycleInput {
+            snapshot: String::new(),
+            charged_ahead_ids: Vec::new(),
+            cycle_id: "cyc_future".to_owned(),
+            plan_id: "p_future".to_owned(),
+            cycle_key: "2026-03".to_owned(),
+            due_date: future_due,
+            total_cents: 1000,
+            cycle_index: 0,
+            next_bill_date: next_month,
+            debits: vec![make_debit(
+                "led_future",
+                "p_future",
+                "cyc_future",
+                "u1",
+                1000,
+            )],
+            now_iso: "2026-03-15T00:00:00Z".to_owned(),
+        },
+    )
     .await
     .expect("cycle future");
 
@@ -1320,20 +1360,25 @@ async fn list_reminder_candidate_plans_and_cycles_filters_and_returns_latest_cyc
     repo.create_plan(&sample_plan_input("p_settled", "chat_1", today))
         .await
         .expect("p_settled");
-    repo.record_cycle_with_debits(&RecordCycleInput {
-        cycle_id: "cyc_settled".to_owned(),
-        plan_id: "p_settled".to_owned(),
-        cycle_key: "2026-03".to_owned(),
-        due_date: today,
-        total_cents: 2000,
-        cycle_index: 0,
-        next_bill_date: next_month,
-        debits: vec![
-            make_debit("led_s1", "p_settled", "cyc_settled", "u1", 1000),
-            make_debit("led_s2", "p_settled", "cyc_settled", "u2", 1000),
-        ],
-        now_iso: "2026-03-15T00:00:00Z".to_owned(),
-    })
+    record_cycle(
+        &repo,
+        &RecordCycleInput {
+            snapshot: String::new(),
+            charged_ahead_ids: Vec::new(),
+            cycle_id: "cyc_settled".to_owned(),
+            plan_id: "p_settled".to_owned(),
+            cycle_key: "2026-03".to_owned(),
+            due_date: today,
+            total_cents: 2000,
+            cycle_index: 0,
+            next_bill_date: next_month,
+            debits: vec![
+                make_debit("led_s1", "p_settled", "cyc_settled", "u1", 1000),
+                make_debit("led_s2", "p_settled", "cyc_settled", "u2", 1000),
+            ],
+            now_iso: "2026-03-15T00:00:00Z".to_owned(),
+        },
+    )
     .await
     .expect("cycle settled");
     repo.append_ledger_entry(&LedgerEntry {
@@ -1367,42 +1412,52 @@ async fn list_reminder_candidate_plans_and_cycles_filters_and_returns_latest_cyc
     let mut p_active = sample_plan_input("p_active_unpaid", "chat_1", past_due);
     p_active.now_iso = "2026-01-01T00:00:01Z".to_owned();
     repo.create_plan(&p_active).await.expect("p_active_unpaid");
-    repo.record_cycle_with_debits(&RecordCycleInput {
-        cycle_id: "cyc_act_0".to_owned(),
-        plan_id: "p_active_unpaid".to_owned(),
-        cycle_key: "2026-02".to_owned(),
-        due_date: past_due,
-        total_cents: 2000,
-        cycle_index: 0,
-        next_bill_date: today,
-        debits: vec![make_debit(
-            "led_act_0",
-            "p_active_unpaid",
-            "cyc_act_0",
-            "u1",
-            1000,
-        )],
-        now_iso: "2026-02-15T00:00:00Z".to_owned(),
-    })
+    record_cycle(
+        &repo,
+        &RecordCycleInput {
+            snapshot: String::new(),
+            charged_ahead_ids: Vec::new(),
+            cycle_id: "cyc_act_0".to_owned(),
+            plan_id: "p_active_unpaid".to_owned(),
+            cycle_key: "2026-02".to_owned(),
+            due_date: past_due,
+            total_cents: 2000,
+            cycle_index: 0,
+            next_bill_date: today,
+            debits: vec![make_debit(
+                "led_act_0",
+                "p_active_unpaid",
+                "cyc_act_0",
+                "u1",
+                1000,
+            )],
+            now_iso: "2026-02-15T00:00:00Z".to_owned(),
+        },
+    )
     .await
     .expect("cycle act 0");
-    repo.record_cycle_with_debits(&RecordCycleInput {
-        cycle_id: "cyc_act_1".to_owned(),
-        plan_id: "p_active_unpaid".to_owned(),
-        cycle_key: "2026-03".to_owned(),
-        due_date: today,
-        total_cents: 2000,
-        cycle_index: 1,
-        next_bill_date: next_month,
-        debits: vec![make_debit(
-            "led_act_1",
-            "p_active_unpaid",
-            "cyc_act_1",
-            "u2",
-            1000,
-        )],
-        now_iso: "2026-03-15T00:00:00Z".to_owned(),
-    })
+    record_cycle(
+        &repo,
+        &RecordCycleInput {
+            snapshot: String::new(),
+            charged_ahead_ids: Vec::new(),
+            cycle_id: "cyc_act_1".to_owned(),
+            plan_id: "p_active_unpaid".to_owned(),
+            cycle_key: "2026-03".to_owned(),
+            due_date: today,
+            total_cents: 2000,
+            cycle_index: 1,
+            next_bill_date: next_month,
+            debits: vec![make_debit(
+                "led_act_1",
+                "p_active_unpaid",
+                "cyc_act_1",
+                "u2",
+                1000,
+            )],
+            now_iso: "2026-03-15T00:00:00Z".to_owned(),
+        },
+    )
     .await
     .expect("cycle act 1");
     // Settle u1 fully; u2 remains unpaid.
@@ -1424,23 +1479,28 @@ async fn list_reminder_candidate_plans_and_cycles_filters_and_returns_latest_cyc
     let mut p_paused = sample_plan_input("p_paused_unpaid", "chat_2", past_due);
     p_paused.now_iso = "2026-01-01T00:00:02Z".to_owned();
     repo.create_plan(&p_paused).await.expect("p_paused_unpaid");
-    repo.record_cycle_with_debits(&RecordCycleInput {
-        cycle_id: "cyc_paused_0".to_owned(),
-        plan_id: "p_paused_unpaid".to_owned(),
-        cycle_key: "2026-02".to_owned(),
-        due_date: past_due,
-        total_cents: 1200,
-        cycle_index: 0,
-        next_bill_date: today,
-        debits: vec![make_debit(
-            "led_paused_0",
-            "p_paused_unpaid",
-            "cyc_paused_0",
-            "u3",
-            600,
-        )],
-        now_iso: "2026-02-15T00:00:00Z".to_owned(),
-    })
+    record_cycle(
+        &repo,
+        &RecordCycleInput {
+            snapshot: String::new(),
+            charged_ahead_ids: Vec::new(),
+            cycle_id: "cyc_paused_0".to_owned(),
+            plan_id: "p_paused_unpaid".to_owned(),
+            cycle_key: "2026-02".to_owned(),
+            due_date: past_due,
+            total_cents: 1200,
+            cycle_index: 0,
+            next_bill_date: today,
+            debits: vec![make_debit(
+                "led_paused_0",
+                "p_paused_unpaid",
+                "cyc_paused_0",
+                "u3",
+                600,
+            )],
+            now_iso: "2026-02-15T00:00:00Z".to_owned(),
+        },
+    )
     .await
     .expect("cycle paused");
     repo.update_plan(
@@ -1457,7 +1517,10 @@ async fn list_reminder_candidate_plans_and_cycles_filters_and_returns_latest_cyc
     let candidates = repo
         .list_reminder_candidate_plans_and_cycles(today)
         .await
-        .expect("list_reminder_candidate_plans_and_cycles");
+        .expect("list_reminder_candidate_plans_and_cycles")
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("readable plans");
 
     assert_eq!(candidates.len(), 2);
     assert_eq!(candidates[0].0.plan.id, "p_active_unpaid");
@@ -1767,42 +1830,47 @@ async fn list_recent_ledger_entries_and_billed_member_ids_for_cycle_return_expec
         created_at: created_at.to_owned(),
     };
 
-    repo.record_cycle_with_debits(&RecordCycleInput {
-        cycle_id: "cyc_h1".to_owned(),
-        plan_id: "pln_hist".to_owned(),
-        cycle_key: "2026-04".to_owned(),
-        due_date: due,
-        total_cents: 2400,
-        cycle_index: 0,
-        next_bill_date: next_due,
-        debits: vec![
-            mk_entry(
-                "led_1",
-                Some("cyc_h1"),
-                "u_charlie",
-                LedgerEntryKind::Debit,
-                800,
-                "2026-04-15T00:00:00Z",
-            ),
-            mk_entry(
-                "led_2",
-                Some("cyc_h1"),
-                "u_alice",
-                LedgerEntryKind::Debit,
-                800,
-                "2026-04-15T00:00:00Z",
-            ),
-            mk_entry(
-                "led_3",
-                Some("cyc_h1"),
-                "u_charlie",
-                LedgerEntryKind::Debit,
-                800,
-                "2026-04-15T00:00:00Z",
-            ),
-        ],
-        now_iso: "2026-04-15T00:00:00Z".to_owned(),
-    })
+    record_cycle(
+        &repo,
+        &RecordCycleInput {
+            snapshot: String::new(),
+            charged_ahead_ids: Vec::new(),
+            cycle_id: "cyc_h1".to_owned(),
+            plan_id: "pln_hist".to_owned(),
+            cycle_key: "2026-04".to_owned(),
+            due_date: due,
+            total_cents: 2400,
+            cycle_index: 0,
+            next_bill_date: next_due,
+            debits: vec![
+                mk_entry(
+                    "led_1",
+                    Some("cyc_h1"),
+                    "u_charlie",
+                    LedgerEntryKind::Debit,
+                    800,
+                    "2026-04-15T00:00:00Z",
+                ),
+                mk_entry(
+                    "led_2",
+                    Some("cyc_h1"),
+                    "u_alice",
+                    LedgerEntryKind::Debit,
+                    800,
+                    "2026-04-15T00:00:00Z",
+                ),
+                mk_entry(
+                    "led_3",
+                    Some("cyc_h1"),
+                    "u_charlie",
+                    LedgerEntryKind::Debit,
+                    800,
+                    "2026-04-15T00:00:00Z",
+                ),
+            ],
+            now_iso: "2026-04-15T00:00:00Z".to_owned(),
+        },
+    )
     .await
     .expect("record cycle");
 
@@ -1827,31 +1895,6 @@ async fn list_recent_ledger_entries_and_billed_member_ids_for_cycle_return_expec
     ))
     .await
     .expect("append other cycle debit");
-
-    let recent_2 = repo
-        .list_recent_ledger_entries("pln_hist", 2)
-        .await
-        .expect("list recent 2");
-    assert_eq!(
-        recent_2.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
-        vec!["led_5", "led_4"]
-    );
-
-    let recent_all = repo
-        .list_recent_ledger_entries("pln_hist", 10)
-        .await
-        .expect("list recent 10");
-    assert_eq!(
-        recent_all.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
-        vec!["led_5", "led_4", "led_3", "led_2", "led_1"]
-    );
-
-    assert!(
-        repo.list_recent_ledger_entries("pln_hist", 0)
-            .await
-            .expect("limit 0")
-            .is_empty()
-    );
 
     let billed = repo
         .list_billed_member_ids_for_cycle("cyc_h1")
@@ -2342,4 +2385,111 @@ async fn record_activity_enforces_100_row_rolling_cutoff_per_plan_without_affect
     assert_eq!(plan_b_rows.len(), 3);
     assert_eq!(plan_b_rows[0].id, "act-b-3");
     assert_eq!(plan_b_rows[2].id, "act-b-1");
+}
+
+#[tokio::test]
+async fn idempotency_keys_are_claimed_once_until_they_expire_or_are_released() {
+    let repo = setup_repo().await;
+    let (t0, t5, t10) = (
+        "2026-01-01T00:00:00Z",
+        "2026-01-01T00:05:00Z",
+        "2026-01-01T00:10:00Z",
+    );
+
+    assert!(
+        repo.claim_idempotency_key("k", t10, t0)
+            .await
+            .expect("claim")
+    );
+    assert!(
+        !repo
+            .claim_idempotency_key("k", t10, t5)
+            .await
+            .expect("claim")
+    );
+
+    let later = "2026-01-01T00:20:00Z";
+    assert!(
+        repo.claim_idempotency_key("k", later, t10)
+            .await
+            .expect("claim")
+    );
+    repo.release_idempotency_key("k").await.expect("release");
+    assert!(
+        repo.claim_idempotency_key("k", later, t10)
+            .await
+            .expect("claim")
+    );
+
+    repo.purge_expired(t10, t10).await.expect("purge");
+    assert!(
+        !repo
+            .claim_idempotency_key("k", later, t10)
+            .await
+            .expect("claim"),
+        "a live key survives the purge"
+    );
+    repo.purge_expired(later, later).await.expect("purge");
+    let left = repo
+        .executor()
+        .query_all("SELECT key FROM idempotency_keys", &[])
+        .await
+        .expect("keys");
+    assert!(left.is_empty());
+}
+
+/// A bill is worked out from what was read a moment earlier. If that has changed, it is not saved.
+#[tokio::test]
+async fn a_bill_based_on_old_numbers_is_not_saved() {
+    let due = CivilDate::new(2026, 2, 15).expect("due");
+    for change in [
+        "UPDATE plans SET status = 'archived'",
+        "UPDATE plans SET status = 'paused'",
+        "UPDATE plans SET total_cents = 9999",
+        "UPDATE plans SET next_bill_date = '2026-02-20'",
+        "UPDATE plans SET cadence = 'yearly'",
+        "UPDATE plans SET split_seats = 4",
+        "UPDATE plans SET host_participates = 1 - host_participates",
+        "UPDATE plans SET chat_id = 'elsewhere'",
+        "UPDATE plan_members SET status = 'removed'",
+        "UPDATE plan_members SET status = 'paused'",
+        "INSERT INTO plan_members (plan_id, user_id, joined_at, updated_at) VALUES ('p', 'u2', '', '')",
+        "INSERT INTO ledger_entries (id, plan_id, member_user_id, kind, amount_cents, note, actor_user_id, created_at)
+         VALUES ('by-hand', 'p', 'u1', 'debit', 1299, '2026-02', 'host_1', '2026-02-15T00:59:59Z')",
+    ] {
+        let repo = setup_repo().await;
+        repo.create_plan(&sample_plan_input("p", "chat", due))
+            .await
+            .expect("plan");
+        repo.upsert_plan_member("p", "u1", MemberStatus::Active, "2026-01-01T00:00:00Z")
+            .await
+            .expect("member");
+        let snapshot = || async { repo.billing_snapshot("p").await.expect("read").expect("plan") };
+        let mut bill = RecordCycleInput {
+            cycle_id: "cyc".to_owned(),
+            plan_id: "p".to_owned(),
+            cycle_key: "2026-02".to_owned(),
+            due_date: due,
+            total_cents: 2_598,
+            cycle_index: 0,
+            next_bill_date: CivilDate::new(2026, 3, 15).expect("next"),
+            debits: Vec::new(),
+            snapshot: snapshot().await,
+            charged_ahead_ids: Vec::new(),
+            now_iso: "2026-02-15T01:00:00Z".to_owned(),
+        };
+        repo.executor().execute(change, &[]).await.expect("change");
+        let outcome = repo.record_cycle_with_messages(&bill, &[]).await;
+        assert_eq!(outcome, Ok(RecordCycleOutcome::Changed), "{change}");
+
+        bill.snapshot = snapshot().await;
+        bill.charged_ahead_ids = vec!["by-hand".to_owned()];
+        let outcome = repo.record_cycle_with_messages(&bill, &[]).await;
+        let is_active = !change.contains("SET status = 'archived'") && !change.contains("plans SET status = 'paused'");
+        assert_eq!(outcome == Ok(RecordCycleOutcome::Recorded), is_active, "{change}");
+        if change.contains("by-hand") {
+            let entries = repo.list_ledger_entries("p").await.expect("ledger");
+            assert_eq!(entries[0].cycle_id.as_deref(), Some("cyc"));
+        }
+    }
 }

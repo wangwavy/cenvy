@@ -30,6 +30,9 @@ impl fmt::Debug for PayNowProxy {
 
 impl PayNowProxy {
     /// Parses and normalizes a Singapore mobile number or ACRA UEN.
+    ///
+    /// In a mobile number, spaces of any kind, dashes, dots, brackets, and the invisible marks that
+    /// come with a number copied from a contact card are ignored.
     pub fn parse(input: &str) -> Result<Self, PayNowError> {
         if let Some(value) = parse_mobile(input) {
             return Ok(Self {
@@ -37,7 +40,7 @@ impl PayNowProxy {
                 value,
             });
         }
-        if let Some(value) = parse_uen(input) {
+        if let Some(value) = parse_uen(input.trim_matches(is_uen_trim)) {
             return Ok(Self {
                 kind: ProxyKind::Uen,
                 value,
@@ -75,51 +78,53 @@ impl PayNowProxy {
     }
 }
 
-fn parse_mobile(input: &str) -> Option<String> {
-    let mut buf = [0u8; 11];
-    let mut len = 0usize;
+fn is_uen_trim(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+        )
+}
 
-    for b in input.bytes() {
-        if b.is_ascii_whitespace() || b == b'-' {
+fn is_filler(c: char) -> bool {
+    is_uen_trim(c) || matches!(c, '-' | '.' | '(' | ')' | '\u{2010}'..='\u{2015}')
+}
+
+fn parse_mobile(input: &str) -> Option<String> {
+    let mut buf = [0u8; 12];
+    let mut len = 0usize;
+    for c in input.chars() {
+        if is_filler(c) {
             continue;
         }
-        if len == buf.len() {
+        if !c.is_ascii() || len == buf.len() {
             return None;
         }
-        buf[len] = b;
+        buf[len] = c as u8;
         len += 1;
     }
-
-    let stripped = &buf[..len];
-    let local = match len {
-        8 => stripped,
-        10 if stripped.starts_with(b"65") => &stripped[2..],
-        11 if stripped.starts_with(b"+65") => &stripped[3..],
+    let number = std::str::from_utf8(&buf[..len]).ok()?;
+    let local = match number.len() {
+        8 => number,
+        10 => number.strip_prefix("65")?,
+        11 => number.strip_prefix("+65")?,
+        12 => number.strip_prefix("0065")?,
         _ => return None,
     };
-
-    if local.len() != 8
-        || !matches!(local.first(), Some(b'8' | b'9'))
-        || !local.iter().all(u8::is_ascii_digit)
-    {
-        return None;
-    }
-
-    let mut normalized = String::with_capacity(11);
-    normalized.push_str("+65");
-    normalized.push_str(std::str::from_utf8(local).ok()?);
-    Some(normalized)
+    let is_mobile = local.len() == 8
+        && local.starts_with(['8', '9'])
+        && local.bytes().all(|b| b.is_ascii_digit());
+    is_mobile.then(|| format!("+65{local}"))
 }
 
 fn parse_uen(input: &str) -> Option<String> {
-    let trimmed = input.trim_matches(|c: char| c.is_ascii_whitespace());
-    let len = trimmed.len();
-    if !trimmed.is_ascii() || !(9..=13).contains(&len) {
+    let len = input.len();
+    if !input.is_ascii() || !(9..=13).contains(&len) {
         return None;
     }
 
     let mut buf = [0u8; 13];
-    for (dst, src) in buf.iter_mut().zip(trimmed.bytes()) {
+    for (dst, src) in buf.iter_mut().zip(input.bytes()) {
         *dst = src.to_ascii_uppercase();
     }
     let candidate = &buf[..len];

@@ -31,6 +31,34 @@ pub enum Cadence {
     Yearly,
 }
 
+impl Cadence {
+    /// Returns how many months one bill covers.
+    pub fn months(self) -> u32 {
+        match self {
+            Self::Monthly => 1,
+            Self::Quarterly => 3,
+            Self::Semiannual => 6,
+            Self::Yearly => 12,
+        }
+    }
+
+    /// Lists the months (`YYYY-MM`) that share one bill with the month of `bill_date`.
+    ///
+    /// A plan has one bill per period, so a share charged by hand for any month less than a period
+    /// away pays for that same bill, even if the bill date has moved since.
+    pub fn same_bill_keys(self, bill_date: CivilDate) -> Vec<String> {
+        const MIN_MONTH: u32 = MIN_YEAR as u32 * 12;
+        const MAX_MONTH: u32 = MAX_YEAR as u32 * 12 + 11;
+        let bill_month = u32::from(bill_date.year) * 12 + u32::from(bill_date.month) - 1;
+        let reach = self.months() - 1;
+        let start = bill_month.saturating_sub(reach).max(MIN_MONTH);
+        let end = bill_month.saturating_add(reach).min(MAX_MONTH);
+        (start..=end)
+            .map(|month| format!("{:04}-{:02}", month / 12, month % 12 + 1))
+            .collect()
+    }
+}
+
 /// Returns `true` if `year` is a Gregorian leap year.
 pub fn is_leap_year(year: u16) -> bool {
     (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
@@ -129,20 +157,12 @@ pub fn format_utc_rfc3339(unix_secs: i64) -> String {
     let hour = secs_in_day / SECS_PER_HOUR;
     let minute = (secs_in_day % SECS_PER_HOUR) / SECS_PER_MINUTE;
     let second = secs_in_day % SECS_PER_MINUTE;
+    let date = civil_from_days(days).expect("clamped timestamp always produces a valid CivilDate");
 
-    // Howard Hinnant's O(1) Gregorian civil_from_days relative to 1970-01-01.
-    let z = days + UNIX_TO_CIVIL_EPOCH_DAYS;
-    let era = z.div_euclid(DAYS_PER_ERA);
-    let doe = z.rem_euclid(DAYS_PER_ERA);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    let year = y + if month <= 2 { 1 } else { 0 };
-
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    format!(
+        "{:04}-{:02}-{:02}T{hour:02}:{minute:02}:{second:02}Z",
+        date.year, date.month, date.day
+    )
 }
 
 /// Converts a Unix timestamp (seconds) into an `Asia/Singapore` (UTC+8) `(CivilDate, hour)`.
@@ -158,6 +178,36 @@ pub fn sgt_date_and_hour_from_unix_secs(unix_secs: i64) -> Result<(CivilDate, u8
     Ok((date, hour))
 }
 
+/// Converts a stored UTC RFC-3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`) into its `Asia/Singapore` date.
+pub fn sgt_date_from_utc_rfc3339(timestamp: &str) -> Result<CivilDate, LedgerError> {
+    let (date, time) = timestamp.split_once('T').ok_or(LedgerError::InvalidDate)?;
+    let date = CivilDate::parse(date)?;
+    let time = time.strip_suffix('Z').ok_or(LedgerError::InvalidDate)?;
+    let (hms, frac) = match time.split_once('.') {
+        Some((hms, frac)) => (hms, Some(frac)),
+        None => (time, None),
+    };
+    if frac.is_some_and(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(LedgerError::InvalidDate);
+    }
+    let bytes = hms.as_bytes();
+    if bytes.len() != 8 || bytes[2] != b':' || bytes[5] != b':' {
+        return Err(LedgerError::InvalidDate);
+    }
+    let hour = parse_ascii_u16(&bytes[0..2])?;
+    let minute = parse_ascii_u16(&bytes[3..5])?;
+    let second = parse_ascii_u16(&bytes[6..8])?;
+    if hour >= 24 || minute >= 60 || second >= 60 {
+        return Err(LedgerError::InvalidDate);
+    }
+    // Singapore is 8 hours ahead all year, so its next day starts at 16:00 UTC.
+    if hour >= 16 {
+        date.add_days(1)
+    } else {
+        Ok(date)
+    }
+}
+
 /// Advances `current` by one `cadence` step, clamping to the month's length using `anchor_day`.
 pub fn advance_cycle_date(
     anchor_day: u8,
@@ -168,12 +218,7 @@ pub fn advance_cycle_date(
         return Err(LedgerError::InvalidAnchorDay);
     }
 
-    let months_to_add: u32 = match cadence {
-        Cadence::Monthly => 1,
-        Cadence::Quarterly => 3,
-        Cadence::Semiannual => 6,
-        Cadence::Yearly => 12,
-    };
+    let months_to_add = cadence.months();
 
     let zero_based_month = u32::from(current.month - 1);
     let total_months = u32::from(current.year)
@@ -199,12 +244,7 @@ pub fn rewind_cycle_date(
         return Err(LedgerError::InvalidAnchorDay);
     }
 
-    let months_to_sub: u32 = match cadence {
-        Cadence::Monthly => 1,
-        Cadence::Quarterly => 3,
-        Cadence::Semiannual => 6,
-        Cadence::Yearly => 12,
-    };
+    let months_to_sub = cadence.months();
 
     let zero_based_month = u32::from(current.month - 1);
     let current_total_months = u32::from(current.year)

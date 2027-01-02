@@ -6,9 +6,9 @@ pub enum LedgerError {
     InvalidDate,
     InvalidAnchorDay,
     InvalidAmount,
-    InvalidMember,
+
     InvalidParticipants,
-    DuplicatePendingClaim,
+
     ClaimNotPending,
     Unauthorized,
     ArithmeticOverflow,
@@ -20,9 +20,9 @@ impl fmt::Display for LedgerError {
             Self::InvalidDate => "invalid civil date (expected YYYY-MM-DD in 1970..=9999)",
             Self::InvalidAnchorDay => "invalid anchor day (expected 1..=31)",
             Self::InvalidAmount => "invalid monetary amount",
-            Self::InvalidMember => "invalid member user ID",
+
             Self::InvalidParticipants => "invalid participant set",
-            Self::DuplicatePendingClaim => "duplicate pending claim",
+
             Self::ClaimNotPending => "claim is not in pending state",
             Self::Unauthorized => "unauthorized ledger operation",
             Self::ArithmeticOverflow => "integer arithmetic overflow",

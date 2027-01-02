@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::calendar::{CivilDate, sgt_date_from_utc_rfc3339};
 use crate::error::LedgerError;
 use crate::splitting::{CycleSplitInput, compute_cycle_shares, fair_rotation_slot_share};
 use crate::types::{
@@ -17,9 +18,6 @@ pub struct CycleDebitRequest<'a> {
     pub cycle_index: u64,
     pub created_at: &'a str,
 }
-
-/// Spec-compatible alias for [`CycleDebitRequest`].
-pub type CycleDebitSpec<'a> = CycleDebitRequest<'a>;
 
 /// Host or member action applied to a pending payment claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,47 +42,32 @@ pub fn compute_member_balances(
     entries: &[LedgerEntry],
 ) -> Result<BTreeMap<String, i64>, LedgerError> {
     let mut balances: BTreeMap<String, i64> = BTreeMap::new();
-
     for entry in entries {
-        let apply_delta = |current: i64| -> Result<i64, LedgerError> {
-            match entry.kind {
-                LedgerEntryKind::Debit | LedgerEntryKind::OneOffDebit => {
-                    if entry.amount_cents <= 0 {
-                        return Err(LedgerError::InvalidAmount);
-                    }
-                    current
-                        .checked_add(entry.amount_cents)
-                        .ok_or(LedgerError::ArithmeticOverflow)
-                }
-                LedgerEntryKind::PaymentConfirmed | LedgerEntryKind::CreditPrepay => {
-                    if entry.amount_cents <= 0 {
-                        return Err(LedgerError::InvalidAmount);
-                    }
-                    current
-                        .checked_sub(entry.amount_cents)
-                        .ok_or(LedgerError::ArithmeticOverflow)
-                }
-                LedgerEntryKind::Adjustment => {
-                    if entry.amount_cents == 0 {
-                        return Err(LedgerError::InvalidAmount);
-                    }
-                    current
-                        .checked_add(entry.amount_cents)
-                        .ok_or(LedgerError::ArithmeticOverflow)
-                }
-            }
-        };
-
         match balances.get_mut(&entry.member_user_id) {
-            Some(slot) => *slot = apply_delta(*slot)?,
+            Some(balance) => *balance = apply_entry(*balance, entry)?,
             None => {
-                let updated = apply_delta(0)?;
-                balances.insert(entry.member_user_id.clone(), updated);
+                balances.insert(entry.member_user_id.clone(), apply_entry(0, entry)?);
             }
         }
     }
-
     Ok(balances)
+}
+
+fn apply_entry(balance: i64, entry: &LedgerEntry) -> Result<i64, LedgerError> {
+    let amount = entry.amount_cents;
+    let signed = matches!(entry.kind, LedgerEntryKind::Adjustment);
+    if amount == 0 || (amount < 0 && !signed) {
+        return Err(LedgerError::InvalidAmount);
+    }
+    match entry.kind {
+        LedgerEntryKind::Debit | LedgerEntryKind::OneOffDebit | LedgerEntryKind::Adjustment => {
+            balance.checked_add(amount)
+        }
+        LedgerEntryKind::PaymentConfirmed | LedgerEntryKind::CreditPrepay => {
+            balance.checked_sub(amount)
+        }
+    }
+    .ok_or(LedgerError::ArithmeticOverflow)
 }
 
 /// Builds deterministic cycle debit ledger entries for active non-host members of a plan.
@@ -138,9 +121,36 @@ pub fn build_cycle_debits(
     Ok(debits)
 }
 
-/// Estimates the per-member share in cents for `plan` given its current `members`,
-/// returning `None` when the plan has zero amount, invalid seats, or no billable slots.
-pub fn preview_member_share_cents(plan: &Plan, members: &[PlanMember]) -> Option<u64> {
+/// Lists the days each member's current debt began, for the members who owe money.
+///
+/// `entries` must belong to one plan and be in the order they were made.
+pub fn debts_since(entries: &[LedgerEntry]) -> Result<BTreeMap<String, CivilDate>, LedgerError> {
+    let mut balances: BTreeMap<&str, i64> = BTreeMap::new();
+    let mut since = BTreeMap::new();
+    for entry in entries {
+        let balance = balances.entry(&entry.member_user_id).or_insert(0);
+        let owed_before = *balance > 0;
+        *balance = apply_entry(*balance, entry)?;
+        if *balance <= 0 {
+            since.remove(&entry.member_user_id);
+        } else if !owed_before {
+            let day = sgt_date_from_utc_rfc3339(&entry.created_at)?;
+            since.insert(entry.member_user_id.clone(), day);
+        }
+    }
+    Ok(since)
+}
+
+/// Returns what the next bill would charge `member_user_id` in cents.
+///
+/// For someone who is not billed (the host, or a stranger looking at a QR) this is the share of
+/// the first member slot. Returns `None` when the plan has zero amount, invalid seats, or no
+/// billable slots.
+pub fn preview_member_share_cents(
+    plan: &Plan,
+    members: &[PlanMember],
+    member_user_id: &str,
+) -> Option<u64> {
     if plan.total_cents == 0 || plan.split_seats == Some(0) {
         return None;
     }
@@ -166,6 +176,19 @@ pub fn preview_member_share_cents(plan: &Plan, members: &[PlanMember]) -> Option
         return None;
     }
 
+    if unique_billable.contains(member_user_id) {
+        let ids: Vec<&str> = unique_billable.into_iter().collect();
+        let split = compute_cycle_shares(&CycleSplitInput {
+            total_cents: plan.total_cents,
+            billable_member_ids: &ids,
+            host_participates: plan.host_participates,
+            rounding_mode: plan.rounding_mode,
+            cycle_index: plan.cycle_count,
+            split_seats: plan.split_seats,
+        });
+        return split.ok()?.shares.get(member_user_id).copied();
+    }
+
     match plan.rounding_mode {
         RoundingMode::HostSafeCeil => Some(plan.total_cents.div_ceil(slot_count)),
         RoundingMode::FairRotation => {
@@ -173,32 +196,6 @@ pub fn preview_member_share_cents(plan: &Plan, members: &[PlanMember]) -> Option
             fair_rotation_slot_share(plan.total_cents, slot_count, plan.cycle_count, slot_idx).ok()
         }
     }
-}
-
-/// Validates that a new payment claim has a non-blank member ID, a positive `i64`-representable
-/// amount, and no pending duplicate.
-///
-/// Callers are expected to pass existing claims scoped to a single plan.
-pub fn validate_new_claim(
-    existing_claims: &[PaymentClaim],
-    member_user_id: &str,
-    amount_cents: u64,
-) -> Result<(), LedgerError> {
-    if member_user_id.trim().is_empty() {
-        return Err(LedgerError::InvalidMember);
-    }
-    if amount_cents == 0 || i64::try_from(amount_cents).is_err() {
-        return Err(LedgerError::InvalidAmount);
-    }
-
-    let has_pending = existing_claims.iter().any(|claim| {
-        claim.member_user_id == member_user_id && claim.status == ClaimStatus::Pending
-    });
-    if has_pending {
-        return Err(LedgerError::DuplicatePendingClaim);
-    }
-
-    Ok(())
 }
 
 /// Applies an authorized state transition to a pending payment claim, emitting a payment entry on confirmation.

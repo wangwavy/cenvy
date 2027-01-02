@@ -7,15 +7,16 @@ use telegram_bot::{
     handle_telegram_update, run_scheduled_tick,
 };
 
-use crate::config::{
-    MAX_BILLING_HOUR_SGT, MAX_CRON_BATCH_LIMIT, MAX_WEBHOOK_BODY_BYTES, normalize_bot_username,
-};
+use crate::config::{MAX_BILLING_HOUR_SGT, MAX_CRON_BATCH_LIMIT, MAX_WEBHOOK_BODY_BYTES};
 use crate::error::RuntimeError;
 use crate::id_gen::SystemIdGenerator;
+use crate::logging::log;
 use crate::security::verify_webhook_secret;
 
 const JSON_CONTENT_TYPE: &str = "application/json";
 const DEFAULT_MAX_ATTEMPTS: u32 = 5;
+/// How long a handled `update_id` is remembered. Telegram keeps undelivered updates for 24 hours.
+const UPDATE_DEDUPE_TTL_SECS: i64 = 48 * 3_600;
 
 /// Transport-agnostic HTTP response emitted by [`RuntimeApp`] handlers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,7 +36,7 @@ impl HttpResponse {
     }
 }
 
-/// Transport-agnostic application core shared by the native `axum` server and future `wasm32` Worker.
+/// The bot itself, without the server or the polling loop around it.
 pub struct RuntimeApp<E: SqlExecutor, A: TelegramApi, I: IdGenerator = SystemIdGenerator> {
     repo: CenvyRepository<E>,
     api: A,
@@ -90,13 +91,12 @@ impl<E: SqlExecutor, A: TelegramApi, I: IdGenerator> RuntimeApp<E, A, I> {
         cron_batch_limit: usize,
         billing_hour_sgt: u8,
     ) -> Self {
-        let raw_username = bot_username.into();
         Self {
             repo,
             api,
             ids,
             webhook_secret: webhook_secret.into(),
-            bot_username: normalize_bot_username(Some(&raw_username)),
+            bot_username: bot_username.into(),
             cron_batch_limit: cron_batch_limit.clamp(1, MAX_CRON_BATCH_LIMIT),
             billing_hour_sgt: billing_hour_sgt.min(MAX_BILLING_HOUR_SGT),
         }
@@ -145,28 +145,64 @@ impl<E: SqlExecutor, A: TelegramApi, I: IdGenerator> RuntimeApp<E, A, I> {
             return HttpResponse::json(413, r#"{"ok":false,"error":"payload_too_large"}"#);
         }
 
-        let update: TelegramUpdate = match serde_json::from_slice(body) {
+        // Parse directly into `TelegramUpdate` in one pass; only on failure check whether the
+        // body was valid JSON with an unexpected shape (which Telegram expects us to acknowledge).
+        let update = match serde_json::from_slice::<TelegramUpdate>(body) {
             Ok(update) => update,
-            Err(_) => return HttpResponse::json(400, r#"{"ok":false,"error":"invalid_json"}"#),
+            Err(_) => {
+                if serde_json::from_slice::<serde_json::Value>(body).is_ok() {
+                    log("skipped a webhook update with an unexpected shape");
+                    return HttpResponse::json(200, r#"{"ok":true}"#);
+                }
+                return HttpResponse::json(400, r#"{"ok":false,"error":"invalid_json"}"#);
+            }
         };
 
         match self.handle_update(&update, now_unix_secs).await {
             Ok(()) => HttpResponse::json(200, r#"{"ok":true}"#),
-            Err(_) => {
-                eprintln!("[cenvy] webhook update failed with internal error");
+            Err(err) => {
+                log(format_args!(
+                    "failed to handle webhook update {}: {err}",
+                    update.update_id
+                ));
                 HttpResponse::json(500, r#"{"ok":false,"error":"internal_error"}"#)
             }
         }
     }
 
-    /// Dispatches a parsed Telegram update through the transport-agnostic bot router.
+    /// Dispatches a parsed Telegram update through the transport-agnostic bot router, at most once.
+    ///
+    /// Telegram delivers an update again after a webhook error, a timeout, or a polling restart.
+    /// The `update_id` is claimed before any work starts, so a repeat can never charge, pay, or
+    /// message twice.
     pub async fn handle_update(
         &self,
         update: &TelegramUpdate,
         now_unix_secs: i64,
     ) -> Result<(), RuntimeError> {
+        if update.message.is_none()
+            && update.callback_query.is_none()
+            && update.my_chat_member.is_none()
+        {
+            return Ok(());
+        }
+
         let now_iso = format_utc_rfc3339(now_unix_secs);
+        let first_delivery = self
+            .repo
+            .claim_idempotency_key(
+                &format!("upd:{}", update.update_id),
+                &format_utc_rfc3339(now_unix_secs.saturating_add(UPDATE_DEDUPE_TTL_SECS)),
+                &now_iso,
+            )
+            .await
+            .map_err(RuntimeError::NotStarted)?;
+        if !first_delivery {
+            return Ok(());
+        }
+
         let ctx = BotContext {
+            topic: None,
             repo: &self.repo,
             api: &self.api,
             ids: &self.ids,
@@ -184,6 +220,7 @@ impl<E: SqlExecutor, A: TelegramApi, I: IdGenerator> RuntimeApp<E, A, I> {
     pub async fn handle_scheduled(&self, now_unix_secs: i64) -> Result<TickStats, RuntimeError> {
         let now_iso = format_utc_rfc3339(now_unix_secs);
         let ctx = BotContext {
+            topic: None,
             repo: &self.repo,
             api: &self.api,
             ids: &self.ids,

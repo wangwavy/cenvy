@@ -1,17 +1,18 @@
-#![cfg(feature = "native-server")]
-
 use std::collections::VecDeque;
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use runtime::{
     DEFAULT_BILLING_HOUR_SGT, DEFAULT_CRON_BATCH_LIMIT, MAX_WEBHOOK_BODY_BYTES,
-    NativeServerOptions, PollBatchStats, RuntimeApp, RuntimeConfig, RuntimeError,
+    NativeServerOptions, PollBatchStats, RuntimeApp, RuntimeConfig, RuntimeError, build_native_app,
     default_bot_commands, poll_updates_once, register_bot_commands, register_webhook,
-    run_polling_loop, start_native_server, start_server_with_app,
+    resolve_bot_username, run_polling_loop, start_native_server, start_server_with_app,
+    wait_for_bot_username,
 };
-use storage::{CenvyRepository, ProxyCipher, SqliteExecutor, run_migrations};
+use storage::{CenvyRepository, ProxyCipher, SqlExecutor, SqliteExecutor, run_migrations};
 use telegram_bot::{
     AnswerCallbackQueryRequest, EditMessageTextRequest, SendDocumentRequest, SendMessageRequest,
     SendPhotoFileIdRequest, SendPhotoRequest, TelegramApi, TelegramApiError, TelegramChat,
@@ -21,10 +22,9 @@ use telegram_bot::{
 const TEST_WEBHOOK_SECRET: &str = "super_secret_webhook_token_12345";
 const TEST_BOT_TOKEN: &str = "123456:ABC-DEF-SECRET-BOT-TOKEN";
 const TEST_UNIX_2026_04_02_0900_SGT: i64 = 1_775_091_600;
-const EXPECTED_COMMANDS: [&str; 12] = [
+const EXPECTED_COMMANDS: [&str; 11] = [
     "start",
     "newplan",
-    "billnow",
     "status",
     "addmember",
     "credit",
@@ -46,6 +46,10 @@ struct MockTelegramApi {
     raw_calls: Mutex<Vec<(String, serde_json::Value)>>,
     raw_responses: Mutex<VecDeque<Result<serde_json::Value, TelegramApiError>>>,
     fail_chat_id: Mutex<Option<String>>,
+    panic_chat_id: Mutex<Option<String>>,
+    send_delay_ms: std::sync::atomic::AtomicU64,
+    sending: std::sync::atomic::AtomicUsize,
+    most_at_once: std::sync::atomic::AtomicUsize,
 }
 
 impl MockTelegramApi {
@@ -59,6 +63,12 @@ impl MockTelegramApi {
 
     fn fake_message(chat_id: i64) -> TelegramMessage {
         TelegramMessage {
+            document: None,
+            message_thread_id: None,
+            is_topic_message: false,
+            contact: None,
+            new_chat_members: Vec::new(),
+            left_chat_member: None,
             message_id: 100,
             ephemeral_message_id: None,
             from: None,
@@ -74,6 +84,7 @@ impl MockTelegramApi {
             reply_to_message: None,
             entities: Vec::new(),
             users_shared: None,
+            migrate_to_chat_id: None,
         }
     }
 }
@@ -83,6 +94,20 @@ impl TelegramApi for MockTelegramApi {
         &self,
         req: SendMessageRequest,
     ) -> Result<TelegramMessage, TelegramApiError> {
+        let delay = self
+            .send_delay_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let sending = self.sending.fetch_add(1, SeqCst) + 1;
+        self.most_at_once.fetch_max(sending, SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        self.sending.fetch_sub(1, SeqCst);
+        let panic_chat_id = self.panic_chat_id.lock().expect("lock").clone();
+        assert!(
+            panic_chat_id.is_none() || req.chat_id != panic_chat_id,
+            "simulated bug"
+        );
         let fail_match = self
             .fail_chat_id
             .lock()
@@ -94,6 +119,7 @@ impl TelegramApi for MockTelegramApi {
                 status_code: 500,
                 description: "simulated sendMessage failure".to_owned(),
                 retry_after_sec: None,
+                migrate_to_chat_id: None,
             });
         }
         let chat_id = req
@@ -386,11 +412,13 @@ async fn start_native_server_with_in_memory_db_runs_migrations_and_shuts_down() 
         bot_token: TEST_BOT_TOKEN.to_owned(),
         webhook_secret: TEST_WEBHOOK_SECRET.to_owned(),
         proxy_encryption_key_b64: valid_test_key_b64(),
-        bot_username: "CenvyBot".to_owned(),
+        bot_username: Some("CenvyBot".to_owned()),
         cron_batch_limit: DEFAULT_CRON_BATCH_LIMIT,
         billing_hour_sgt: DEFAULT_BILLING_HOUR_SGT,
         db_path: ":memory:".to_owned(),
         bind_addr: "127.0.0.1:0".to_owned(),
+        // Nothing is due, but no test should ever be able to reach the real one.
+        telegram_api_url: "http://127.0.0.1:9".to_owned(),
     };
 
     let handle = start_native_server(&config, 60)
@@ -427,7 +455,7 @@ async fn start_native_server_with_in_memory_db_runs_migrations_and_shuts_down() 
 }
 
 #[tokio::test]
-async fn register_bot_commands_sends_all_twelve_commands() {
+async fn register_bot_commands_sends_every_command() {
     let api = MockTelegramApi::default();
     register_bot_commands(&api)
         .await
@@ -435,7 +463,7 @@ async fn register_bot_commands_sends_all_twelve_commands() {
 
     let expected = default_bot_commands();
     let arr = expected.as_array().expect("commands array");
-    assert_eq!(arr.len(), 12);
+    assert_eq!(arr.len(), EXPECTED_COMMANDS.len());
     let names: Vec<&str> = arr
         .iter()
         .map(|entry| entry["command"].as_str().expect("command string"))
@@ -472,8 +500,9 @@ async fn register_webhook_validates_inputs_and_calls_set_webhook() {
     for bad_secret in [
         "",
         "   ",
-        "bad!secret",
-        "has space",
+        "bad!secret_that_is_long_enough_otherwise",
+        "has space_that_is_long_enough_otherwise",
+        "short-but-valid-characters",
         too_long_secret.as_str(),
     ] {
         let err = register_webhook(&api, "https://cenvy.example/webhook", bad_secret)
@@ -499,7 +528,7 @@ async fn register_webhook_validates_inputs_and_calls_set_webhook() {
         serde_json::json!({
             "url": "https://cenvy.example/webhook",
             "secret_token": TEST_WEBHOOK_SECRET,
-            "allowed_updates": ["message", "callback_query"]
+            "allowed_updates": ["message", "callback_query", "my_chat_member"]
         })
     );
 }
@@ -904,7 +933,7 @@ async fn run_polling_loop_cancels_idle_poll_but_finishes_in_flight_update_handle
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn run_polling_loop_bounds_stuck_cron_shutdown() {
     use tokio::sync::Notify;
 
@@ -1020,4 +1049,396 @@ async fn run_polling_loop_bounds_stuck_cron_shutdown() {
         .expect("run_polling_loop must bound stuck cron shutdown")
         .expect("join polling task")
         .expect("polling loop returns Ok(())");
+}
+
+#[tokio::test]
+async fn webhook_retry_of_a_handled_update_does_nothing_the_second_time() {
+    let app = setup_app().await;
+    let body = serde_json::to_vec(&start_update_json(77, 9001, "Alice", "alice_sg")).expect("json");
+
+    for _ in 0..2 {
+        let resp = app
+            .handle_webhook_verified(&body, TEST_UNIX_2026_04_02_0900_SGT)
+            .await;
+        assert_eq!(resp.status, 200);
+    }
+
+    assert_eq!(app.api().sent_messages.lock().expect("lock").len(), 1);
+}
+
+#[tokio::test]
+async fn webhook_retry_after_a_failed_reply_does_not_repeat_the_update() {
+    let app = setup_app().await;
+    let body = serde_json::to_vec(&start_update_json(77, 9001, "Alice", "alice_sg")).expect("json");
+
+    // The reply fails after the update's work was done, so Telegram sees a 500 and sends it again.
+    app.api().set_fail_chat_id("9001");
+    let first = app
+        .handle_webhook_verified(&body, TEST_UNIX_2026_04_02_0900_SGT)
+        .await;
+    assert_eq!(first.status, 500);
+
+    app.api().set_fail_chat_id("nobody");
+    let retry = app
+        .handle_webhook_verified(&body, TEST_UNIX_2026_04_02_0900_SGT)
+        .await;
+    assert_eq!(retry.status, 200);
+    assert!(app.api().sent_messages.lock().expect("lock").is_empty());
+}
+
+#[tokio::test]
+async fn polling_restart_does_not_replay_the_last_batch() {
+    let app = setup_app().await;
+    for _ in 0..2 {
+        app.api()
+            .push_raw_response(Ok(serde_json::json!([start_update_json(
+                10, 2001, "Bob", "bob_sg"
+            )])));
+        // Offset 0 both times: the process stopped before confirming the first batch.
+        let stats = poll_updates_once(&app, 0, 5, TEST_UNIX_2026_04_02_0900_SGT)
+            .await
+            .expect("poll");
+        assert_eq!(stats.next_offset, 11);
+    }
+    assert_eq!(app.api().sent_messages.lock().expect("lock").len(), 1);
+}
+
+#[tokio::test]
+async fn one_unreadable_update_does_not_block_the_ones_around_it() {
+    let app = setup_app().await;
+    app.api().push_raw_response(Ok(serde_json::json!([
+        start_update_json(10, 2001, "Bob", "bob_sg"),
+        { "update_id": 11, "callback_query": { "id": "cq" } },
+        "not an object",
+        start_update_json(12, 2002, "Carol", "carol_sg"),
+        { "update_id": 13, "message": { "chat": "oops" } }
+    ])));
+
+    let stats = poll_updates_once(&app, 0, 5, TEST_UNIX_2026_04_02_0900_SGT)
+        .await
+        .expect("poll");
+    assert_eq!(
+        stats,
+        PollBatchStats {
+            updates_received: 5,
+            updates_processed: 2,
+            updates_failed: 3,
+            next_offset: 14,
+        }
+    );
+    assert!(app.repo().get_user("2002").await.expect("get").is_some());
+}
+
+#[tokio::test]
+async fn webhook_accepts_an_update_it_cannot_read_so_telegram_stops_resending_it() {
+    let app = setup_app().await;
+    let resp = app
+        .handle_webhook_verified(
+            br#"{"update_id":11,"callback_query":{"id":"cq"}}"#,
+            TEST_UNIX_2026_04_02_0900_SGT,
+        )
+        .await;
+    assert_eq!(resp.status, 200);
+}
+
+#[tokio::test]
+async fn webhook_work_finishes_even_when_the_connection_drops() {
+    let app = setup_app().await;
+    app.api()
+        .send_delay_ms
+        .store(200, std::sync::atomic::Ordering::Relaxed);
+    let handle = start_server_with_app(
+        Arc::clone(&app),
+        NativeServerOptions {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            cron_interval_secs: 0,
+        },
+    )
+    .await
+    .expect("start server");
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client");
+    // Warm up the client/listener so cold connection setup does not race the 60 ms timeout.
+    let health = client
+        .get(format!("http://{}/health", handle.local_addr))
+        .send()
+        .await
+        .expect("health");
+    assert_eq!(health.status(), 200);
+
+    let dropped = client
+        .post(format!("http://{}/webhook", handle.local_addr))
+        .header("X-Telegram-Bot-Api-Secret-Token", TEST_WEBHOOK_SECRET)
+        .json(&start_update_json(77, 9001, "Alice", "alice_sg"))
+        .timeout(std::time::Duration::from_millis(60))
+        .send()
+        .await;
+    assert!(dropped.is_err(), "the client should give up first");
+
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert_eq!(app.api().sent_messages.lock().expect("lock").len(), 1);
+    handle.shutdown().await.expect("clean shutdown");
+}
+
+fn api_error(status_code: u16) -> TelegramApiError {
+    TelegramApiError {
+        status_code,
+        description: "simulated".to_owned(),
+        retry_after_sec: None,
+        migrate_to_chat_id: None,
+    }
+}
+
+async fn start_on_any_port(
+    app: &Arc<RuntimeApp<SqliteExecutor, MockTelegramApi>>,
+    cron_interval_secs: u64,
+) -> runtime::NativeServerHandle {
+    let options = NativeServerOptions {
+        bind_addr: "127.0.0.1:0".to_owned(),
+        cron_interval_secs,
+    };
+    start_server_with_app(Arc::clone(app), options)
+        .await
+        .expect("start server")
+}
+
+#[tokio::test]
+async fn what_was_due_while_the_bot_was_off_goes_out_at_once() {
+    let app = setup_app().await;
+    app.repo()
+        .enqueue_outbox("o1", "k1", "5", "sendMessage", "{}", "2026-01-01T00:00:00Z")
+        .await
+        .expect("queue");
+    let handle = start_on_any_port(&app, 900).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    handle.shutdown().await.expect("clean shutdown");
+    let calls = app.api().raw_calls.lock().expect("lock");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].0, "sendMessage");
+}
+
+#[tokio::test]
+async fn a_half_sent_request_cannot_hold_up_a_shutdown() {
+    use tokio::io::AsyncWriteExt as _;
+    let app = setup_app().await;
+    let handle = start_on_any_port(&app, 0).await;
+    let mut stuck = tokio::net::TcpStream::connect(handle.local_addr)
+        .await
+        .expect("connect");
+    stuck
+        .write_all(b"POST /webhook HTTP/1.1\r\nHost: x\r\n")
+        .await
+        .expect("half a request");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(8), handle.shutdown())
+        .await
+        .expect("must not wait forever")
+        .expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn webhook_updates_are_handled_one_after_the_other() {
+    let app = setup_app().await;
+    app.api().send_delay_ms.store(60, SeqCst);
+    let handle = start_on_any_port(&app, 0).await;
+    let client = reqwest::Client::new();
+    let posts: Vec<_> = (0..4)
+        .map(|i| {
+            let post = client
+                .post(format!("http://{}/webhook", handle.local_addr))
+                .header("X-Telegram-Bot-Api-Secret-Token", TEST_WEBHOOK_SECRET)
+                .json(&start_update_json(80 + i, 9_001 + i, "Alice", "alice_sg"));
+            tokio::spawn(post.send())
+        })
+        .collect();
+    for post in posts {
+        let response = post.await.expect("join").expect("response");
+        assert_eq!(response.status(), 200);
+    }
+    assert_eq!(app.api().sent_messages.lock().expect("lock").len(), 4);
+    assert_eq!(app.api().most_at_once.load(SeqCst), 1);
+    handle.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn the_bot_uses_the_name_telegram_knows_it_by() {
+    let api = MockTelegramApi::default();
+    let me = serde_json::json!({ "id": 1, "username": "RealBot" });
+    api.push_raw_response(Ok(me.clone()));
+    let name = resolve_bot_username(&api, Some("CenvyBot")).await;
+    assert_eq!(name.expect("name"), "RealBot");
+
+    // Offline: the configured name, or a clear error.
+    api.push_raw_response(Err(api_error(0)));
+    let name = resolve_bot_username(&api, Some("CenvyBot")).await;
+    assert_eq!(name.expect("name"), "CenvyBot");
+    api.push_raw_response(Err(api_error(0)));
+    let err = resolve_bot_username(&api, None).await.expect_err("no name");
+    assert!(err.to_string().contains("BOT_USERNAME"), "{err}");
+
+    api.push_raw_response(Err(api_error(401)));
+    let err = resolve_bot_username(&api, Some("CenvyBot"))
+        .await
+        .expect_err("refused");
+    assert!(err.to_string().contains("TELEGRAM_BOT_TOKEN"), "{err}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_without_internet_waits_for_it() {
+    let api = MockTelegramApi::default();
+    for _ in 0..40 {
+        api.push_raw_response(Err(api_error(0)));
+    }
+    api.push_raw_response(Ok(serde_json::json!({ "id": 1, "username": "RealBot" })));
+    let name = wait_for_bot_username(&api, None).await;
+    assert_eq!(name.expect("name"), "RealBot");
+
+    // A wrong token never gets better.
+    api.push_raw_response(Err(api_error(401)));
+    wait_for_bot_username(&api, None).await.expect_err("token");
+}
+
+#[tokio::test]
+async fn a_bug_in_one_update_does_not_stop_the_bot() {
+    let app = setup_app().await;
+    *app.api().panic_chat_id.lock().expect("lock") = Some("2001".to_owned());
+    app.api().push_raw_response(Ok(serde_json::json!([
+        start_update_json(10, 2001, "Bob", "bob_sg"),
+        start_update_json(11, 2002, "Carol", "carol_sg")
+    ])));
+    let stats = poll_updates_once(&app, 0, 5, TEST_UNIX_2026_04_02_0900_SGT)
+        .await
+        .expect("poll");
+    assert_eq!((stats.updates_processed, stats.updates_failed), (1, 1));
+    assert_eq!(stats.next_offset, 12);
+}
+
+#[tokio::test]
+async fn an_update_the_database_could_not_take_on_comes_again() {
+    let app = setup_app().await;
+    let batch = serde_json::json!([start_update_json(10, 2001, "Bob", "bob_sg")]);
+    let rename = |from: &str, to: &str| format!("ALTER TABLE {from} RENAME TO {to}");
+    let exec = app.repo().executor();
+    exec.execute(&rename("idempotency_keys", "gone"), &[])
+        .await
+        .expect("break");
+    app.api().push_raw_response(Ok(batch.clone()));
+    let stats = poll_updates_once(&app, 5, 5, TEST_UNIX_2026_04_02_0900_SGT)
+        .await
+        .expect("poll");
+    assert_eq!(stats.next_offset, 5, "still waiting at Telegram");
+
+    exec.execute(&rename("gone", "idempotency_keys"), &[])
+        .await
+        .expect("repair");
+    app.api().push_raw_response(Ok(batch));
+    let stats = poll_updates_once(&app, 5, 5, TEST_UNIX_2026_04_02_0900_SGT)
+        .await
+        .expect("poll");
+    assert_eq!((stats.updates_processed, stats.next_offset), (1, 11));
+}
+
+#[tokio::test]
+async fn a_webhook_set_while_polling_is_taken_off_again() {
+    let app = setup_app().await;
+    app.api().push_raw_response(Ok(serde_json::json!(true)));
+    app.api().push_raw_response(Err(api_error(409)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(run_polling_loop(Arc::clone(&app), 1, 0, shutdown_rx));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = shutdown_tx.send(());
+    task.await.expect("join").expect("clean exit");
+    let calls = app.api().raw_calls.lock().expect("lock");
+    let methods: Vec<&str> = calls.iter().map(|(method, _)| method.as_str()).collect();
+    assert_eq!(methods, ["deleteWebhook", "getUpdates", "deleteWebhook"]);
+}
+
+#[tokio::test]
+async fn a_shutdown_does_not_wait_for_the_rest_of_the_batch() {
+    let app = setup_app().await;
+    app.api().send_delay_ms.store(100, SeqCst);
+    app.api().push_raw_response(Ok(serde_json::json!(true)));
+    let batch: Vec<_> = (0..20)
+        .map(|i| start_update_json(10 + i, 2_001 + i, "Bob", "bob_sg"))
+        .collect();
+    app.api().push_raw_response(Ok(serde_json::json!(batch)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(run_polling_loop(Arc::clone(&app), 1, 0, shutdown_rx));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let _ = shutdown_tx.send(());
+    task.await.expect("join").expect("clean exit");
+    let sent = app.api().sent_messages.lock().expect("lock").len();
+    assert!(
+        (1..=3).contains(&sent),
+        "the one in hand is finished: {sent}"
+    );
+}
+
+#[tokio::test]
+async fn a_wrong_encryption_key_is_refused_at_the_start() {
+    let path = std::env::temp_dir().join(format!("cenvy-key-{}.db", std::process::id()));
+    let config = |key: u8| RuntimeConfig {
+        bot_token: TEST_BOT_TOKEN.to_owned(),
+        webhook_secret: TEST_WEBHOOK_SECRET.to_owned(),
+        proxy_encryption_key_b64: STANDARD.encode([key; 32]),
+        bot_username: None,
+        cron_batch_limit: DEFAULT_CRON_BATCH_LIMIT,
+        billing_hour_sgt: DEFAULT_BILLING_HOUR_SGT,
+        db_path: path.display().to_string(),
+        bind_addr: "127.0.0.1:0".to_owned(),
+        telegram_api_url: "http://127.0.0.1:9".to_owned(),
+    };
+    let app = build_native_app(&config(1)).await.expect("first start");
+    let proxy = paynow_qr::PayNowProxy::parse("91234567").expect("proxy");
+    app.repo()
+        .create_plan(&storage::CreatePlanInput {
+            id: "pln-1".to_owned(),
+            chat_id: "10".to_owned(),
+            chat_title: None,
+            name: "Music".to_owned(),
+            host_user_id: "10".to_owned(),
+            proxy,
+            total_cents: 1_000,
+            cadence: ledger_core::Cadence::Monthly,
+            anchor_day: 1,
+            rounding_mode: ledger_core::RoundingMode::HostSafeCeil,
+            host_participates: true,
+            split_seats: None,
+            reminder_days: vec![3],
+            next_bill_date: ledger_core::CivilDate::new(2027, 2, 1).expect("date"),
+            now_iso: "2027-01-01T00:00:00Z".to_owned(),
+        })
+        .await
+        .expect("plan");
+    drop(app);
+
+    let refused = build_native_app(&config(2)).await.expect_err("refused");
+    assert!(
+        refused.to_string().contains("Put the old key back"),
+        "{refused}"
+    );
+    assert!(build_native_app(&config(1)).await.is_ok());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&path).expect("file").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "only its owner can read it");
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+
+#[tokio::test]
+async fn a_lower_update_id_after_a_quiet_week_is_confirmed() {
+    let app = setup_app().await;
+    let update = start_update_json(300, 2001, "Bob", "bob_sg");
+    app.api().push_raw_response(Ok(serde_json::json!([update])));
+    let stats = poll_updates_once(&app, 900, 5, TEST_UNIX_2026_04_02_0900_SGT)
+        .await
+        .expect("poll");
+    assert_eq!(stats.next_offset, 301);
 }

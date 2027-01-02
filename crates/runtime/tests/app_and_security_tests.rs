@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use runtime::{
-    DEFAULT_BILLING_HOUR_SGT, DEFAULT_BOT_USERNAME, DEFAULT_CRON_BATCH_LIMIT,
-    MAX_WEBHOOK_BODY_BYTES, RuntimeApp, RuntimeConfig, RuntimeError, SystemIdGenerator,
-    constant_time_eq, generate_random_secrets, verify_webhook_secret,
+    DEFAULT_BILLING_HOUR_SGT, DEFAULT_CRON_BATCH_LIMIT, MAX_WEBHOOK_BODY_BYTES, RuntimeApp,
+    RuntimeConfig, RuntimeError, SystemIdGenerator, constant_time_eq, generate_random_secrets,
+    verify_webhook_secret,
 };
 use storage::{
     CenvyRepository, ProxyCipher, SqlExecutor, SqlRow, SqlStatement, SqlValue, SqliteExecutor,
@@ -135,6 +135,12 @@ impl MockTelegramApi {
 
     fn fake_message(chat_id: i64) -> TelegramMessage {
         TelegramMessage {
+            document: None,
+            message_thread_id: None,
+            is_topic_message: false,
+            contact: None,
+            new_chat_members: Vec::new(),
+            left_chat_member: None,
             message_id: 100,
             ephemeral_message_id: None,
             from: None,
@@ -150,6 +156,7 @@ impl MockTelegramApi {
             reply_to_message: None,
             entities: Vec::new(),
             users_shared: None,
+            migrate_to_chat_id: None,
         }
     }
 }
@@ -242,6 +249,7 @@ impl TelegramApi for MockTelegramApi {
                 status_code: 403,
                 description: "Forbidden: bot was blocked by the user".to_owned(),
                 retry_after_sec: None,
+                migrate_to_chat_id: None,
             });
         }
         Ok(serde_json::json!({ "ok": true, "message_id": 42 }))
@@ -298,7 +306,7 @@ fn runtime_config_from_lookup_clamps_strips_validates_and_redacts_debug() {
     env.insert("PROXY_ENCRYPTION_KEY_B64", key_b64.clone());
     env.insert("BOT_USERNAME", "@  MyCustomBot  ".to_owned());
     env.insert("CRON_BATCH_LIMIT", "99".to_owned());
-    env.insert("BILLING_HOUR_SGT", "42".to_owned());
+    env.insert("BILLING_HOUR_SGT", "23".to_owned());
     env.insert("CENVY_DB_PATH", "/data/custom.db".to_owned());
     env.insert("CENVY_BIND_ADDR", "127.0.0.1:9090".to_owned());
 
@@ -306,7 +314,7 @@ fn runtime_config_from_lookup_clamps_strips_validates_and_redacts_debug() {
     assert_eq!(cfg.bot_token, TEST_BOT_TOKEN);
     assert_eq!(cfg.webhook_secret, TEST_WEBHOOK_SECRET);
     assert_eq!(cfg.proxy_encryption_key_b64, key_b64);
-    assert_eq!(cfg.bot_username, "MyCustomBot");
+    assert_eq!(cfg.bot_username.as_deref(), Some("MyCustomBot"));
     assert_eq!(cfg.cron_batch_limit, 25);
     assert_eq!(cfg.billing_hour_sgt, 23);
     assert_eq!(cfg.db_path, "/data/custom.db");
@@ -323,18 +331,39 @@ fn runtime_config_from_lookup_clamps_strips_validates_and_redacts_debug() {
     env.insert("BOT_USERNAME", "@  ".to_owned());
     let low_cfg = RuntimeConfig::from_lookup(|k| env.get(k).cloned()).expect("low clamp config");
     assert_eq!(low_cfg.cron_batch_limit, 1);
-    assert_eq!(low_cfg.bot_username, DEFAULT_BOT_USERNAME);
+    assert_eq!(low_cfg.bot_username, None);
+
+    // An hour that does not exist is a mistake to point out, not to round.
+    for bad_hour in ["24", "42", "-1", "nine"] {
+        env.insert("BILLING_HOUR_SGT", bad_hour.to_owned());
+        let err = RuntimeConfig::from_lookup(|k| env.get(k).cloned()).expect_err("bad hour");
+        assert!(err.to_string().contains("0 to 23"), "{err}");
+    }
+    env.insert("BILLING_HOUR_SGT", "0".to_owned());
+
+    // Values left as they are in .env.example are not secrets.
+    for key in [
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_WEBHOOK_SECRET",
+        "PROXY_ENCRYPTION_KEY_B64",
+    ] {
+        let mut env = env.clone();
+        env.insert(key, "REPLACE_WITH_SOMETHING".to_owned());
+        let err = RuntimeConfig::from_lookup(|k| env.get(k).cloned()).expect_err("placeholder");
+        assert!(err.to_string().contains(key), "{err}");
+    }
 
     let mut minimal = BTreeMap::new();
     minimal.insert("TELEGRAM_BOT_TOKEN", TEST_BOT_TOKEN.to_owned());
     minimal.insert("TELEGRAM_WEBHOOK_SECRET", TEST_WEBHOOK_SECRET.to_owned());
     minimal.insert("PROXY_ENCRYPTION_KEY_B64", key_b64.clone());
     let def_cfg = RuntimeConfig::from_lookup(|k| minimal.get(k).cloned()).expect("default config");
-    assert_eq!(def_cfg.bot_username, DEFAULT_BOT_USERNAME);
+    assert_eq!(def_cfg.bot_username, None);
+    assert_eq!(def_cfg.telegram_api_url, "https://api.telegram.org");
     assert_eq!(def_cfg.cron_batch_limit, DEFAULT_CRON_BATCH_LIMIT);
     assert_eq!(def_cfg.billing_hour_sgt, DEFAULT_BILLING_HOUR_SGT);
     assert_eq!(def_cfg.db_path, "cenvy.db");
-    assert_eq!(def_cfg.bind_addr, "0.0.0.0:8080");
+    assert_eq!(def_cfg.bind_addr, "127.0.0.1:8080");
 
     // Invalid base64 key must fail fast without leaking the secret value.
     let bad_key = "not-valid-base64!!!";
@@ -357,6 +386,53 @@ fn runtime_config_from_lookup_clamps_strips_validates_and_redacts_debug() {
         RuntimeConfig::from_lookup(|k| minimal.get(k).cloned()),
         Err(RuntimeError::Config(_))
     ));
+
+    // TELEGRAM_API_URL rejects non-loopback plaintext HTTP, userinfo, and query/fragment.
+    for bad_url in [
+        "http://api.telegram.org",
+        "https://user:pass@api.telegram.org",
+        "https://api.telegram.org?foo=bar",
+        "https://api.telegram.org#frag",
+        "ftp://api.telegram.org",
+    ] {
+        let mut cfg_env = env.clone();
+        cfg_env.insert("TELEGRAM_API_URL", bad_url.to_owned());
+        assert!(
+            matches!(
+                RuntimeConfig::from_lookup(|k| cfg_env.get(k).cloned()),
+                Err(RuntimeError::Config(_))
+            ),
+            "expected invalid TELEGRAM_API_URL rejection for {bad_url}"
+        );
+    }
+
+    // Loopback plaintext HTTP is allowed for local Bot API servers / tests.
+    for ok_url in [
+        "http://127.0.0.1:8081",
+        "http://localhost:8081",
+        "http://[::1]:8081",
+        "https://bot-api.example.com",
+    ] {
+        let mut cfg_env = env.clone();
+        cfg_env.insert("TELEGRAM_API_URL", ok_url.to_owned());
+        assert!(
+            RuntimeConfig::from_lookup(|k| cfg_env.get(k).cloned()).is_ok(),
+            "expected valid TELEGRAM_API_URL for {ok_url}"
+        );
+    }
+
+    // Invalid BOT_USERNAME fails fast instead of producing malformed invite links offline.
+    for bad_bot in ["bad/name", "has space", "a".repeat(65).as_str()] {
+        let mut cfg_env = env.clone();
+        cfg_env.insert("BOT_USERNAME", bad_bot.to_owned());
+        assert!(
+            matches!(
+                RuntimeConfig::from_lookup(|k| cfg_env.get(k).cloned()),
+                Err(RuntimeError::Config(_))
+            ),
+            "expected invalid BOT_USERNAME rejection for {bad_bot}"
+        );
+    }
 }
 
 #[test]
@@ -620,7 +696,33 @@ async fn webhook_accepts_exact_max_body_bytes_and_redacts_internal_errors() {
 }
 
 #[tokio::test]
-async fn scheduled_outbox_drain_of_20_messages_uses_at_most_35_subrequests() {
+async fn blocking_the_bot_turns_dms_off() {
+    let app = setup_app().await;
+    let repo = app.repo();
+    let now = "2026-04-01T00:00:00Z";
+    repo.upsert_user("20", "Alice", None, Some(true), Some(now), now)
+        .await
+        .expect("user");
+    let update = serde_json::from_value(serde_json::json!({
+        "update_id": 1,
+        "my_chat_member": {
+            "chat": { "id": 20, "type": "private" },
+            "from": { "id": 20, "first_name": "Alice" },
+            "date": 1,
+            "old_chat_member": { "status": "member" },
+            "new_chat_member": { "status": "kicked" }
+        }
+    }))
+    .expect("update");
+    app.handle_update(&update, TEST_UNIX_2026_04_02_0900_SGT)
+        .await
+        .expect("handled");
+    let user = repo.get_user("20").await.expect("user").expect("Alice");
+    assert!(!user.dm_enabled);
+}
+
+#[tokio::test]
+async fn draining_20_messages_writes_each_outcome_once() {
     let app = setup_app().await;
     let due_iso = "2026-04-02T00:00:00Z";
 
@@ -658,15 +760,12 @@ async fn scheduled_outbox_drain_of_20_messages_uses_at_most_35_subrequests() {
     assert_eq!(stats.outbox_retried, 0);
     assert_eq!(stats.outbox_failed, 0);
     assert_eq!(api_calls, 20);
-    assert!(
-        sql_calls + api_calls <= 35,
-        "subrequest budget exceeded: sql_calls={sql_calls}, api_calls={api_calls}, total={}",
-        sql_calls + api_calls
-    );
+    // One write per message keeps a crash from repeating more than one of them.
+    assert!(sql_calls <= api_calls + 6, "{sql_calls} SQL calls");
 }
 
 #[tokio::test]
-async fn multi_plan_tick_with_dm_disables_stays_within_45_subrequests() {
+async fn a_tick_over_several_plans_reads_each_plan_once() {
     let app = setup_app().await;
     let cipher = ProxyCipher::from_base64_key(&valid_test_key_b64()).expect("cipher");
     let now_iso = "2026-04-02T01:00:00Z";
@@ -771,18 +870,14 @@ async fn multi_plan_tick_with_dm_disables_stays_within_45_subrequests() {
         .expect("handle_scheduled");
     let sql_calls = app.repo().executor().count();
     let api_calls = app.api().call_count();
-    let total = sql_calls + api_calls;
-    println!("multi-plan subrequests: sql_calls={sql_calls}, api_calls={api_calls}, total={total}");
 
     assert_eq!(stats.cycles_created, 2);
     assert_eq!(stats.outbox_sent, 14);
     assert_eq!(stats.outbox_retried, 0);
     assert_eq!(stats.outbox_failed, 5);
     assert_eq!(api_calls, 19);
-    assert!(
-        total <= 45,
-        "multi-plan subrequest budget exceeded: sql_calls={sql_calls}, api_calls={api_calls}, total={total}"
-    );
+    // Each bill is read again when it is sent, so this grows with the messages, not the plans.
+    assert!(sql_calls <= 60, "{sql_calls} SQL calls");
 
     for i in 1..=5 {
         let user = app

@@ -2,37 +2,35 @@
 
 pub mod app;
 pub mod config;
-#[cfg(feature = "native-server")]
 pub mod env_file;
 pub mod error;
 pub mod id_gen;
-#[cfg(feature = "native-server")]
+pub mod logging;
 pub mod polling;
 pub mod security;
-#[cfg(feature = "native-server")]
 pub mod server;
-#[cfg(feature = "native-server")]
+pub mod setup;
+pub mod telegram_setup;
 pub mod test_qrs;
 
 pub use app::{HttpResponse, RuntimeApp};
 pub use config::{
-    DEFAULT_BILLING_HOUR_SGT, DEFAULT_BOT_USERNAME, DEFAULT_CRON_BATCH_LIMIT, GeneratedSecrets,
+    DEFAULT_BILLING_HOUR_SGT, DEFAULT_CRON_BATCH_LIMIT, DEFAULT_DB_PATH, GeneratedSecrets,
     MAX_CRON_BATCH_LIMIT, MAX_WEBHOOK_BODY_BYTES, RuntimeConfig, generate_random_secrets,
+    require_secret, telegram_api_url, validate_telegram_api_url,
 };
-#[cfg(feature = "native-server")]
 pub use env_file::{load_env_file_if_present, parse_env_str};
 pub use error::RuntimeError;
 pub use id_gen::SystemIdGenerator;
-#[cfg(feature = "native-server")]
-pub use polling::{
-    PollBatchStats, default_bot_commands, poll_updates_once, register_bot_commands,
-    register_webhook, run_polling_loop,
-};
-pub use security::{constant_time_eq, verify_webhook_secret};
-#[cfg(feature = "native-server")]
+pub use logging::log;
+pub use polling::{PollBatchStats, poll_updates_once, run_polling_loop, wait_for_bot_username};
+pub use security::{check_webhook_secret, constant_time_eq, verify_webhook_secret};
 pub use server::{
     NativeServerHandle, NativeServerOptions, build_native_app, build_router, start_native_server,
     start_server_with_app,
 };
-#[cfg(feature = "native-server")]
+pub use setup::run_setup;
+pub use telegram_setup::{
+    default_bot_commands, register_bot_commands, register_webhook, resolve_bot_username,
+};
 pub use test_qrs::{TestQrArtifact, TestQrReport, generate_bank_test_qrs};

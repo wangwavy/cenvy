@@ -2,34 +2,29 @@
 name = "runtime"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [[bin]]
 name = "cenvy"
 path = "src/bin/cenvy.rs"
-required-features = ["native-server"]
 
 [lints]
 workspace = true
 
-[features]
-default = ["native-server"]
-native-server = ["dep:axum", "dep:tokio", "dep:paynow-qr", "storage/sqlite", "telegram-bot/http-client"]
-
 [dependencies]
 ledger-core = { path = "../ledger-core" }
-paynow-qr = { path = "../paynow-qr", optional = true }
-storage = { path = "../storage", default-features = false }
-telegram-bot = { path = "../telegram-bot", default-features = false }
+paynow-qr = { path = "../paynow-qr" }
+storage = { path = "../storage" }
+telegram-bot = { path = "../telegram-bot" }
 serde_json = "1"
 base64 = "0.22"
 getrandom = "0.2"
-axum = { version = "0.8", optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "signal", "macros", "sync"], optional = true }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.2", features = ["js"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "signal", "macros", "sync"] }
 
 [dev-dependencies]
-storage = { path = "../storage", features = ["sqlite"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "test-util"] }

@@ -1,11 +1,14 @@
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
-use rusqlite::types::{ToSqlOutput, ValueRef};
+use rusqlite::types::{Assign, Null, ValueRef};
 use rusqlite::{Connection, ErrorCode, Row, ToSql, TransactionBehavior, ffi, params_from_iter};
 
 use crate::error::StorageError;
 use crate::executor::{SqlExecutor, SqlRow, SqlStatement, SqlValue};
+
+/// Enough to keep every statement this crate uses, so none is parsed twice.
+const CACHED_STATEMENTS: usize = 128;
 
 /// Bundled SQLite implementation of [`SqlExecutor`].
 #[derive(Debug)]
@@ -17,29 +20,47 @@ impl SqliteExecutor {
     /// Opens an isolated in-memory SQLite database with foreign keys enabled.
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory().map_err(map_sqlite_err)?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;")
             .map_err(map_sqlite_err)?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+        Ok(Self::with_connection(conn))
     }
 
     /// Opens or creates a file-backed SQLite database configured with WAL mode and busy timeout.
+    ///
+    /// On Unix, a new file is readable by its owner only, because it holds names and balances.
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            // Fails if the file is there already, which is fine. SQLite reports any other problem.
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path.as_ref());
+        }
         let conn = Connection::open(path).map_err(map_sqlite_err)?;
+        // Set busy_timeout first so switching to WAL waits instead of failing with SQLITE_BUSY.
+        // With `secure_delete`, an erased name is overwritten in the file and not only unlinked.
         conn.execute_batch(
-            "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;",
+            "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;
+             PRAGMA secure_delete = ON;",
         )
         .map_err(map_sqlite_err)?;
-        Ok(Self {
+        Ok(Self::with_connection(conn))
+    }
+
+    fn with_connection(conn: Connection) -> Self {
+        conn.set_prepared_statement_cache_capacity(CACHED_STATEMENTS);
+        Self {
             conn: Mutex::new(conn),
-        })
+        }
     }
 
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StorageError> {
-        self.conn
-            .lock()
-            .map_err(|_| StorageError::Database("sqlite connection lock poisoned".into()))
+        // A panic while the lock was held has rolled its transaction back, so the connection is
+        // still good.
+        Ok(self.conn.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -87,11 +108,15 @@ impl SqlExecutor for SqliteExecutor {
 
         let mut counts = Vec::with_capacity(statements.len());
         for stmt in statements {
-            let mut cached = tx.prepare_cached(stmt.sql).map_err(map_sqlite_err)?;
+            let mut cached = tx.prepare_cached(&stmt.sql).map_err(map_sqlite_err)?;
             let affected = cached
                 .execute(params_from_iter(stmt.params.iter().map(SqlParam)))
                 .map_err(map_sqlite_err)?;
             counts.push(affected as u64);
+            if stmt.require_affected && affected == 0 {
+                // Dropping `tx` without commit rolls back the whole batch.
+                return Ok(counts);
+            }
         }
 
         tx.commit().map_err(map_sqlite_err)?;
@@ -102,13 +127,12 @@ impl SqlExecutor for SqliteExecutor {
 struct SqlParam<'a>(&'a SqlValue);
 
 impl ToSql for SqlParam<'_> {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        let val = match self.0 {
-            SqlValue::Null => ValueRef::Null,
-            SqlValue::Int(i) => ValueRef::Integer(*i),
-            SqlValue::Text(s) => ValueRef::Text(s.as_bytes()),
-        };
-        Ok(ToSqlOutput::Borrowed(val))
+    fn to_sql(&self, target: Assign<'_>) -> rusqlite::Result<()> {
+        match self.0 {
+            SqlValue::Null => Null.to_sql(target),
+            SqlValue::Int(number) => number.to_sql(target),
+            SqlValue::Text(text) => text.to_sql(target),
+        }
     }
 }
 
@@ -162,8 +186,10 @@ fn map_sqlite_err(err: rusqlite::Error) -> StorageError {
     match &err {
         rusqlite::Error::SqliteFailure(ffi_err, _)
             if ffi_err.code == ErrorCode::ConstraintViolation
-                && (ffi_err.extended_code == ffi::SQLITE_CONSTRAINT_UNIQUE
-                    || ffi_err.extended_code == ffi::SQLITE_CONSTRAINT_PRIMARYKEY) =>
+                && matches!(
+                    ffi_err.extended_code.get(),
+                    ffi::SQLITE_CONSTRAINT_UNIQUE | ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+                ) =>
         {
             StorageError::UniqueViolation
         }

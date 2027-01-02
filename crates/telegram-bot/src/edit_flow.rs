@@ -1,38 +1,39 @@
-use std::collections::BTreeSet;
+//! The buttons of the Manage screens.
 
 use ledger_core::{
-    Cadence, CivilDate, MemberStatus, PlanMember, PlanStatus, RoundingMode, advance_cycle_date,
-    preview_member_share_cents, rewind_cycle_date,
+    MemberStatus, PlanStatus, RoundingMode, advance_cycle_date, compute_member_balances,
+    rewind_cycle_date,
 };
-use paynow_qr::PayNowProxy;
 use serde::{Deserialize, Serialize};
 use storage::{PlanPatch, PlanRecord, SqlExecutor};
 
-use crate::callbacks::CallbackAction;
-use crate::commands::{
-    count_active_slots, invite_button_row, plan_has_dm_members, plan_location_label,
-    send_private_reply, send_private_reply_for_callback,
-};
+use crate::access::plan_for_host;
+use crate::commands::plan_has_dm_members;
 use crate::context::{BotContext, BotError, IdGenerator, log_plan_activity};
-use crate::formatting::{
-    cadence_label, escape_html, format_sgd_u64, format_short_date, format_user_mention,
-    parse_sgd_to_cents, plan_status_label, truncate_label,
+use crate::edit_menu::{
+    build_edit_plan_keyboard, build_single_plan_edit_keyboard, edit_button, edit_cadence_keyboard,
+    edit_seats_keyboard, keyboard_of, render_edit_plan_menu, render_more_settings,
 };
+use crate::formatting::{
+    cadence_label, escape_html, format_sgd, format_sgd_u64, format_short_date, format_user_mention,
+};
+use crate::move_plan::handle_leave_group_callback;
+use crate::prompts::paynow_promise;
+use crate::replies::{
+    answer_callback, dm_edit_message_id, edit_or_send_private, message_id_opt,
+    send_force_reply_prompt,
+};
+use crate::schedule::earliest_next_bill_date;
+use crate::scheduler::catch_up;
 use crate::setup_flow::{
-    MAX_PLAN_NAME_CHARS, SETUP_SESSION_TTL_SECS, answer_callback, callback_button,
-    dm_edit_message_id, edit_or_send, edit_or_send_private, initial_next_bill_date, message_id_opt,
-    parse_cadence_value, send_force_reply_prompt, setup_session_key,
+    MAX_PLAN_NAME_CHARS, MAX_SPLIT_SEATS, MIN_SPLIT_SEATS, SETUP_SESSION_TTL_SECS,
+    parse_cadence_value, setup_session_key,
 };
 use crate::telegram_api::{
-    InlineKeyboardMarkup, ReplyMarkup, TelegramApi, TelegramCallbackQuery, TelegramMessage,
+    InlineKeyboardMarkup, TelegramApi, TelegramCallbackQuery, TelegramMessage,
 };
 
 pub(crate) const FLOW_EDITPLAN: &str = "editplan";
-const MIN_SPLIT_SEATS: u32 = 1;
-const MAX_SPLIT_SEATS: u32 = 50;
-const MIN_REMINDER_DAY: u16 = 1;
-const MAX_REMINDER_DAY: u16 = 60;
-const MAX_REMINDER_DAYS_COUNT: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,6 +47,7 @@ pub(crate) enum EditTextField {
     Reminders,
 }
 
+/// A question about a plan that waits for a typed answer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct EditPlanSession {
     pub(crate) plan_id: String,
@@ -55,267 +57,8 @@ pub(crate) struct EditPlanSession {
     pub(crate) prompt_message_id: Option<i64>,
 }
 
-/// Renders the compact single-plan `⚙️ Manage` hub summary card in Telegram HTML.
-pub fn render_edit_plan_menu(
-    plan_record: &PlanRecord,
-    members: &[PlanMember],
-    has_dm_members: bool,
-) -> String {
-    let plan = &plan_record.plan;
-    let location = plan_location_label(plan_record, has_dm_members);
-    let active_slots = count_active_slots(plan, members);
-    let share_and_seats = match (preview_member_share_cents(plan, members), plan.split_seats) {
-        (Some(share), Some(target)) => format!(
-            " ({} ea · {active_slots}/{target} seats)",
-            format_sgd_u64(share)
-        ),
-        (Some(share), None) => {
-            let unit = if active_slots == 1 { "seat" } else { "seats" };
-            format!(" ({} ea · {active_slots} {unit})", format_sgd_u64(share))
-        }
-        (None, Some(target)) => format!(" ({active_slots}/{target} seats)"),
-        (None, None) => " (Auto seats)".to_string(),
-    };
-    let host_split = if plan.host_participates {
-        "Yes"
-    } else {
-        "No (collect only)"
-    };
-    let odd_cents = match plan.rounding_mode {
-        RoundingMode::HostSafeCeil => "Round up (+1¢)",
-        RoundingMode::FairRotation => "Rotate 1¢",
-    };
-    let reminders = format_reminder_days_summary(&plan.reminder_days);
-    let next_short = format_short_date(plan.next_bill_date);
-
-    format!(
-        "<b>Manage Plan</b> — <b>{}</b> [{}]\n\
-         📍 {}\n\
-         Total: <b>{}</b>{share_and_seats}\n\
-         Next bill: {next_short} (Day {}, {})\n\
-         PayNow: <code>{}</code>\n\
-         Host split: {host_split} · Odd cents: {odd_cents}\n\
-         Reminders: {reminders}",
-        escape_html(&plan.name),
-        plan_status_label(plan.status),
-        escape_html(&location),
-        format_sgd_u64(plan.total_cents),
-        plan.anchor_day,
-        cadence_label(plan.cadence),
-        escape_html(&plan_record.paynow_proxy_mask),
-    )
-}
-
-/// Builds the frequency-first, logically grouped `⚙️ Manage` hub inline keyboard for a single plan.
-pub fn build_single_plan_edit_keyboard(
-    record: &PlanRecord,
-    bot_username: &str,
-    today_sgt: CivilDate,
-) -> InlineKeyboardMarkup {
-    let plan_id = &record.plan.id;
-    let mut rows = Vec::with_capacity(5);
-
-    let edit_btn = |label: &str, field: &str| {
-        callback_button(
-            label,
-            &CallbackAction::Edit {
-                plan_id: plan_id.clone(),
-                field: field.to_string(),
-            },
-        )
-    };
-
-    // Row 1 (Most used — Edit & Nudge): Edit Details + Remind (when Active or Paused)
-    let mut row1 = Vec::with_capacity(2);
-    if let Some(btn) = edit_btn("✏️ Edit Details", "fields") {
-        row1.push(btn);
-    }
-    if matches!(record.plan.status, PlanStatus::Active | PlanStatus::Paused)
-        && let Some(btn) = callback_button(
-            "🔔 Remind",
-            &CallbackAction::RemindNow {
-                plan_id: plan_id.clone(),
-            },
-        )
-    {
-        row1.push(btn);
-    }
-    if !row1.is_empty() {
-        rows.push(row1);
-    }
-
-    // Row 2 (Invite pair): Copy Invite + Share
-    if record.plan.status != PlanStatus::Archived {
-        rows.push(invite_button_row(
-            bot_username,
-            plan_id,
-            &record.plan.name,
-            "📋 Copy Invite",
-            "📤 Share",
-        ));
-    }
-
-    // Row 3 (Schedule pair, when Active): Skip Bill + optional Rewind Bill
-    if record.plan.status == PlanStatus::Active {
-        let can_rewind = initial_next_bill_date(today_sgt, record.plan.anchor_day)
-            .is_ok_and(|earliest| record.plan.next_bill_date > earliest);
-        let mut row3 = Vec::with_capacity(2);
-        if let Some(btn) = edit_btn("⏭ Skip Bill", "skip") {
-            row3.push(btn);
-        }
-        if can_rewind && let Some(btn) = edit_btn("⏮ Rewind Bill", "rewind") {
-            row3.push(btn);
-        }
-        if !row3.is_empty() {
-            rows.push(row3);
-        }
-    }
-
-    // Row 4 (Audit & Lifecycle): Activity + Pause/Resume
-    let mut row4 = Vec::with_capacity(2);
-    if let Some(btn) = callback_button(
-        "📜 Activity",
-        &CallbackAction::History {
-            plan_id: plan_id.clone(),
-        },
-    ) {
-        row4.push(btn);
-    }
-    let (toggle_label, toggle_field) = if record.plan.status == PlanStatus::Paused {
-        ("▶️ Resume", "resume")
-    } else {
-        ("⏸ Pause", "pause")
-    };
-    if let Some(btn) = edit_btn(toggle_label, toggle_field) {
-        row4.push(btn);
-    }
-    if !row4.is_empty() {
-        rows.push(row4);
-    }
-
-    // Row 5 (Destructive & Nav): Archive + Back
-    let mut row5 = Vec::with_capacity(2);
-    if let Some(btn) = edit_btn("🗄 Archive", "arch") {
-        row5.push(btn);
-    }
-    if let Some(btn) = callback_button(
-        "⬅️ Back",
-        &CallbackAction::Nav {
-            target: "status".to_string(),
-        },
-    ) {
-        row5.push(btn);
-    }
-    if !row5.is_empty() {
-        rows.push(row5);
-    }
-
-    InlineKeyboardMarkup {
-        inline_keyboard: rows,
-    }
-}
-
-/// Builds the 2-column logically grouped `✏️ Edit Details` sub-menu keyboard for a single plan.
-fn build_edit_details_keyboard(plan_id: &str) -> InlineKeyboardMarkup {
-    let edit_btn = |label: &str, field: &str| {
-        callback_button(
-            label,
-            &CallbackAction::Edit {
-                plan_id: plan_id.to_owned(),
-                field: field.to_string(),
-            },
-        )
-    };
-
-    let pairs = [
-        ("✏️ Name", "name", "💰 Price", "price"),
-        ("📅 Bill Day", "day", "🔁 Cadence", "cad"),
-        ("🎯 Split Seats", "seats", "👤 Host Split", "seat"),
-        ("⚖️ Odd Cents", "rnd", "🔔 Reminders", "rem"),
-        ("💳 PayNow", "paynow", "⬅️ Manage", "menu"),
-    ];
-
-    let mut rows = Vec::with_capacity(pairs.len());
-    for (left_label, left_field, right_label, right_field) in pairs {
-        let mut row = Vec::with_capacity(2);
-        if let Some(btn) = edit_btn(left_label, left_field) {
-            row.push(btn);
-        }
-        if let Some(btn) = edit_btn(right_label, right_field) {
-            row.push(btn);
-        }
-        if !row.is_empty() {
-            rows.push(row);
-        }
-    }
-
-    InlineKeyboardMarkup {
-        inline_keyboard: rows,
-    }
-}
-
-/// Builds the `/editplan` inline keyboard: full 12-control menu when 1 plan is in scope, or a
-/// clean picker with per-plan `⚙️ Edit` + Pause/Resume shortcuts when multiple plans are in scope.
-pub fn build_edit_plan_keyboard(
-    plans: &[PlanRecord],
-    bot_username: &str,
-    today_sgt: CivilDate,
-) -> InlineKeyboardMarkup {
-    if plans.len() == 1 {
-        return build_single_plan_edit_keyboard(&plans[0], bot_username, today_sgt);
-    }
-
-    let mut rows = Vec::with_capacity(plans.len() + 1);
-    for record in plans {
-        let plan_id = &record.plan.id;
-        let short = truncate_label(&record.plan.name, 16);
-        let mut row = Vec::new();
-        if let Some(btn) = callback_button(
-            format!("⚙️ Edit: {short}"),
-            &CallbackAction::Edit {
-                plan_id: plan_id.clone(),
-                field: "menu".to_string(),
-            },
-        ) {
-            row.push(btn);
-        }
-
-        let (toggle_label, toggle_field) = if record.plan.status == PlanStatus::Paused {
-            ("▶️ Resume", "resume")
-        } else {
-            ("⏸ Pause", "pause")
-        };
-        if let Some(btn) = callback_button(
-            toggle_label,
-            &CallbackAction::Edit {
-                plan_id: plan_id.clone(),
-                field: toggle_field.to_string(),
-            },
-        ) {
-            row.push(btn);
-        }
-
-        if !row.is_empty() {
-            rows.push(row);
-        }
-    }
-
-    if let Some(btn) = callback_button(
-        "📊 My Plans",
-        &CallbackAction::Nav {
-            target: "status".to_string(),
-        },
-    ) {
-        rows.push(vec![btn]);
-    }
-
-    InlineKeyboardMarkup {
-        inline_keyboard: rows,
-    }
-}
-
-/// Handles inline keyboard callbacks for the `⚙️ Edit Plan` hub (`CallbackAction::Edit`).
-pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+/// Handles one button of the Manage screens. `field` says which.
+pub(crate) async fn handle_edit_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     query: &TelegramCallbackQuery,
     plan_id: &str,
@@ -323,1509 +66,532 @@ pub async fn handle_edit_callback_with_answered<E: SqlExecutor, A: TelegramApi, 
     answered: &mut bool,
 ) -> Result<(), BotError> {
     let Some(msg) = &query.message else {
-        answer_callback(
-            ctx,
-            &query.id,
-            "Message no longer available.",
-            true,
-            answered,
-        )
-        .await?;
+        let text = "Message no longer available.";
+        return answer_callback(ctx, &query.id, text, true, answered).await;
+    };
+    let refusal = "Only the plan host can edit this plan.";
+    let Some(record) = plan_for_host(query, ctx, plan_id, refusal, answered).await? else {
         return Ok(());
     };
-
-    let chat_id = msg.chat.id;
-    let chat_id_str = chat_id.to_string();
+    let plan = &record.plan;
     let is_private = msg.chat.chat_type == "private";
-    let caller_id = query.from.id.to_string();
+    if plan.status == PlanStatus::Archived {
+        drop_question_about(ctx, msg.chat.id, query.from.id, plan_id).await?;
+        return answer_callback(ctx, &query.id, "Plan is archived.", true, answered).await;
+    }
+    let record = catch_up(ctx, record).await?;
+    let plan = &record.plan;
 
-    let Some(plan_record) = ctx.repo.get_plan(plan_id).await? else {
-        answer_callback(ctx, &query.id, "Plan not found.", true, answered).await?;
-        return Ok(());
+    let mention = format_user_mention(&plan.host_user_id, &query.from.display_name());
+    let name = escape_html(&plan.name);
+    let button = |label: &str, field: &str| edit_button(plan_id, label, field);
+
+    // Skip, Undo Skip, and Bill Sooner carry the bill date they were offered for, e.g.
+    // `skipok_2027-02-05`. If the date has moved since, the tap is a repeat or the button is old,
+    // so nothing is changed.
+    let old_date = plan.next_bill_date;
+    let (field, offered_for) = match field.split_once('_') {
+        Some((action @ ("skipok" | "rewind" | "unskip" | "sooner"), date)) => (action, Some(date)),
+        _ => (field, None),
     };
-
-    if plan_record.plan.host_user_id != caller_id
-        || (!is_private && plan_record.plan.chat_id != chat_id_str)
+    if offered_for.is_some_and(|date| date != old_date.to_string()) {
+        let toast = format!("Next bill is {}.", format_short_date(old_date));
+        return show_menu(ctx, query, msg, plan_id, &toast, answered).await;
+    }
+    if matches!(field, "skip" | "skipok" | "rewind" | "unskip" | "sooner")
+        && plan.status != PlanStatus::Active
     {
-        answer_callback(
-            ctx,
-            &query.id,
-            "Only the plan host can edit this plan.",
-            true,
-            answered,
-        )
-        .await?;
-        return Ok(());
+        let text = "Only active plans can do that.";
+        return answer_callback(ctx, &query.id, text, true, answered).await;
     }
 
-    let sess_key = setup_session_key(chat_id, query.from.id);
-    if plan_record.plan.status == PlanStatus::Archived {
-        delete_editplan_session_for_plan(ctx, &sess_key, plan_id).await?;
-        answer_callback(ctx, &query.id, "Plan is archived.", true, answered).await?;
-        return Ok(());
+    // Each of these asks for a typed answer: what it is about, the toast, and the question.
+    let question = match field {
+        "name" => Some((
+            EditTextField::Name,
+            "Reply with new plan name.",
+            format!(
+                "<b>New name for {name}</b>\n{mention}, reply with the new plan name (1–{MAX_PLAN_NAME_CHARS} chars · /cancel to stop):"
+            ),
+        )),
+        "price" => Some((
+            EditTextField::Price,
+            "Reply with new SGD total.",
+            format!(
+                "<b>New price for {name}</b> (now <b>{}</b>)\n{mention}, reply with new SGD total (e.g. <code>20.00</code> · /cancel to stop):",
+                format_sgd_u64(plan.total_cents)
+            ),
+        )),
+        "day" => Some((
+            EditTextField::AnchorDay,
+            "Reply with billing day (1–31).",
+            format!(
+                "<b>Billing day for {name}</b> (now Day {})\n{mention}, reply with a day from <code>1</code> to <code>31</code> (or /cancel):",
+                plan.anchor_day
+            ),
+        )),
+        "seats_custom" => Some((
+            EditTextField::SplitSeats,
+            "Reply with the number of people.",
+            format!(
+                "<b>👥 How many people share {name}?</b>\n{mention}, reply with a number from <code>{MIN_SPLIT_SEATS}</code> to <code>{MAX_SPLIT_SEATS}</code>, or <code>auto</code> (or /cancel):"
+            ),
+        )),
+        "paynow" => Some((
+            EditTextField::PayNow,
+            "Reply with new PayNow mobile or UEN.",
+            format!(
+                "<b>💳 PayNow for {name}</b>\n{mention}, reply with new PayNow mobile or UEN.\n{}",
+                paynow_promise(is_private)
+            ),
+        )),
+        "rem" => Some((
+            EditTextField::Reminders,
+            "Reply with reminder days or off.",
+            format!(
+                "<b>🔔 Reminders for {name}</b> (now: {})\n{mention}, how many days after the bill should reminders go out? Reply like <code>3, 7, 14</code>, or <code>off</code> (or /cancel).",
+                format_reminder_days_summary(&plan.reminder_days)
+            ),
+        )),
+        _ => None,
+    };
+    if let Some((field, toast, text)) = question {
+        answer_callback(ctx, &query.id, toast, false, answered).await?;
+        let sent = send_force_reply_prompt(ctx, msg.chat.id, &text, None).await?;
+        let session = EditPlanSession {
+            plan_id: plan_id.to_owned(),
+            field,
+            prompt_message_id: message_id_opt(&sent),
+        };
+        let key = setup_session_key(msg.chat.id, query.from.id);
+        return save_editplan_session(ctx, &key, &session).await;
     }
-
-    let mention = format_user_mention(&caller_id, &query.from.display_name());
-    let escaped_name = escape_html(&plan_record.plan.name);
 
     match field {
+        "dms" | "dmsok" => {
+            let confirmed = field == "dmsok";
+            handle_leave_group_callback(query, ctx, plan_id, confirmed, answered).await
+        }
         "menu" => {
-            let members = ctx.repo.list_plan_members(plan_id).await?;
-            let has_dm_members = plan_has_dm_members(ctx, &plan_record.plan, &members).await?;
-            let text = render_edit_plan_menu(&plan_record, &members, has_dm_members);
-            let kb =
-                build_single_plan_edit_keyboard(&plan_record, ctx.bot_username, ctx.today_sgt());
-            if let Some(mid) = dm_edit_message_id(msg) {
-                edit_or_send(ctx, &chat_id_str, mid, text, Some(kb)).await?;
-            } else {
-                let replace_in_place = msg.text.as_deref().is_some_and(|t| {
-                    t.contains("Manage Plan")
-                        || t.contains("Edit Plan")
-                        || t.contains("Edit Details")
-                        || t.contains("Recent Activity")
-                        || t.contains("Skip Next Bill?")
-                        || t.contains("Cadence for ")
-                        || t.contains("Split Seats for ")
-                        || t.contains("Archive ")
-                        || t.contains(" paused.")
-                        || t.contains(" resumed.")
-                        || t.contains(" archived.")
-                });
-                if replace_in_place {
-                    edit_or_send_private(
-                        ctx,
-                        chat_id,
-                        is_private,
-                        query.from.id,
-                        Some(&query.id),
-                        msg.message_id,
-                        text,
-                        Some(kb),
-                    )
-                    .await?;
-                } else {
-                    send_private_reply_for_callback(
-                        ctx,
-                        chat_id,
-                        is_private,
-                        Some(query.from.id),
-                        Some(&query.id),
-                        &text,
-                        None,
-                        Some(ReplyMarkup::InlineKeyboard(kb)),
-                        true,
-                    )
-                    .await?;
-                }
-            }
-            answer_callback(ctx, &query.id, "Manage plan", false, answered).await?;
+            let (text, keyboard) = render_menu(ctx, &record).await?;
+            // In a group, a message that everyone reads stays as it is.
+            let may_replace =
+                dm_edit_message_id(msg).is_some() || (!is_private && is_manage_screen(msg));
+            let message_id = if may_replace { msg.message_id } else { 0 };
+            show(ctx, query, msg, message_id, text, keyboard).await?;
+            answer_callback(ctx, &query.id, "", false, answered).await
         }
-        "fields" => {
-            let text =
-                format!("<b>✏️ Edit Details — {escaped_name}</b>\nChoose a setting to update:");
-            let kb = build_edit_details_keyboard(plan_id);
-            if let Some(mid) = dm_edit_message_id(msg) {
-                edit_or_send(ctx, &chat_id_str, mid, text, Some(kb)).await?;
-            } else {
-                edit_or_send_private(
-                    ctx,
-                    chat_id,
-                    is_private,
-                    query.from.id,
-                    Some(&query.id),
-                    msg.message_id,
-                    text,
-                    Some(kb),
-                )
-                .await?;
-            }
-            answer_callback(ctx, &query.id, "Edit details", false, answered).await?;
-        }
+        // Buttons from menus sent before the last update.
+        "fields" | "seat" | "rnd" => show_menu(ctx, query, msg, plan_id, "", answered).await,
+        "more" => show_more_settings(ctx, query, msg, plan_id, "", answered).await,
         "skip" => {
-            if plan_record.plan.status != PlanStatus::Active {
-                answer_callback(
-                    ctx,
-                    &query.id,
-                    "Only active plans can skip the next bill.",
-                    true,
-                    answered,
-                )
-                .await?;
-                return Ok(());
-            }
-            let old_date = plan_record.plan.next_bill_date;
-            let new_date = advance_cycle_date(
-                plan_record.plan.anchor_day,
-                old_date,
-                plan_record.plan.cadence,
-            )?;
-            let old_short = format_short_date(old_date);
-            let new_short = format_short_date(new_date);
+            let new_date = advance_cycle_date(plan.anchor_day, old_date, plan.cadence)?;
+            let (old_short, new_short) = (format_short_date(old_date), format_short_date(new_date));
             let text = format!(
-                "⏭ <b>Skip Next Bill?</b>\n<b>{escaped_name}</b>: <code>{old_short}</code> → <code>{new_short}</code>\nNo one will be billed for {old_short}."
+                "⏭ <b>Skip Next Bill?</b>\n<b>{name}</b>: <code>{old_short}</code> → <code>{new_short}</code>\nNo one will be billed for {old_short}."
             );
-            let mut row = Vec::new();
-            if let Some(btn) = callback_button(
-                "✅ Yes, Skip",
-                &CallbackAction::Edit {
-                    plan_id: plan_id.to_owned(),
-                    field: "skipok".to_string(),
-                },
-            ) {
-                row.push(btn);
-            }
-            if let Some(btn) = callback_button(
-                "↩️ Cancel",
-                &CallbackAction::Edit {
-                    plan_id: plan_id.to_owned(),
-                    field: "menu".to_string(),
-                },
-            ) {
-                row.push(btn);
-            }
-            let kb = InlineKeyboardMarkup {
-                inline_keyboard: if row.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![row]
-                },
-            };
-            if let Some(mid) = dm_edit_message_id(msg) {
-                edit_or_send(ctx, &chat_id_str, mid, text, Some(kb)).await?;
+            let yes = button("✅ Yes, Skip", &format!("skipok_{old_date}"));
+            let keyboard = keyboard_of([vec![yes, button("⬅️ Back", "menu")]]);
+            show(ctx, query, msg, msg.message_id, text, keyboard).await?;
+            answer_callback(ctx, &query.id, "", false, answered).await
+        }
+        "skipok" | "rewind" | "unskip" | "sooner" => {
+            let step = |date| advance_cycle_date(plan.anchor_day, date, plan.cadence);
+            let (new_date, event, still_skips) = if field == "skipok" {
+                (step(old_date)?, "bill_skipped", true)
             } else {
-                edit_or_send_private(
-                    ctx,
-                    chat_id,
-                    is_private,
-                    query.from.id,
-                    Some(&query.id),
-                    msg.message_id,
-                    text,
-                    Some(kb),
-                )
-                .await?;
+                let today = ctx.today_sgt();
+                let earliest =
+                    earliest_next_bill_date(&record, today, plan.anchor_day, plan.cadence)?;
+                if old_date <= earliest {
+                    let text = "Already on the earliest upcoming bill date.";
+                    return answer_callback(ctx, &query.id, text, true, answered).await;
+                }
+                if matches!(field, "unskip" | "rewind") {
+                    if !record.is_skipping() {
+                        let text = "No skipped bill to undo.";
+                        return show_menu(ctx, query, msg, plan_id, text, answered).await;
+                    }
+                    // Skips are undone one by one; clear `skipped_until` once back at earliest.
+                    let rewound =
+                        rewind_cycle_date(plan.anchor_day, old_date, plan.cadence)?.max(earliest);
+                    (rewound, "bill_rewound", rewound > earliest)
+                } else {
+                    if record.is_skipping() {
+                        let text = "Use Undo Skip to undo a skipped bill.";
+                        return show_menu(ctx, query, msg, plan_id, text, answered).await;
+                    }
+                    (earliest, "bill_rewound", false)
+                }
+            };
+            let patch = PlanPatch {
+                next_bill_date: Some(new_date),
+                skipped_until: Some(still_skips.then_some(new_date)),
+                only_if_next_bill_is: Some(old_date),
+                ..PlanPatch::default()
+            };
+            if !ctx.repo.update_plan(plan_id, &patch, ctx.now_iso).await? {
+                return show_menu(ctx, query, msg, plan_id, CHANGED_JUST_NOW, answered).await;
             }
-            answer_callback(ctx, &query.id, "Confirm skip", false, answered).await?;
-        }
-        "skipok" => {
-            if plan_record.plan.status != PlanStatus::Active {
-                answer_callback(
-                    ctx,
-                    &query.id,
-                    "Only active plans can skip the next bill.",
-                    true,
-                    answered,
-                )
-                .await?;
-                return Ok(());
-            }
-            let old_date = plan_record.plan.next_bill_date;
-            let new_date = advance_cycle_date(
-                plan_record.plan.anchor_day,
-                old_date,
-                plan_record.plan.cadence,
-            )?;
-            ctx.repo
-                .update_plan(
-                    plan_id,
-                    &PlanPatch {
-                        next_bill_date: Some(new_date),
-                        ..PlanPatch::default()
-                    },
-                    ctx.now_iso,
-                )
-                .await?;
-            log_plan_activity(
-                ctx,
-                plan_id,
-                "bill_skipped",
-                Some(&caller_id),
-                None,
-                None,
-                Some(format!(
-                    "{} → {}",
-                    format_short_date(old_date),
-                    format_short_date(new_date)
-                )),
-            )
-            .await;
-            let toast = format!("Skipped → next bill {}.", format_short_date(new_date));
-            rerender_single_plan_edit(
-                ctx,
-                chat_id,
-                is_private,
-                query.from.id,
-                &query.id,
-                msg.message_id,
-                plan_id,
-                &toast,
-                answered,
-            )
-            .await?;
-        }
-        "rewind" => {
-            if plan_record.plan.status != PlanStatus::Active {
-                answer_callback(
-                    ctx,
-                    &query.id,
-                    "Only active plans can rewind the bill date.",
-                    true,
-                    answered,
-                )
-                .await?;
-                return Ok(());
-            }
-            let earliest = initial_next_bill_date(ctx.today_sgt(), plan_record.plan.anchor_day)?;
-            if plan_record.plan.next_bill_date <= earliest {
-                answer_callback(
-                    ctx,
-                    &query.id,
-                    "Already on the earliest upcoming bill date.",
-                    true,
-                    answered,
-                )
-                .await?;
-                return Ok(());
-            }
-            let old_date = plan_record.plan.next_bill_date;
-            let rewound = rewind_cycle_date(
-                plan_record.plan.anchor_day,
-                old_date,
-                plan_record.plan.cadence,
-            )?
-            .max(earliest);
-            ctx.repo
-                .update_plan(
-                    plan_id,
-                    &PlanPatch {
-                        next_bill_date: Some(rewound),
-                        ..PlanPatch::default()
-                    },
-                    ctx.now_iso,
-                )
-                .await?;
-            log_plan_activity(
-                ctx,
-                plan_id,
-                "bill_rewound",
-                Some(&caller_id),
-                None,
-                None,
-                Some(format!(
-                    "{} → {}",
-                    format_short_date(old_date),
-                    format_short_date(rewound)
-                )),
-            )
-            .await;
-            let toast = format!("Rewound → next bill {}.", format_short_date(rewound));
-            rerender_single_plan_edit(
-                ctx,
-                chat_id,
-                is_private,
-                query.from.id,
-                &query.id,
-                msg.message_id,
-                plan_id,
-                &toast,
-                answered,
-            )
-            .await?;
-        }
-        "name" => {
-            answer_callback(ctx, &query.id, "Reply with new plan name.", false, answered).await?;
-            let sent = send_force_reply_prompt(
-                ctx,
-                chat_id,
-                &format!(
-                    "<b>New name for {escaped_name}</b>\n{mention}, reply with the new plan name (1–{MAX_PLAN_NAME_CHARS} chars · /cancel to stop):"
-                ),
-                None,
-            )
-            .await?;
-            save_editplan_session(
-                ctx,
-                &sess_key,
-                &EditPlanSession {
-                    plan_id: plan_id.to_owned(),
-                    field: EditTextField::Name,
-                    prompt_message_id: message_id_opt(&sent),
-                },
-            )
-            .await?;
-        }
-        "price" => {
-            answer_callback(ctx, &query.id, "Reply with new SGD total.", false, answered).await?;
-            let sent = send_force_reply_prompt(
-                ctx,
-                chat_id,
-                &format!(
-                    "<b>New price for {escaped_name}</b> (now <b>{}</b>)\n{mention}, reply with new SGD total (e.g. <code>20.00</code> · /cancel to stop):",
-                    format_sgd_u64(plan_record.plan.total_cents)
-                ),
-                None,
-            )
-            .await?;
-            save_editplan_session(
-                ctx,
-                &sess_key,
-                &EditPlanSession {
-                    plan_id: plan_id.to_owned(),
-                    field: EditTextField::Price,
-                    prompt_message_id: message_id_opt(&sent),
-                },
-            )
-            .await?;
-        }
-        "day" => {
-            answer_callback(
-                ctx,
-                &query.id,
-                "Reply with billing day (1–31).",
-                false,
-                answered,
-            )
-            .await?;
-            let sent = send_force_reply_prompt(
-                ctx,
-                chat_id,
-                &format!(
-                    "<b>Billing day for {escaped_name}</b> (now Day {})\n{mention}, reply with a day from <code>1</code> to <code>31</code> (or /cancel):",
-                    plan_record.plan.anchor_day
-                ),
-                None,
-            )
-            .await?;
-            save_editplan_session(
-                ctx,
-                &sess_key,
-                &EditPlanSession {
-                    plan_id: plan_id.to_owned(),
-                    field: EditTextField::AnchorDay,
-                    prompt_message_id: message_id_opt(&sent),
-                },
-            )
-            .await?;
+            let (old_short, new_short) = (format_short_date(old_date), format_short_date(new_date));
+            let detail = Some(format!("{old_short} → {new_short}"));
+            let host = Some(plan.host_user_id.as_str());
+            log_plan_activity(ctx, plan_id, event, host, None, None, detail).await;
+            let toast = if event == "bill_skipped" {
+                format!("Skipped → next bill {new_short}.")
+            } else if record.is_skipping() {
+                format!("Skip undone. Next bill {new_short}.")
+            } else {
+                format!("Next bill {new_short}.")
+            };
+            show_menu(ctx, query, msg, plan_id, &toast, answered).await
         }
         "cad" => {
             let text = format!(
-                "<b>🔁 Cadence for {escaped_name}</b>\nCurrent: <b>{}</b>. Choose new cadence:",
-                cadence_label(plan_record.plan.cadence)
+                "<b>🔁 How often is {name} billed?</b>\nNow: <b>{}</b>",
+                cadence_label(plan.cadence)
             );
-            let kb = edit_cadence_keyboard(plan_id);
-            edit_or_send_private(
-                ctx,
-                chat_id,
-                is_private,
-                query.from.id,
-                Some(&query.id),
-                msg.message_id,
-                text,
-                Some(kb),
-            )
-            .await?;
-            answer_callback(ctx, &query.id, "Choose cadence", false, answered).await?;
+            let keyboard = edit_cadence_keyboard(plan_id);
+            show(ctx, query, msg, msg.message_id, text, keyboard).await?;
+            answer_callback(ctx, &query.id, "", false, answered).await
         }
         "cad_monthly" | "cad_quarterly" | "cad_semiannual" | "cad_yearly" => {
-            let raw = field.strip_prefix("cad_").unwrap_or("");
-            let Some(cadence) = parse_cadence_value(raw) else {
-                answer_callback(ctx, &query.id, "Invalid cadence.", true, answered).await?;
-                return Ok(());
+            let Some(cadence) = parse_cadence_value(&field["cad_".len()..]) else {
+                return answer_callback(ctx, &query.id, "Invalid cadence.", true, answered).await;
             };
-            let next_bill_date =
-                initial_next_bill_date(ctx.today_sgt(), plan_record.plan.anchor_day)?;
-            ctx.repo
-                .update_plan(
-                    plan_id,
-                    &PlanPatch {
-                        cadence: Some(cadence),
-                        next_bill_date: Some(next_bill_date),
-                        ..PlanPatch::default()
-                    },
-                    ctx.now_iso,
-                )
-                .await?;
-            log_plan_activity(
-                ctx,
-                plan_id,
-                "plan_edited",
-                Some(&caller_id),
-                None,
-                None,
-                Some("Cadence".to_string()),
-            )
-            .await;
-            rerender_single_plan_edit(
-                ctx,
-                chat_id,
-                is_private,
-                query.from.id,
-                &query.id,
-                msg.message_id,
-                plan_id,
+            if cadence != plan.cadence {
+                // The time until the next bill is paid for already, so its date stays.
+                let patch = PlanPatch {
+                    cadence: Some(cadence),
+                    ..PlanPatch::default()
+                };
+                save_edit(ctx, &record, "Cadence", patch).await?;
+            }
+            let toast = format!(
+                "{}. The next bill is still {}, for {}.",
                 cadence_label(cadence),
-                answered,
-            )
-            .await?;
+                format_short_date(old_date),
+                format_sgd_u64(plan.total_cents)
+            );
+            show_menu(ctx, query, msg, plan_id, &toast, answered).await
         }
         "seats" => {
-            let current = match plan_record.plan.split_seats {
-                Some(n) => format!("{n} seats"),
-                None => "Auto (joined)".to_string(),
+            let current = match plan.split_seats {
+                Some(n) => format!("{n} people"),
+                None => "whoever joins".to_string(),
             };
             let text = format!(
-                "<b>🎯 Split Seats for {escaped_name}</b>\nCurrent: <b>{current}</b>.\nChoose fixed seats or Auto:"
+                "<b>👥 How many people share {name}?</b>\nNow: <b>{current}</b>\n\nPick a number to keep each share the same, even while fewer have joined."
             );
-            let kb = edit_seats_keyboard(plan_id);
-            edit_or_send_private(
-                ctx,
-                chat_id,
-                is_private,
-                query.from.id,
-                Some(&query.id),
-                msg.message_id,
-                text,
-                Some(kb),
-            )
-            .await?;
-            answer_callback(ctx, &query.id, "Choose split seats", false, answered).await?;
-        }
-        "seats_auto" => {
-            ctx.repo
-                .update_plan(
-                    plan_id,
-                    &PlanPatch {
-                        split_seats: Some(None),
-                        ..PlanPatch::default()
-                    },
-                    ctx.now_iso,
-                )
-                .await?;
-            log_plan_activity(
-                ctx,
-                plan_id,
-                "plan_edited",
-                Some(&caller_id),
-                None,
-                None,
-                Some("Seats".to_string()),
-            )
-            .await;
-            rerender_single_plan_edit(
-                ctx,
-                chat_id,
-                is_private,
-                query.from.id,
-                &query.id,
-                msg.message_id,
-                plan_id,
-                "Split seats: Auto",
-                answered,
-            )
-            .await?;
-        }
-        "seats_custom" => {
-            answer_callback(
-                ctx,
-                &query.id,
-                "Reply with number of seats (1–50).",
-                false,
-                answered,
-            )
-            .await?;
-            let sent = send_force_reply_prompt(
-                ctx,
-                chat_id,
-                &format!(
-                    "<b>Split Seats for {escaped_name}</b>\n{mention}, reply with a number from <code>{MIN_SPLIT_SEATS}</code> to <code>{MAX_SPLIT_SEATS}</code>, or <code>auto</code> (or /cancel):"
-                ),
-                None,
-            )
-            .await?;
-            save_editplan_session(
-                ctx,
-                &sess_key,
-                &EditPlanSession {
-                    plan_id: plan_id.to_owned(),
-                    field: EditTextField::SplitSeats,
-                    prompt_message_id: message_id_opt(&sent),
-                },
-            )
-            .await?;
+            let keyboard = edit_seats_keyboard(plan_id);
+            show(ctx, query, msg, msg.message_id, text, keyboard).await?;
+            answer_callback(ctx, &query.id, "", false, answered).await
         }
         other if other.starts_with("seats_") => {
-            let parsed = other
-                .strip_prefix("seats_")
-                .and_then(|n| n.parse::<u32>().ok())
-                .filter(|n| (MIN_SPLIT_SEATS..=MAX_SPLIT_SEATS).contains(n));
-            let Some(seats) = parsed else {
-                answer_callback(ctx, &query.id, "Invalid seats option.", true, answered).await?;
-                return Ok(());
+            let (seats, toast) = match &other["seats_".len()..] {
+                "auto" => (None, "Split between whoever joins".to_owned()),
+                n => {
+                    let n = n.parse::<u32>().ok();
+                    let n = n.filter(|n| (MIN_SPLIT_SEATS..=MAX_SPLIT_SEATS).contains(n));
+                    let Some(n) = n else {
+                        let text = "Invalid seats option.";
+                        return answer_callback(ctx, &query.id, text, true, answered).await;
+                    };
+                    (Some(n), format!("Split between {n}"))
+                }
             };
-            ctx.repo
-                .update_plan(
-                    plan_id,
-                    &PlanPatch {
-                        split_seats: Some(Some(seats)),
-                        ..PlanPatch::default()
-                    },
-                    ctx.now_iso,
-                )
-                .await?;
-            log_plan_activity(
-                ctx,
-                plan_id,
-                "plan_edited",
-                Some(&caller_id),
-                None,
-                None,
-                Some("Seats".to_string()),
-            )
-            .await;
-            let toast = format!("Split seats: {seats}");
-            rerender_single_plan_edit(
-                ctx,
-                chat_id,
-                is_private,
-                query.from.id,
-                &query.id,
-                msg.message_id,
-                plan_id,
-                &toast,
-                answered,
-            )
-            .await?;
+            let patch = PlanPatch {
+                split_seats: Some(seats),
+                ..PlanPatch::default()
+            };
+            save_edit(ctx, &record, "Seats", patch).await?;
+            show_menu(ctx, query, msg, plan_id, &toast, answered).await
         }
-        "paynow" => {
-            answer_callback(
-                ctx,
-                &query.id,
-                "Reply with new PayNow mobile or UEN.",
-                false,
-                answered,
-            )
-            .await?;
-            let sent = send_force_reply_prompt(
-                ctx,
-                chat_id,
-                &format!(
-                    "<b>💳 PayNow for {escaped_name}</b>\n{mention}, reply with new PayNow mobile or UEN.\n<i>Auto-deleted &amp; encrypted.</i>"
-                ),
-                None,
-            )
-            .await?;
-            save_editplan_session(
-                ctx,
-                &sess_key,
-                &EditPlanSession {
-                    plan_id: plan_id.to_owned(),
-                    field: EditTextField::PayNow,
-                    prompt_message_id: message_id_opt(&sent),
-                },
-            )
-            .await?;
-        }
-        "seat" => {
-            let new_host_participates = !plan_record.plan.host_participates;
-            ctx.repo
-                .update_plan(
-                    plan_id,
-                    &PlanPatch {
-                        host_participates: Some(new_host_participates),
-                        ..PlanPatch::default()
-                    },
-                    ctx.now_iso,
-                )
-                .await?;
-            ctx.repo
-                .upsert_plan_member(
-                    plan_id,
-                    &plan_record.plan.host_user_id,
-                    if new_host_participates {
-                        MemberStatus::Active
-                    } else {
-                        MemberStatus::Removed
-                    },
-                    ctx.now_iso,
-                )
-                .await?;
-            log_plan_activity(
-                ctx,
-                plan_id,
-                "plan_edited",
-                Some(&caller_id),
-                None,
-                None,
-                Some("Host split".to_string()),
-            )
-            .await;
-            let toast = if new_host_participates {
-                "Host split: ON"
+        // The button names the value it sets, so that a double tap does not flip it back.
+        "seat_yes" | "seat_no" => {
+            let pays = field == "seat_yes";
+            let (status, toast) = if pays {
+                (MemberStatus::Active, "You now pay a share.")
             } else {
-                "Host split: OFF"
-            };
-            rerender_single_plan_edit(
-                ctx,
-                chat_id,
-                is_private,
-                query.from.id,
-                &query.id,
-                msg.message_id,
-                plan_id,
-                toast,
-                answered,
-            )
-            .await?;
-        }
-        "rnd" => {
-            let new_rounding = match plan_record.plan.rounding_mode {
-                RoundingMode::HostSafeCeil => RoundingMode::FairRotation,
-                RoundingMode::FairRotation => RoundingMode::HostSafeCeil,
+                (MemberStatus::Removed, "You no longer pay a share.")
             };
             ctx.repo
-                .update_plan(
-                    plan_id,
-                    &PlanPatch {
-                        rounding_mode: Some(new_rounding),
-                        ..PlanPatch::default()
-                    },
-                    ctx.now_iso,
-                )
+                .upsert_plan_member(plan_id, &plan.host_user_id, status, ctx.now_iso)
                 .await?;
-            log_plan_activity(
-                ctx,
-                plan_id,
-                "plan_edited",
-                Some(&caller_id),
-                None,
-                None,
-                Some("Odd cents".to_string()),
-            )
-            .await;
-            let toast = match new_rounding {
-                RoundingMode::HostSafeCeil => "Round up (+1¢)",
-                RoundingMode::FairRotation => "Rotate 1¢ each cycle",
+            let patch = PlanPatch {
+                host_participates: Some(pays),
+                ..PlanPatch::default()
             };
-            rerender_single_plan_edit(
-                ctx,
-                chat_id,
-                is_private,
-                query.from.id,
-                &query.id,
-                msg.message_id,
-                plan_id,
-                toast,
-                answered,
-            )
-            .await?;
+            save_edit(ctx, &record, "Host share", patch).await?;
+            show_menu(ctx, query, msg, plan_id, toast, answered).await
         }
-        "rem" => {
-            answer_callback(
-                ctx,
-                &query.id,
-                "Reply with reminder days or off.",
-                false,
-                answered,
-            )
-            .await?;
-            let current = format_reminder_days_summary(&plan_record.plan.reminder_days);
-            let sent = send_force_reply_prompt(
-                ctx,
-                chat_id,
-                &format!(
-                    "<b>🔔 Reminders for {escaped_name}</b> (now: {current})\n{mention}, reply with reminder days after bill (e.g. <code>3, 7, 14</code>) or <code>off</code> (or /cancel):"
-                ),
-                None,
-            )
-            .await?;
-            save_editplan_session(
-                ctx,
-                &sess_key,
-                &EditPlanSession {
-                    plan_id: plan_id.to_owned(),
-                    field: EditTextField::Reminders,
-                    prompt_message_id: message_id_opt(&sent),
-                },
-            )
-            .await?;
+        "rnd_up" | "rnd_turns" => {
+            let (mode, toast) = if field == "rnd_up" {
+                (RoundingMode::HostSafeCeil, "Everyone rounds up 1¢.")
+            } else {
+                let toast = "You all take turns paying the extra 1¢.";
+                (RoundingMode::FairRotation, toast)
+            };
+            let patch = PlanPatch {
+                rounding_mode: Some(mode),
+                ..PlanPatch::default()
+            };
+            save_edit(ctx, &record, "Odd cents", patch).await?;
+            show_more_settings(ctx, query, msg, plan_id, toast, answered).await
+        }
+        // An old button must not run a resume on a plan that is already active, because that would
+        // step over a bill that is due but not sent yet.
+        "pause" if plan.status == PlanStatus::Paused => {
+            let toast = "Plan is already paused.";
+            show_menu(ctx, query, msg, plan_id, toast, answered).await
+        }
+        "resume" if plan.status == PlanStatus::Active => {
+            let toast = "Plan is already active.";
+            show_menu(ctx, query, msg, plan_id, toast, answered).await
         }
         "pause" => {
-            ctx.repo
-                .update_plan(
-                    plan_id,
-                    &PlanPatch {
-                        status: Some(PlanStatus::Paused),
-                        ..PlanPatch::default()
-                    },
-                    ctx.now_iso,
-                )
-                .await?;
-            log_plan_activity(
-                ctx,
-                plan_id,
-                "plan_paused",
-                Some(&caller_id),
-                None,
-                None,
-                None,
-            )
-            .await;
-            let remaining =
-                reload_hosted_plans_in_scope(ctx, &chat_id_str, is_private, &caller_id).await?;
-            let from_single_menu = msg.text.as_deref().is_some_and(|t| t.contains("PayNow:"));
-            if remaining.len() > 1 && !from_single_menu {
-                let text = format!("<b>Edit Plan</b>\n⏸ <b>{escaped_name}</b> paused.");
-                let kb = build_edit_plan_keyboard(&remaining, ctx.bot_username, ctx.today_sgt());
-                edit_or_send_private(
-                    ctx,
-                    chat_id,
-                    is_private,
-                    query.from.id,
-                    Some(&query.id),
-                    msg.message_id,
-                    text,
-                    Some(kb),
-                )
-                .await?;
-                answer_callback(ctx, &query.id, "Plan paused.", false, answered).await?;
-            } else {
-                rerender_single_plan_edit(
-                    ctx,
-                    chat_id,
-                    is_private,
-                    query.from.id,
-                    &query.id,
-                    msg.message_id,
-                    plan_id,
-                    "Plan paused.",
-                    answered,
-                )
-                .await?;
-            }
+            save_status(ctx, &record, PlanStatus::Paused, None).await?;
+            show_menu(ctx, query, msg, plan_id, "Plan paused.", answered).await
         }
         "resume" => {
-            let today = ctx.today_sgt();
-            let mut next_bill_date = plan_record.plan.next_bill_date;
-            while next_bill_date < today {
-                next_bill_date = advance_cycle_date(
-                    plan_record.plan.anchor_day,
-                    next_bill_date,
-                    plan_record.plan.cadence,
-                )?;
+            let mut next = old_date;
+            while next < ctx.today_sgt() {
+                next = advance_cycle_date(plan.anchor_day, next, plan.cadence)?;
             }
-
-            ctx.repo
-                .update_plan(
-                    plan_id,
-                    &PlanPatch {
-                        status: Some(PlanStatus::Active),
-                        next_bill_date: Some(next_bill_date),
-                        ..PlanPatch::default()
-                    },
-                    ctx.now_iso,
-                )
-                .await?;
-            log_plan_activity(
-                ctx,
-                plan_id,
-                "plan_resumed",
-                Some(&caller_id),
-                None,
-                None,
-                None,
-            )
-            .await;
-
-            let remaining =
-                reload_hosted_plans_in_scope(ctx, &chat_id_str, is_private, &caller_id).await?;
-            let from_single_menu = msg.text.as_deref().is_some_and(|t| t.contains("PayNow:"));
-            if remaining.len() > 1 && !from_single_menu {
-                let text = format!(
-                    "<b>Edit Plan</b>\n▶️ <b>{escaped_name}</b> resumed. Next bill: <code>{next_bill_date}</code>."
-                );
-                let kb = build_edit_plan_keyboard(&remaining, ctx.bot_username, ctx.today_sgt());
-                edit_or_send_private(
-                    ctx,
-                    chat_id,
-                    is_private,
-                    query.from.id,
-                    Some(&query.id),
-                    msg.message_id,
-                    text,
-                    Some(kb),
-                )
-                .await?;
-                answer_callback(ctx, &query.id, "Plan resumed.", false, answered).await?;
-            } else {
-                rerender_single_plan_edit(
-                    ctx,
-                    chat_id,
-                    is_private,
-                    query.from.id,
-                    &query.id,
-                    msg.message_id,
-                    plan_id,
-                    "Plan resumed.",
-                    answered,
-                )
-                .await?;
-            }
+            save_status(ctx, &record, PlanStatus::Active, Some(next)).await?;
+            show_menu(ctx, query, msg, plan_id, "Plan resumed.", answered).await
         }
-        "arch" | "archive" => {
-            let text = format!(
-                "⚠️ Archive <b>{escaped_name}</b>?\nNo more bills or reminders will be sent."
-            );
-            let mut row = Vec::new();
-            if let Some(btn) = callback_button(
-                "🗄 Yes, Archive",
-                &CallbackAction::Edit {
-                    plan_id: plan_id.to_owned(),
-                    field: "archok".to_string(),
-                },
-            ) {
-                row.push(btn);
-            }
-            if let Some(btn) = callback_button(
-                "↩️ Cancel",
-                &CallbackAction::Edit {
-                    plan_id: plan_id.to_owned(),
-                    field: "menu".to_string(),
-                },
-            ) {
-                row.push(btn);
-            }
-            let kb = InlineKeyboardMarkup {
-                inline_keyboard: if row.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![row]
-                },
+        "arch" => {
+            let entries = ctx.repo.list_ledger_entries(plan_id).await?;
+            let outstanding = compute_member_balances(&entries)?
+                .values()
+                .filter(|&&cents| cents > 0)
+                .fold(0_i64, |sum, &cents| sum.saturating_add(cents));
+            let unpaid = if outstanding > 0 {
+                format!(
+                    "\n\n<b>{}</b> is still unpaid. The plan stays in /status until you settle it.",
+                    format_sgd(outstanding)
+                )
+            } else {
+                String::new()
             };
-            edit_or_send_private(
-                ctx,
-                chat_id,
-                is_private,
-                query.from.id,
-                Some(&query.id),
-                msg.message_id,
-                text,
-                Some(kb),
-            )
-            .await?;
-            answer_callback(ctx, &query.id, "Confirm archive?", false, answered).await?;
+            let text = format!(
+                "⚠️ Archive <b>{name}</b>?\nNo more bills or reminders will be sent, and you can't undo this. To stop for a while, use Pause.{unpaid}"
+            );
+            let yes = button("🗄 Yes, Archive", "archok");
+            let keyboard = keyboard_of([vec![yes, button("⬅️ Back", "more")]]);
+            show(ctx, query, msg, msg.message_id, text, keyboard).await?;
+            answer_callback(ctx, &query.id, "", false, answered).await
         }
         "archok" => {
-            ctx.repo
-                .update_plan(
-                    plan_id,
-                    &PlanPatch {
-                        status: Some(PlanStatus::Archived),
-                        ..PlanPatch::default()
-                    },
-                    ctx.now_iso,
-                )
-                .await?;
-            log_plan_activity(
-                ctx,
-                plan_id,
-                "plan_archived",
-                Some(&caller_id),
-                None,
-                None,
-                None,
-            )
-            .await;
-            delete_editplan_session_for_plan(ctx, &sess_key, plan_id).await?;
+            save_status(ctx, &record, PlanStatus::Archived, None).await?;
+            drop_question_about(ctx, msg.chat.id, query.from.id, plan_id).await?;
 
-            let remaining =
-                reload_hosted_plans_in_scope(ctx, &chat_id_str, is_private, &caller_id).await?;
-            let text = if remaining.len() == 1 {
-                let members = ctx.repo.list_plan_members(&remaining[0].plan.id).await?;
-                let has_dm_members = plan_has_dm_members(ctx, &remaining[0].plan, &members).await?;
-                format!(
-                    "🗄 <b>{escaped_name}</b> archived.\n\n{}",
-                    render_edit_plan_menu(&remaining[0], &members, has_dm_members)
-                )
-            } else if remaining.len() > 1 {
-                format!("<b>Edit Plan</b>\n🗄 <b>{escaped_name}</b> archived.")
+            let chat_id = msg.chat.id.to_string();
+            let host = &plan.host_user_id;
+            let mut others = if is_private {
+                ctx.repo.list_plans_for_user(host).await?
             } else {
-                format!("🗄 <b>{escaped_name}</b> archived.")
+                ctx.repo.list_plans_by_chat(&chat_id, false).await?
             };
-            let kb = build_edit_plan_keyboard(&remaining, ctx.bot_username, ctx.today_sgt());
-            edit_or_send_private(
-                ctx,
-                chat_id,
-                is_private,
-                query.from.id,
-                Some(&query.id),
-                msg.message_id,
-                text,
-                Some(kb),
-            )
-            .await?;
-            answer_callback(ctx, &query.id, "Plan archived.", false, answered).await?;
+            others
+                .retain(|p| p.plan.host_user_id == *host && p.plan.status != PlanStatus::Archived);
+            let text = match &others[..] {
+                [] => format!("🗄 <b>{name}</b> archived."),
+                [only] => {
+                    let (menu, _) = render_menu(ctx, only).await?;
+                    format!("🗄 <b>{name}</b> archived.\n\n{menu}")
+                }
+                _ => format!("<b>Manage Plan</b>\n🗄 <b>{name}</b> archived."),
+            };
+            let keyboard = build_edit_plan_keyboard(&others, ctx.today_sgt());
+            show(ctx, query, msg, msg.message_id, text, keyboard).await?;
+            answer_callback(ctx, &query.id, "Plan archived.", false, answered).await
         }
         _ => {
-            answer_callback(ctx, &query.id, "Unknown action.", true, answered).await?;
+            let text = "This button is from an old menu. Send /editplan for a new one.";
+            answer_callback(ctx, &query.id, text, true, answered).await
         }
     }
-
-    Ok(())
 }
 
-/// Handles a text reply belonging to an active `⚙️ Edit Plan` text session.
-pub(crate) async fn handle_editplan_text_step<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+/// Returns whether a message in a group is one of these screens, and not one that others read.
+fn is_manage_screen(msg: &TelegramMessage) -> bool {
+    const PREFIXES: [&str; 9] = [
+        "Manage Plan — ",
+        "⚙️ Manage Plan",
+        "🔁 How often is ",
+        "👥 How many people share ",
+        "⏭ Skip Next Bill?",
+        "⚠️ Archive ",
+        "💬 Use ",
+        "📜 Recent Activity",
+        "🔔 Reminders",
+    ];
+    let raw_first = msg
+        .text
+        .as_deref()
+        .unwrap_or_default()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let first_line = raw_first
+        .strip_prefix("<b>")
+        .and_then(|s| s.strip_suffix("</b>"))
+        .unwrap_or(raw_first);
+    first_line == "Manage Plan"
+        || PREFIXES.iter().any(|prefix| first_line.starts_with(prefix))
+        || ((first_line.starts_with("⏸ ")
+            || first_line.starts_with("▶️ ")
+            || first_line.starts_with("🗄 "))
+            && (first_line.ends_with(" paused.")
+                || first_line.ends_with(" resumed.")
+                || first_line.ends_with(" archived.")))
+}
+
+pub(crate) const CHANGED_JUST_NOW: &str = "The plan changed just now. Please try again.";
+
+/// Saves a change the host made, and notes `what` changed in the plan's activity. Returns `false`
+/// if the patch was meant for another next bill date.
+pub(crate) async fn save_edit<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
-    msg: &TelegramMessage,
-    user_id: i64,
-    session_key: &str,
-    mut edit_session: EditPlanSession,
-    text: &str,
+    record: &PlanRecord,
+    what: &str,
+    patch: PlanPatch,
 ) -> Result<bool, BotError> {
-    let chat_id = msg.chat.id;
-    let chat_id_str = chat_id.to_string();
-    let is_private = msg.chat.chat_type == "private";
-
-    // Privacy hygiene: delete any PayNow reply IMMEDIATELY before doing anything else.
-    let manual_delete_note = if edit_session.field == EditTextField::PayNow {
-        let delete_failed = ctx
-            .api
-            .delete_message(&chat_id_str, msg.message_id)
-            .await
-            .is_err();
-        if delete_failed && !is_private {
-            "\n⚠️ Couldn't auto-delete — please delete your message."
-        } else {
-            ""
-        }
-    } else {
-        ""
-    };
-    let reply_to = if edit_session.field == EditTextField::PayNow {
-        None
-    } else {
-        Some(msg.message_id)
-    };
-
-    let Some(plan_record) = ctx.repo.get_plan(&edit_session.plan_id).await? else {
-        ctx.repo.delete_setup_session(session_key).await?;
-        send_private_reply(
-            ctx,
-            chat_id,
-            is_private,
-            Some(user_id),
-            &format!("Plan not found.{manual_delete_note}"),
-            reply_to,
-            None,
-            true,
-        )
-        .await?;
-        return Ok(true);
-    };
-
-    let user_id_str = user_id.to_string();
-    if plan_record.plan.host_user_id != user_id_str
-        || (!is_private && plan_record.plan.chat_id != chat_id_str)
-    {
-        ctx.repo.delete_setup_session(session_key).await?;
-        send_private_reply(
-            ctx,
-            chat_id,
-            is_private,
-            Some(user_id),
-            &format!("Only the plan host can edit this plan.{manual_delete_note}"),
-            reply_to,
-            None,
-            true,
-        )
-        .await?;
-        return Ok(true);
+    let plan = &record.plan;
+    if !ctx.repo.update_plan(&plan.id, &patch, ctx.now_iso).await? {
+        return Ok(false);
     }
-
-    if plan_record.plan.status == PlanStatus::Archived {
-        ctx.repo.delete_setup_session(session_key).await?;
-        send_private_reply(
-            ctx,
-            chat_id,
-            is_private,
-            Some(user_id),
-            &format!(
-                "<b>{}</b> is archived and can't be edited.{manual_delete_note}",
-                escape_html(&plan_record.plan.name)
-            ),
-            reply_to,
-            None,
-            true,
-        )
-        .await?;
-        return Ok(true);
-    }
-
-    let plan_id = plan_record.plan.id.clone();
-    let display_name = msg
-        .from
-        .as_ref()
-        .map(crate::telegram_api::TelegramUser::display_name)
-        .unwrap_or_else(|| format!("User {user_id}"));
-    let mention = format_user_mention(&user_id_str, &display_name);
-
-    let confirmation = match edit_session.field {
-        EditTextField::Name => {
-            let char_count = text.chars().count();
-            if text.is_empty() || char_count > MAX_PLAN_NAME_CHARS {
-                let sent = send_force_reply_prompt(
-                    ctx,
-                    chat_id,
-                    &format!("Enter a plan name (1–{MAX_PLAN_NAME_CHARS} chars, or /cancel)."),
-                    reply_to,
-                )
-                .await?;
-                edit_session.prompt_message_id = message_id_opt(&sent);
-                save_editplan_session(ctx, session_key, &edit_session).await?;
-                return Ok(true);
-            }
-            ctx.repo
-                .update_plan(
-                    &plan_id,
-                    &PlanPatch {
-                        name: Some(text.to_owned()),
-                        ..PlanPatch::default()
-                    },
-                    ctx.now_iso,
-                )
-                .await?;
-            log_plan_activity(
-                ctx,
-                &plan_id,
-                "plan_edited",
-                Some(&user_id_str),
-                None,
-                None,
-                Some("Name".to_string()),
-            )
-            .await;
-            format!("✅ Renamed to <b>{}</b>.", escape_html(text))
-        }
-        EditTextField::Price => {
-            let Some(cents) = parse_sgd_to_cents(text) else {
-                let sent = send_force_reply_prompt(
-                    ctx,
-                    chat_id,
-                    "Invalid SGD amount. Reply with a number like <code>20.00</code> (or /cancel).",
-                    reply_to,
-                )
-                .await?;
-                edit_session.prompt_message_id = message_id_opt(&sent);
-                save_editplan_session(ctx, session_key, &edit_session).await?;
-                return Ok(true);
-            };
-            ctx.repo
-                .update_plan(
-                    &plan_id,
-                    &PlanPatch {
-                        total_cents: Some(cents),
-                        ..PlanPatch::default()
-                    },
-                    ctx.now_iso,
-                )
-                .await?;
-            log_plan_activity(
-                ctx,
-                &plan_id,
-                "plan_edited",
-                Some(&user_id_str),
-                None,
-                i64::try_from(cents).ok(),
-                Some("Price".to_string()),
-            )
-            .await;
-            format!(
-                "✅ <b>{}</b> updated to <b>{}</b>.",
-                escape_html(&plan_record.plan.name),
-                format_sgd_u64(cents)
-            )
-        }
-        EditTextField::AnchorDay => {
-            let parsed_day = text.parse::<u8>().ok().filter(|d| (1..=31).contains(d));
-            let Some(day) = parsed_day else {
-                let sent = send_force_reply_prompt(
-                    ctx,
-                    chat_id,
-                    "Reply with a day from <code>1</code> to <code>31</code> (or /cancel).",
-                    reply_to,
-                )
-                .await?;
-                edit_session.prompt_message_id = message_id_opt(&sent);
-                save_editplan_session(ctx, session_key, &edit_session).await?;
-                return Ok(true);
-            };
-            let next_bill_date = initial_next_bill_date(ctx.today_sgt(), day)?;
-            ctx.repo
-                .update_plan(
-                    &plan_id,
-                    &PlanPatch {
-                        anchor_day: Some(day),
-                        next_bill_date: Some(next_bill_date),
-                        ..PlanPatch::default()
-                    },
-                    ctx.now_iso,
-                )
-                .await?;
-            log_plan_activity(
-                ctx,
-                &plan_id,
-                "plan_edited",
-                Some(&user_id_str),
-                None,
-                None,
-                Some("Bill day".to_string()),
-            )
-            .await;
-            format!(
-                "✅ Bill day set to <b>Day {day}</b> (next bill <code>{next_bill_date}</code>)."
-            )
-        }
-        EditTextField::SplitSeats => {
-            let parsed = if text.eq_ignore_ascii_case("auto") {
-                Some(None)
-            } else {
-                text.parse::<u32>()
-                    .ok()
-                    .filter(|n| (MIN_SPLIT_SEATS..=MAX_SPLIT_SEATS).contains(n))
-                    .map(Some)
-            };
-            let Some(split_seats) = parsed else {
-                let sent = send_force_reply_prompt(
-                    ctx,
-                    chat_id,
-                    &format!(
-                        "Reply with a number from <code>{MIN_SPLIT_SEATS}</code> to <code>{MAX_SPLIT_SEATS}</code>, or <code>auto</code> (or /cancel)."
-                    ),
-                    reply_to,
-                )
-                .await?;
-                edit_session.prompt_message_id = message_id_opt(&sent);
-                save_editplan_session(ctx, session_key, &edit_session).await?;
-                return Ok(true);
-            };
-            ctx.repo
-                .update_plan(
-                    &plan_id,
-                    &PlanPatch {
-                        split_seats: Some(split_seats),
-                        ..PlanPatch::default()
-                    },
-                    ctx.now_iso,
-                )
-                .await?;
-            log_plan_activity(
-                ctx,
-                &plan_id,
-                "plan_edited",
-                Some(&user_id_str),
-                None,
-                None,
-                Some("Seats".to_string()),
-            )
-            .await;
-            match split_seats {
-                Some(n) => format!("✅ Split seats set to <b>{n}</b>."),
-                None => "✅ Split seats set to <b>Auto (joined)</b>.".to_string(),
-            }
-        }
-        EditTextField::PayNow => {
-            let Ok(proxy) = PayNowProxy::parse(text) else {
-                let sent = send_force_reply_prompt(
-                    ctx,
-                    chat_id,
-                    &format!(
-                        "{mention}, enter a valid SG mobile (8 digits starting with 8 or 9) or UEN.{manual_delete_note}"
-                    ),
-                    None,
-                )
-                .await?;
-                edit_session.prompt_message_id = message_id_opt(&sent);
-                save_editplan_session(ctx, session_key, &edit_session).await?;
-                return Ok(true);
-            };
-            let masked = proxy.mask();
-            ctx.repo
-                .update_plan(
-                    &plan_id,
-                    &PlanPatch {
-                        proxy: Some(proxy),
-                        ..PlanPatch::default()
-                    },
-                    ctx.now_iso,
-                )
-                .await?;
-            log_plan_activity(
-                ctx,
-                &plan_id,
-                "plan_edited",
-                Some(&user_id_str),
-                None,
-                None,
-                Some("PayNow".to_string()),
-            )
-            .await;
-            format!(
-                "✅ PayNow updated to <code>{}</code>.{manual_delete_note}",
-                escape_html(&masked)
-            )
-        }
-        EditTextField::Reminders => {
-            let Some(days) = parse_reminder_days(text) else {
-                let sent = send_force_reply_prompt(
-                    ctx,
-                    chat_id,
-                    &format!(
-                        "Reply with 1–{MAX_REMINDER_DAYS_COUNT} days ({MIN_REMINDER_DAY}–{MAX_REMINDER_DAY}, e.g. <code>3, 7, 14</code>) or <code>off</code> (or /cancel)."
-                    ),
-                    reply_to,
-                )
-                .await?;
-                edit_session.prompt_message_id = message_id_opt(&sent);
-                save_editplan_session(ctx, session_key, &edit_session).await?;
-                return Ok(true);
-            };
-            let summary = format_reminder_days_summary(&days);
-            ctx.repo
-                .update_plan(
-                    &plan_id,
-                    &PlanPatch {
-                        reminder_days: Some(days),
-                        ..PlanPatch::default()
-                    },
-                    ctx.now_iso,
-                )
-                .await?;
-            log_plan_activity(
-                ctx,
-                &plan_id,
-                "plan_edited",
-                Some(&user_id_str),
-                None,
-                None,
-                Some("Reminders".to_string()),
-            )
-            .await;
-            format!("✅ Reminders updated to <b>{summary}</b>.")
-        }
-    };
-
-    ctx.repo.delete_setup_session(session_key).await?;
-
-    if let Some(updated) = ctx.repo.get_plan(&plan_id).await? {
-        let members = ctx.repo.list_plan_members(&plan_id).await?;
-        let has_dm_members = plan_has_dm_members(ctx, &updated.plan, &members).await?;
-        let menu_text = render_edit_plan_menu(&updated, &members, has_dm_members);
-        let kb = build_single_plan_edit_keyboard(&updated, ctx.bot_username, ctx.today_sgt());
-        send_private_reply(
-            ctx,
-            chat_id,
-            is_private,
-            Some(user_id),
-            &format!("{confirmation}\n\n{menu_text}"),
-            reply_to,
-            Some(ReplyMarkup::InlineKeyboard(kb)),
-            true,
-        )
-        .await?;
-    } else {
-        send_private_reply(
-            ctx,
-            chat_id,
-            is_private,
-            Some(user_id),
-            &confirmation,
-            reply_to,
-            None,
-            true,
-        )
-        .await?;
-    }
-
+    let host = Some(plan.host_user_id.as_str());
+    let new_price = patch.total_cents.and_then(|cents| cents.try_into().ok());
+    let what = Some(what.to_owned());
+    log_plan_activity(ctx, &plan.id, "plan_edited", host, None, new_price, what).await;
     Ok(true)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn rerender_single_plan_edit<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+async fn save_status<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
-    chat_id: i64,
-    is_private: bool,
-    caller_user_id: i64,
-    callback_query_id: &str,
+    record: &PlanRecord,
+    status: PlanStatus,
+    next_bill_date: Option<ledger_core::CivilDate>,
+) -> Result<(), BotError> {
+    let plan = &record.plan;
+    let patch = PlanPatch {
+        status: Some(status),
+        next_bill_date,
+        ..PlanPatch::default()
+    };
+    ctx.repo.update_plan(&plan.id, &patch, ctx.now_iso).await?;
+    let event = match status {
+        PlanStatus::Active => "plan_resumed",
+        PlanStatus::Paused => "plan_paused",
+        PlanStatus::Archived => "plan_archived",
+    };
+    let host = Some(plan.host_user_id.as_str());
+    log_plan_activity(ctx, &plan.id, event, host, None, None, None).await;
+    Ok(())
+}
+
+/// Puts a screen in place of the one that was tapped, or in a new message if `message_id` is 0.
+async fn show<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    query: &TelegramCallbackQuery,
+    msg: &TelegramMessage,
     message_id: i64,
+    text: String,
+    keyboard: InlineKeyboardMarkup,
+) -> Result<(), BotError> {
+    edit_or_send_private(
+        ctx,
+        msg.chat.id,
+        msg.chat.chat_type == "private",
+        query.from.id,
+        Some(&query.id),
+        message_id,
+        text,
+        Some(keyboard),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Writes the Manage screen of one plan.
+pub(crate) async fn render_menu<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    record: &PlanRecord,
+) -> Result<(String, InlineKeyboardMarkup), BotError> {
+    let members = ctx.repo.list_plan_members(&record.plan.id).await?;
+    let has_dm_members = plan_has_dm_members(ctx, &record.plan, &members).await?;
+    let text = render_edit_plan_menu(record, &members, has_dm_members);
+    Ok((
+        text,
+        build_single_plan_edit_keyboard(record, ctx.today_sgt()),
+    ))
+}
+
+/// Shows the Manage screen with the values as they are now.
+async fn show_menu<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    query: &TelegramCallbackQuery,
+    msg: &TelegramMessage,
     plan_id: &str,
     toast: &str,
     answered: &mut bool,
 ) -> Result<(), BotError> {
-    if let Some(updated) = ctx.repo.get_plan(plan_id).await? {
-        let members = ctx.repo.list_plan_members(plan_id).await?;
-        let has_dm_members = plan_has_dm_members(ctx, &updated.plan, &members).await?;
-        let text = render_edit_plan_menu(&updated, &members, has_dm_members);
-        let kb = build_single_plan_edit_keyboard(&updated, ctx.bot_username, ctx.today_sgt());
-        edit_or_send_private(
-            ctx,
-            chat_id,
-            is_private,
-            caller_user_id,
-            Some(callback_query_id),
-            message_id,
-            text,
-            Some(kb),
-        )
-        .await?;
+    if let Some(record) = ctx.repo.get_plan(plan_id).await? {
+        let (text, keyboard) = render_menu(ctx, &record).await?;
+        // The change is already saved. Reporting a failed redraw as an error would invite a second
+        // tap.
+        let _ = show(ctx, query, msg, msg.message_id, text, keyboard).await;
     }
-    answer_callback(ctx, callback_query_id, toast, false, answered).await
+    answer_callback(ctx, &query.id, toast, false, answered).await
 }
 
-fn edit_cadence_keyboard(plan_id: &str) -> InlineKeyboardMarkup {
-    let btn = |label: &str, field: &str| {
-        callback_button(
-            label,
-            &CallbackAction::Edit {
-                plan_id: plan_id.to_owned(),
-                field: field.to_string(),
-            },
-        )
-    };
-    let mut row1 = Vec::new();
-    if let Some(b) = btn(cadence_label(Cadence::Monthly), "cad_monthly") {
-        row1.push(b);
+/// Shows the second Manage screen with the values as they are now.
+async fn show_more_settings<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    query: &TelegramCallbackQuery,
+    msg: &TelegramMessage,
+    plan_id: &str,
+    toast: &str,
+    answered: &mut bool,
+) -> Result<(), BotError> {
+    if let Some(record) = ctx.repo.get_plan(plan_id).await? {
+        let (text, keyboard) = render_more_settings(&record, ctx.bot_username);
+        let _ = show(ctx, query, msg, msg.message_id, text, keyboard).await;
     }
-    if let Some(b) = btn(cadence_label(Cadence::Quarterly), "cad_quarterly") {
-        row1.push(b);
-    }
-    let mut row2 = Vec::new();
-    if let Some(b) = btn(cadence_label(Cadence::Semiannual), "cad_semiannual") {
-        row2.push(b);
-    }
-    if let Some(b) = btn(cadence_label(Cadence::Yearly), "cad_yearly") {
-        row2.push(b);
-    }
-    let mut rows = vec![row1, row2];
-    if let Some(back) = btn("↩️ Back", "fields") {
-        rows.push(vec![back]);
-    }
-    InlineKeyboardMarkup {
-        inline_keyboard: rows,
-    }
+    answer_callback(ctx, &query.id, toast, false, answered).await
 }
 
-fn edit_seats_keyboard(plan_id: &str) -> InlineKeyboardMarkup {
-    let btn = |label: &str, field: &str| {
-        callback_button(
-            label,
-            &CallbackAction::Edit {
-                plan_id: plan_id.to_owned(),
-                field: field.to_string(),
-            },
-        )
-    };
-    let mut rows = Vec::new();
-    if let Some(auto) = btn("Auto (joined)", "seats_auto") {
-        rows.push(vec![auto]);
-    }
-    let mut num_row = Vec::new();
-    for n in 2..=6 {
-        if let Some(b) = btn(&n.to_string(), &format!("seats_{n}")) {
-            num_row.push(b);
-        }
-    }
-    if !num_row.is_empty() {
-        rows.push(num_row);
-    }
-    let mut bottom = Vec::new();
-    if let Some(custom) = btn("⌨️ Custom (1–50)", "seats_custom") {
-        bottom.push(custom);
-    }
-    if let Some(back) = btn("↩️ Back", "fields") {
-        bottom.push(back);
-    }
-    if !bottom.is_empty() {
-        rows.push(bottom);
-    }
-    InlineKeyboardMarkup {
-        inline_keyboard: rows,
-    }
-}
-
-fn parse_reminder_days(input: &str) -> Option<Vec<u16>> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if matches!(lower.as_str(), "off" | "none" | "0") {
-        return Some(Vec::new());
-    }
-
-    let mut days = BTreeSet::new();
-    for token in trimmed.split(|c: char| c == ',' || c.is_whitespace()) {
-        if token.is_empty() {
-            continue;
-        }
-        let d = token.parse::<u16>().ok()?;
-        if !(MIN_REMINDER_DAY..=MAX_REMINDER_DAY).contains(&d) {
-            return None;
-        }
-        days.insert(d);
-    }
-
-    if days.is_empty() || days.len() > MAX_REMINDER_DAYS_COUNT {
-        return None;
-    }
-    Some(days.into_iter().collect())
-}
-
-fn format_reminder_days_summary(days: &[u16]) -> String {
+pub(crate) fn format_reminder_days_summary(days: &[u16]) -> String {
     if days.is_empty() {
-        "Off".to_string()
-    } else {
-        let list = days
-            .iter()
-            .map(u16::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("Day {list}")
+        return "Off".to_string();
     }
+    let days: Vec<String> = days.iter().map(u16::to_string).collect();
+    format!("{} days after the bill", days.join(", "))
 }
 
-async fn reload_hosted_plans_in_scope<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+/// Forgets a question about a plan that can't be changed any more.
+async fn drop_question_about<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
-    chat_id_str: &str,
-    is_private: bool,
-    caller_id: &str,
-) -> Result<Vec<PlanRecord>, BotError> {
-    let all_plans = if is_private {
-        ctx.repo.list_plans_for_user(caller_id).await?
-    } else {
-        ctx.repo.list_plans_by_chat(chat_id_str, false).await?
-    };
-    Ok(all_plans
-        .into_iter()
-        .filter(|p| p.plan.host_user_id == caller_id && p.plan.status != PlanStatus::Archived)
-        .collect())
-}
-
-async fn delete_editplan_session_for_plan<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
-    ctx: &BotContext<'_, E, A, I>,
-    sess_key: &str,
+    chat_id: i64,
+    user_id: i64,
     plan_id: &str,
 ) -> Result<(), BotError> {
-    if let Some(sess) = ctx.repo.get_setup_session(sess_key, ctx.now_iso).await?
-        && sess.flow == FLOW_EDITPLAN
-        && serde_json::from_str::<EditPlanSession>(&sess.state_json)
+    let key = setup_session_key(chat_id, user_id);
+    if let Some(session) = ctx.repo.get_setup_session(&key, ctx.now_iso).await?
+        && session.flow == FLOW_EDITPLAN
+        && serde_json::from_str::<EditPlanSession>(&session.state_json)
             .is_ok_and(|s| s.plan_id == plan_id)
     {
-        ctx.repo.delete_setup_session(sess_key).await?;
+        ctx.repo.delete_setup_session(&key).await?;
     }
     Ok(())
 }
 
-async fn save_editplan_session<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+pub(crate) async fn save_editplan_session<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     session_key: &str,
     state: &EditPlanSession,

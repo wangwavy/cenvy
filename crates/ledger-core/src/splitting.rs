@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::error::LedgerError;
 use crate::types::RoundingMode;
@@ -20,52 +20,6 @@ pub struct CycleSplitResult {
     pub shares: BTreeMap<String, u64>,
     pub host_share_cents: u64,
     pub over_collection_cents: u64,
-}
-
-/// Participant specification for a one-off bill split.
-#[derive(Debug, Clone, Copy)]
-pub struct OneOffParticipant<'a> {
-    pub user_id: &'a str,
-    pub exact_cents: Option<u64>,
-}
-
-/// Input parameters for computing a one-off expense split.
-#[derive(Debug, Clone, Copy)]
-pub struct OneOffSplitInput<'a> {
-    pub total_cents: u64,
-    pub payer_user_id: &'a str,
-    pub participants: &'a [OneOffParticipant<'a>],
-}
-
-/// Single line item extracted from a receipt.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReceiptLineItem {
-    pub name: String,
-    pub qty: u32,
-    pub line_total_cents: u64,
-}
-
-/// Structured receipt breakdown extracted for arithmetic verification.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtractedReceipt {
-    pub items: Vec<ReceiptLineItem>,
-    pub service_charge_cents: u64,
-    pub gst_cents: u64,
-    pub discount_cents: u64,
-    pub reported_total_cents: u64,
-}
-
-/// Outcome of comparing computed receipt totals against the reported receipt total.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReceiptVerification {
-    Matched {
-        computed_total_cents: u64,
-    },
-    Mismatch {
-        computed_total_cents: u64,
-        reported_total_cents: u64,
-        delta_cents: i64,
-    },
 }
 
 pub(crate) fn fair_rotation_slot_share(
@@ -180,110 +134,4 @@ pub fn compute_cycle_shares(input: &CycleSplitInput<'_>) -> Result<CycleSplitRes
             })
         }
     }
-}
-
-/// Computes per-participant owed amounts (excluding the payer) for a one-off expense.
-pub fn compute_one_off_split(
-    input: &OneOffSplitInput<'_>,
-) -> Result<BTreeMap<String, u64>, LedgerError> {
-    if input.total_cents == 0 {
-        return Err(LedgerError::InvalidAmount);
-    }
-    if input.payer_user_id.trim().is_empty() || input.participants.is_empty() {
-        return Err(LedgerError::InvalidParticipants);
-    }
-
-    let mut seen_ids = BTreeSet::new();
-    let mut has_some = false;
-    let mut has_none = false;
-
-    for participant in input.participants {
-        if participant.user_id.trim().is_empty() || !seen_ids.insert(participant.user_id) {
-            return Err(LedgerError::InvalidParticipants);
-        }
-        match participant.exact_cents {
-            Some(_) => has_some = true,
-            None => has_none = true,
-        }
-    }
-
-    if has_some && has_none {
-        return Err(LedgerError::InvalidParticipants);
-    }
-
-    let mut owes = BTreeMap::new();
-    if has_none {
-        let count =
-            u64::try_from(input.participants.len()).map_err(|_| LedgerError::ArithmeticOverflow)?;
-        let per = input.total_cents.div_ceil(count);
-        let _ = per
-            .checked_mul(count)
-            .ok_or(LedgerError::ArithmeticOverflow)?;
-        for participant in input.participants {
-            if participant.user_id != input.payer_user_id {
-                owes.insert(participant.user_id.to_string(), per);
-            }
-        }
-        return Ok(owes);
-    }
-
-    let mut exact_sum: u64 = 0;
-    for participant in input.participants {
-        if let Some(cents) = participant.exact_cents {
-            exact_sum = exact_sum
-                .checked_add(cents)
-                .ok_or(LedgerError::ArithmeticOverflow)?;
-        }
-    }
-    if exact_sum > input.total_cents {
-        return Err(LedgerError::InvalidAmount);
-    }
-
-    for participant in input.participants {
-        if let Some(cents) = participant.exact_cents
-            && participant.user_id != input.payer_user_id
-            && cents > 0
-        {
-            owes.insert(participant.user_id.to_string(), cents);
-        }
-    }
-
-    Ok(owes)
-}
-
-/// Recomputes a receipt's net total from line items, charges, and discount, and compares it against the reported total.
-pub fn verify_receipt_totals(
-    receipt: &ExtractedReceipt,
-) -> Result<ReceiptVerification, LedgerError> {
-    let mut gross: u64 = 0;
-    for item in &receipt.items {
-        gross = gross
-            .checked_add(item.line_total_cents)
-            .ok_or(LedgerError::ArithmeticOverflow)?;
-    }
-    gross = gross
-        .checked_add(receipt.service_charge_cents)
-        .ok_or(LedgerError::ArithmeticOverflow)?;
-    gross = gross
-        .checked_add(receipt.gst_cents)
-        .ok_or(LedgerError::ArithmeticOverflow)?;
-
-    let computed_total_cents = gross
-        .checked_sub(receipt.discount_cents)
-        .ok_or(LedgerError::InvalidAmount)?;
-
-    if computed_total_cents == receipt.reported_total_cents {
-        return Ok(ReceiptVerification::Matched {
-            computed_total_cents,
-        });
-    }
-
-    let delta_i128 = i128::from(computed_total_cents) - i128::from(receipt.reported_total_cents);
-    let delta_cents = i64::try_from(delta_i128).map_err(|_| LedgerError::ArithmeticOverflow)?;
-
-    Ok(ReceiptVerification::Mismatch {
-        computed_total_cents,
-        reported_total_cents: receipt.reported_total_cents,
-        delta_cents,
-    })
 }

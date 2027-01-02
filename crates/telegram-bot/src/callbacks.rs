@@ -12,6 +12,18 @@ pub enum CallbackAction {
     Paid {
         plan_id: String,
     },
+    /// I Paid under a message that asked for `cents`. Once they are paid, `owed` cents are, with
+    /// what was waiting for the host already when the message was written.
+    PaidUpTo {
+        plan_id: String,
+        cents: u64,
+        owed: u64,
+    },
+    /// I Paid under a QR for bills that have not come yet.
+    PaidEarly {
+        plan_id: String,
+        cents: u64,
+    },
     ConfirmClaim {
         claim_id: String,
     },
@@ -35,9 +47,8 @@ pub enum CallbackAction {
     Nav {
         target: String,
     },
-    BillNow {
-        plan_id: String,
-    },
+    /// A Bill Now button from before it was removed. Old messages still have them.
+    RetiredBillNow,
     ConfirmClaimStep2 {
         claim_id: String,
     },
@@ -52,6 +63,8 @@ pub enum CallbackAction {
     },
     BulkConfirmStep2 {
         plan_id: String,
+        /// Names the claims the host was shown. Empty on buttons from before this existed.
+        claims: String,
     },
     QrMultiple {
         plan_id: String,
@@ -66,15 +79,23 @@ pub enum CallbackAction {
     RemindNow {
         plan_id: String,
     },
-    BillNowConfirm {
-        plan_id: String,
-    },
     MemberAction {
         plan_id: String,
         action: String,
         user_id: String,
     },
     LeavePlan {
+        plan_id: String,
+    },
+    LeavePlanConfirm {
+        plan_id: String,
+    },
+    /// Opens one plan's own screen.
+    OpenPlan {
+        plan_id: String,
+    },
+    /// Brings a plan to the group where this was tapped.
+    MoveHere {
         plan_id: String,
     },
 }
@@ -103,6 +124,18 @@ pub fn encode_callback(action: &CallbackAction) -> Result<String, &'static str> 
         CallbackAction::Paid { plan_id } => {
             validate_field(plan_id)?;
             format!("paid:{plan_id}")
+        }
+        CallbackAction::PaidUpTo {
+            plan_id,
+            cents,
+            owed,
+        } => {
+            validate_field(plan_id)?;
+            format!("pu:{plan_id}:{cents}:{owed}")
+        }
+        CallbackAction::PaidEarly { plan_id, cents } => {
+            validate_field(plan_id)?;
+            format!("pe:{plan_id}:{cents}")
         }
         CallbackAction::ConfirmClaim { claim_id } => {
             validate_field(claim_id)?;
@@ -134,10 +167,7 @@ pub fn encode_callback(action: &CallbackAction) -> Result<String, &'static str> 
             validate_field(target)?;
             format!("nav:{target}")
         }
-        CallbackAction::BillNow { plan_id } => {
-            validate_field(plan_id)?;
-            format!("bill:{plan_id}")
-        }
+        CallbackAction::RetiredBillNow => return Err("Bill Now was removed"),
         CallbackAction::ConfirmClaimStep2 { claim_id } => {
             validate_field(claim_id)?;
             format!("ok2:{claim_id}")
@@ -154,9 +184,10 @@ pub fn encode_callback(action: &CallbackAction) -> Result<String, &'static str> 
             validate_field(claim_id)?;
             format!("prf:{claim_id}")
         }
-        CallbackAction::BulkConfirmStep2 { plan_id } => {
+        CallbackAction::BulkConfirmStep2 { plan_id, claims } => {
             validate_field(plan_id)?;
-            format!("blk2:{plan_id}")
+            validate_field(claims)?;
+            format!("blk2:{plan_id}:{claims}")
         }
         CallbackAction::QrMultiple { plan_id, mult } => {
             validate_field(plan_id)?;
@@ -177,10 +208,6 @@ pub fn encode_callback(action: &CallbackAction) -> Result<String, &'static str> 
             validate_field(plan_id)?;
             format!("rmd:{plan_id}")
         }
-        CallbackAction::BillNowConfirm { plan_id } => {
-            validate_field(plan_id)?;
-            format!("bill2:{plan_id}")
-        }
         CallbackAction::MemberAction {
             plan_id,
             action,
@@ -194,6 +221,18 @@ pub fn encode_callback(action: &CallbackAction) -> Result<String, &'static str> 
         CallbackAction::LeavePlan { plan_id } => {
             validate_field(plan_id)?;
             format!("lv:{plan_id}")
+        }
+        CallbackAction::LeavePlanConfirm { plan_id } => {
+            validate_field(plan_id)?;
+            format!("lv2:{plan_id}")
+        }
+        CallbackAction::OpenPlan { plan_id } => {
+            validate_field(plan_id)?;
+            format!("pl:{plan_id}")
+        }
+        CallbackAction::MoveHere { plan_id } => {
+            validate_field(plan_id)?;
+            format!("mvh:{plan_id}")
         }
     };
 
@@ -219,7 +258,7 @@ pub fn decode_callback(data: &str) -> Option<CallbackAction> {
 
     match prefix {
         "join" | "qr" | "paid" | "ok" | "no" | "bulk" | "snz" | "nav" | "bill" | "ok2" | "okd"
-        | "can" | "prf" | "blk2" | "pnd" | "hist" | "rmd" | "bill2" | "lv" => {
+        | "can" | "prf" | "pnd" | "hist" | "rmd" | "bill2" | "lv" | "lv2" | "pl" | "mvh" => {
             if parts.next().is_some() {
                 return None;
             }
@@ -233,19 +272,51 @@ pub fn decode_callback(data: &str) -> Option<CallbackAction> {
                 "bulk" => CallbackAction::BulkConfirm { plan_id: val },
                 "snz" => CallbackAction::Snooze { plan_id: val },
                 "nav" => CallbackAction::Nav { target: val },
-                "bill" => CallbackAction::BillNow { plan_id: val },
+                "bill" | "bill2" => CallbackAction::RetiredBillNow,
                 "ok2" => CallbackAction::ConfirmClaimStep2 { claim_id: val },
                 "okd" => CallbackAction::ConfirmClaimCustom { claim_id: val },
                 "can" => CallbackAction::CancelClaim { claim_id: val },
                 "prf" => CallbackAction::AttachProof { claim_id: val },
-                "blk2" => CallbackAction::BulkConfirmStep2 { plan_id: val },
                 "pnd" => CallbackAction::PendingClaims { plan_id: val },
                 "hist" => CallbackAction::History { plan_id: val },
                 "rmd" => CallbackAction::RemindNow { plan_id: val },
-                "bill2" => CallbackAction::BillNowConfirm { plan_id: val },
                 "lv" => CallbackAction::LeavePlan { plan_id: val },
+                "lv2" => CallbackAction::LeavePlanConfirm { plan_id: val },
+                "pl" => CallbackAction::OpenPlan { plan_id: val },
+                "mvh" => CallbackAction::MoveHere { plan_id: val },
                 _ => return None,
             })
+        }
+        "blk2" => {
+            let claims = parts.next().unwrap_or_default().to_string();
+            parts
+                .next()
+                .is_none()
+                .then(|| CallbackAction::BulkConfirmStep2 {
+                    plan_id: first.to_string(),
+                    claims,
+                })
+        }
+        "pu" | "pe" => {
+            let mut cents = || {
+                let part = parts.next()?;
+                let cents = part.parse::<u64>().ok().filter(|&cents| cents > 0)?;
+                (part == cents.to_string()).then_some(cents)
+            };
+            let plan_id = first.to_string();
+            let action = if prefix == "pu" {
+                CallbackAction::PaidUpTo {
+                    plan_id,
+                    cents: cents()?,
+                    owed: cents()?,
+                }
+            } else {
+                CallbackAction::PaidEarly {
+                    plan_id,
+                    cents: cents()?,
+                }
+            };
+            parts.next().is_none().then_some(action)
         }
         "st" | "ed" | "qrm" => {
             let second = parts.next()?;

@@ -215,6 +215,10 @@ impl TelegramApi for MockRawApi {
         method: &str,
         payload: &serde_json::Value,
     ) -> Result<serde_json::Value, TelegramApiError> {
+        // Everyone is in the group here, and the lookup is not a message, so it is not recorded.
+        if method == "getChatMember" {
+            return Ok(serde_json::json!({ "status": "member" }));
+        }
         self.calls
             .lock()
             .expect("lock")
@@ -241,6 +245,7 @@ fn make_ctx<'a>(
     now_iso: &'a str,
 ) -> BotContext<'a, CountingExecutor, MockRawApi, SeqIdGen> {
     BotContext {
+        topic: None,
         repo,
         api,
         ids,
@@ -307,7 +312,7 @@ async fn fetch_outbox_row(
     let row = repo
         .executor()
         .query_one(
-            "SELECT id, dedupe_key, chat_id, method, payload_json, status, attempts, next_attempt_at, last_error
+            "SELECT id, dedupe_key, chat_id, method, payload_json, status, attempts, next_attempt_at, last_error, created_at
              FROM outbox_messages WHERE id = ?",
             &[SqlValue::Text(id.to_string())],
         )
@@ -325,6 +330,8 @@ async fn fetch_outbox_row(
         attempts: row.get_i64(6).expect("attempts") as u32,
         next_attempt_at: row.get_str(7).expect("next").to_string(),
         last_error: row.get_opt_str(8).expect("err").map(str::to_string),
+        created_at: row.get_str(9).expect("created").to_string(),
+        unsure: 0,
     }
 }
 
@@ -412,7 +419,7 @@ async fn billing_skips_before_0900_sgt_and_bills_at_0900_sgt() {
     assert_eq!(payload["link_preview_options"]["is_disabled"], true);
     let text = payload.get("text").and_then(|v| v.as_str()).expect("text");
     assert!(text.contains("Spotify Family"));
-    assert!(text.contains("2026-04"));
+    assert!(text.contains("Apr 2026"));
     assert!(text.contains(MASKED_MOBILE));
     assert!(text.contains("S$8.00"));
     assert!(!text.contains(RAW_MOBILE));
@@ -451,7 +458,7 @@ async fn billing_skips_before_0900_sgt_and_bills_at_0900_sgt() {
         .and_then(|v| v.as_str())
         .expect("dm text");
     assert!(dm_text.contains("Spotify Family"));
-    assert!(dm_text.contains("2026-04"));
+    assert!(dm_text.contains("Apr 2026"));
     assert!(dm_text.contains("S$8.00"));
     assert!(dm_text.contains(MASKED_MOBILE));
     assert!(!dm_text.contains(RAW_MOBILE_DIGITS));
@@ -644,7 +651,7 @@ async fn day_plus_3_reminder_pings_only_eligible_members_with_opt_in_dm() {
 }
 
 #[tokio::test]
-async fn max_batch_bounds_drain_clamps_range_and_uses_single_batch_write() {
+async fn max_batch_bounds_drain_clamps_range_and_saves_after_every_send() {
     let repo = setup_repo().await;
     let api = MockRawApi::new();
     let ids = SeqIdGen::new();
@@ -666,7 +673,7 @@ async fn max_batch_bounds_drain_clamps_range_and_uses_single_batch_write() {
         .expect("enqueue");
     }
 
-    // max_batch = 2 drains strictly 2 messages using 2 batch() calls: 1 lease + 1 outcome write.
+    // max_batch = 2 drains strictly 2 messages using 3 batch() calls: 1 lease + 1 outcome write per send.
     repo.executor().reset_batch_calls();
     let ctx = make_ctx(&repo, &api, &ids, T_0845_SGT_UNIX, T_0845_SGT_ISO);
     let stats_2 = run_scheduled_tick(
@@ -681,7 +688,7 @@ async fn max_batch_bounds_drain_clamps_range_and_uses_single_batch_write() {
     .expect("tick max_batch=2");
     assert_eq!(stats_2.outbox_sent, 2);
     assert_eq!(api.take_calls().len(), 2);
-    assert_eq!(repo.executor().batch_calls(), 2);
+    assert_eq!(repo.executor().batch_calls(), 3);
 
     // max_batch = 0 clamps to 1 (27 pending remain).
     repo.executor().reset_batch_calls();
@@ -713,7 +720,7 @@ async fn max_batch_bounds_drain_clamps_range_and_uses_single_batch_write() {
     .expect("tick max_batch=100");
     assert_eq!(stats_25.outbox_sent, 25);
     assert_eq!(api.take_calls().len(), 25);
-    assert_eq!(repo.executor().batch_calls(), 2);
+    assert_eq!(repo.executor().batch_calls(), 1 + 25);
 
     let pending_left = repo
         .claim_due_outbox(T_0845_SGT_ISO, 50)
@@ -728,7 +735,7 @@ async fn max_batch_bounds_drain_clamps_range_and_uses_single_batch_write() {
         .expect("tick remaining 2");
     assert_eq!(stats_rem.outbox_sent, 2);
     assert_eq!(api.take_calls().len(), 2);
-    assert_eq!(repo.executor().batch_calls(), 2);
+    assert_eq!(repo.executor().batch_calls(), 3);
 }
 
 #[tokio::test]
@@ -753,6 +760,7 @@ async fn rate_limit_429_reschedules_with_retry_after_sec() {
         status_code: 429,
         description: "Too Many Requests: retry after 12".to_string(),
         retry_after_sec: Some(12),
+        migrate_to_chat_id: None,
     });
 
     let ctx = make_ctx(&repo, &api, &ids, T_0900_SGT_UNIX, T_0900_SGT_ISO);
@@ -840,11 +848,13 @@ async fn forbidden_403_on_dm_disables_dm_and_marks_failed_without_retry() {
         status_code: 403,
         description: "Forbidden: bot was blocked by the user".to_string(),
         retry_after_sec: None,
+        migrate_to_chat_id: None,
     });
     api.push_error(TelegramApiError {
         status_code: 403,
         description: "Forbidden: bot is not a member of the supergroup".to_string(),
         retry_after_sec: None,
+        migrate_to_chat_id: None,
     });
 
     let ctx = make_ctx(&repo, &api, &ids, T_0900_SGT_UNIX, T_0900_SGT_ISO);
@@ -888,15 +898,15 @@ async fn forbidden_403_on_dm_disables_dm_and_marks_failed_without_retry() {
 }
 
 #[tokio::test]
-async fn transient_errors_backoff_exponentially_and_fail_at_max_attempts() {
+async fn rejected_messages_back_off_and_fail_at_max_attempts() {
     let repo = setup_repo().await;
     let api = MockRawApi::new();
     let ids = SeqIdGen::new();
 
     let payload = serde_json::json!({ "chat_id": GROUP_CHAT_ID, "text": "retry me" });
     repo.enqueue_outbox(
-        "obx-500",
-        "key-500",
+        "obx-400",
+        "key-400",
         GROUP_CHAT_ID,
         "sendMessage",
         &payload.to_string(),
@@ -912,29 +922,31 @@ async fn transient_errors_backoff_exponentially_and_fail_at_max_attempts() {
     };
 
     api.push_error(TelegramApiError {
-        status_code: 500,
-        description: "Internal Server Error".to_string(),
+        status_code: 400,
+        description: "Bad Request: can't parse entities".to_string(),
         retry_after_sec: None,
+        migrate_to_chat_id: None,
     });
     let ctx1 = make_ctx(&repo, &api, &ids, T_0900_SGT_UNIX, T_0900_SGT_ISO);
     let stats1 = run_scheduled_tick(&ctx1, opts).await.expect("tick 1");
     assert_eq!(stats1.outbox_retried, 1);
     assert_eq!(stats1.outbox_failed, 0);
-    let row1 = fetch_outbox_row(&repo, "obx-500").await;
+    let row1 = fetch_outbox_row(&repo, "obx-400").await;
     assert_eq!(row1.status, "pending");
     assert_eq!(row1.attempts, 1);
     assert_eq!(row1.next_attempt_at, "2026-04-01T01:01:00Z");
 
     api.push_error(TelegramApiError {
-        status_code: 500,
-        description: "Internal Server Error".to_string(),
+        status_code: 400,
+        description: "Bad Request: can't parse entities".to_string(),
         retry_after_sec: None,
+        migrate_to_chat_id: None,
     });
     let ctx2 = make_ctx(&repo, &api, &ids, T_0901_SGT_UNIX, T_0901_SGT_ISO);
     let stats2 = run_scheduled_tick(&ctx2, opts).await.expect("tick 2");
     assert_eq!(stats2.outbox_retried, 0);
     assert_eq!(stats2.outbox_failed, 1);
-    let row2 = fetch_outbox_row(&repo, "obx-500").await;
+    let row2 = fetch_outbox_row(&repo, "obx-400").await;
     assert_eq!(row2.status, "failed");
     assert_eq!(row2.attempts, 2);
 }
@@ -998,11 +1010,13 @@ async fn outbox_outcomes_and_dm_disable_persist_atomically_and_deduplicate_user_
         status_code: 403,
         description: "Forbidden: bot was blocked by the user".to_string(),
         retry_after_sec: None,
+        migrate_to_chat_id: None,
     });
     api.push_error(TelegramApiError {
         status_code: 403,
         description: "Forbidden: bot was blocked by the user".to_string(),
         retry_after_sec: None,
+        migrate_to_chat_id: None,
     });
 
     repo.executor().reset_batch_calls();
@@ -1013,8 +1027,8 @@ async fn outbox_outcomes_and_dm_disable_persist_atomically_and_deduplicate_user_
         .expect("atomic batch tick");
     assert_eq!(stats.outbox_sent, 1);
     assert_eq!(stats.outbox_failed, 2);
-    // 1 batch for lease + 1 atomic batch for outcomes & deduplicated DM disable.
-    assert_eq!(repo.executor().batch_calls(), 2);
+    // Expired-row cleanup + lease + one write per message.
+    assert_eq!(repo.executor().batch_calls(), 5);
     assert_eq!(
         repo.executor().dm_disable_calls(),
         1,
@@ -1261,7 +1275,7 @@ async fn phase_a_purges_expired_setup_sessions() {
 }
 
 #[tokio::test]
-async fn rate_limit_429_gets_3x_attempt_headroom_before_permanent_failure() {
+async fn rate_limits_never_use_up_the_attempts() {
     let repo = setup_repo().await;
     let api = MockRawApi::new();
     let ids = SeqIdGen::new();
@@ -1281,15 +1295,16 @@ async fn rate_limit_429_gets_3x_attempt_headroom_before_permanent_failure() {
     let opts = ScheduledTickOptions {
         billing_hour_sgt: 9,
         max_batch: 20,
-        max_attempts: 2, // 429 headroom = 2 * 3 = 6 attempts
+        max_attempts: 2,
     };
 
     let mut ts = T_0900_SGT_UNIX;
-    for attempt in 1..=6 {
+    for attempt in 1..=12 {
         api.push_error(TelegramApiError {
             status_code: 429,
             description: "Too Many Requests".to_string(),
             retry_after_sec: Some(10),
+            migrate_to_chat_id: None,
         });
         let iso = format!(
             "2026-04-01T01:{:02}:{:02}Z",
@@ -1299,14 +1314,9 @@ async fn rate_limit_429_gets_3x_attempt_headroom_before_permanent_failure() {
         let ctx = make_ctx(&repo, &api, &ids, ts, &iso);
         let stats = run_scheduled_tick(&ctx, opts).await.expect("429 tick");
         let row = fetch_outbox_row(&repo, "obx-429-headroom").await;
-        if attempt < 6 {
-            assert_eq!(stats.outbox_retried, 1, "attempt {attempt} should retry");
-            assert_eq!(stats.outbox_failed, 0, "attempt {attempt} should not fail");
-            assert_eq!(row.status, "pending");
-        } else {
-            assert_eq!(stats.outbox_failed, 1, "attempt 6 should mark failed");
-            assert_eq!(row.status, "failed");
-        }
+        assert_eq!(stats.outbox_retried, 1, "attempt {attempt} should retry");
+        assert_eq!(stats.outbox_failed, 0, "attempt {attempt} should not fail");
+        assert_eq!(row.status, "pending");
         ts += 10;
     }
 }
@@ -1390,12 +1400,13 @@ async fn scheduled_billing_enqueues_individual_dm_notices_for_dm_hosted_plan_and
     let stats = run_scheduled_tick(&ctx, ScheduledTickOptions::default())
         .await
         .expect("dm plan billing tick");
-    // Host summary card (1001) + Alice's individual DM billing card (2001) = 2 outbox messages.
+    // Host summary card (1001), Alice's own bill (2001), and a note to the host about Bob, who has
+    // no DMs.
     assert_eq!(stats.cycles_created, 1);
-    assert_eq!(stats.outbox_sent, 2);
+    assert_eq!(stats.outbox_sent, 3);
 
     let calls = api.take_calls();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 3);
 
     let host_call = calls
         .iter()
@@ -1417,7 +1428,7 @@ async fn scheduled_billing_enqueues_individual_dm_notices_for_dm_hosted_plan_and
         .and_then(|v| v.as_str())
         .expect("text");
     assert!(alice_text.contains("YouTube &amp; Music"));
-    assert!(alice_text.contains("2026-04"));
+    assert!(alice_text.contains("Apr 2026"));
     assert!(alice_text.contains("S$7.50"));
     assert!(alice_text.contains(MASKED_MOBILE));
     assert!(!alice_text.contains(RAW_MOBILE_DIGITS));
@@ -1433,8 +1444,10 @@ async fn scheduled_billing_enqueues_individual_dm_notices_for_dm_hosted_plan_and
     );
     assert!(
         alice_cbs.contains(
-            &encode_callback(&CallbackAction::Paid {
-                plan_id: "pln-dm-sched".to_string()
+            &encode_callback(&CallbackAction::PaidUpTo {
+                plan_id: "pln-dm-sched".to_string(),
+                cents: 750,
+                owed: 750,
             })
             .expect("paid")
         )

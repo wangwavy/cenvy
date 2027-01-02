@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
 use ledger_core::{
-    Cadence, CivilDate, ClaimAction, ClaimStatus, ClaimTransition, CycleDebitRequest,
-    CycleDebitSpec, LedgerEntry, LedgerEntryKind, LedgerError, MemberStatus, PaymentClaim, Plan,
-    PlanMember, PlanStatus, RoundingMode, build_cycle_debits, compute_member_balances,
-    preview_member_share_cents, transition_claim, validate_new_claim,
+    Cadence, CivilDate, ClaimAction, ClaimStatus, ClaimTransition, CycleDebitRequest, LedgerEntry,
+    LedgerEntryKind, LedgerError, MemberStatus, PaymentClaim, Plan, PlanMember, PlanStatus,
+    RoundingMode, build_cycle_debits, compute_member_balances, preview_member_share_cents,
+    transition_claim,
 };
 
 fn entry(id: &str, member_user_id: &str, kind: LedgerEntryKind, amount_cents: i64) -> LedgerEntry {
@@ -324,46 +324,6 @@ fn build_cycle_debits_rejects_zero_total_and_i64_share_overflow() {
 }
 
 #[test]
-fn validate_new_claim_enforces_amount_and_pending_uniqueness() {
-    let existing = vec![
-        claim("c1", "alice", 500, ClaimStatus::Confirmed),
-        claim("c2", "alice", 500, ClaimStatus::Rejected),
-        claim("c3", "alice", 500, ClaimStatus::Cancelled),
-        claim("c4", "bob", 500, ClaimStatus::Pending),
-    ];
-
-    assert_eq!(validate_new_claim(&existing, "alice", 1), Ok(()));
-    assert_eq!(
-        validate_new_claim(&existing, "alice", i64::MAX as u64),
-        Ok(())
-    );
-    assert_eq!(
-        validate_new_claim(&existing, "alice", 0),
-        Err(LedgerError::InvalidAmount)
-    );
-    assert_eq!(
-        validate_new_claim(&existing, "alice", (i64::MAX as u64) + 1),
-        Err(LedgerError::InvalidAmount)
-    );
-    assert_eq!(
-        validate_new_claim(&existing, "bob", 500),
-        Err(LedgerError::DuplicatePendingClaim)
-    );
-}
-
-#[test]
-fn validate_new_claim_rejects_blank_and_whitespace_member_ids() {
-    for blank in ["", " ", "   ", "\t\n"] {
-        assert_eq!(
-            validate_new_claim(&[], blank, 500),
-            Err(LedgerError::InvalidMember),
-            "expected InvalidMember for member_user_id={blank:?}"
-        );
-    }
-    assert!(!LedgerError::InvalidMember.to_string().is_empty());
-}
-
-#[test]
 fn transition_claim_confirm_reject_cancel_happy_paths() {
     let pending = claim("c-10", "alice", 750, ClaimStatus::Pending);
 
@@ -574,7 +534,6 @@ fn end_to_end_cycle_debit_and_claim_confirmation_updates_balances() {
 
     let mut entries = build_cycle_debits(&req, |uid| format!("debit-{uid}")).expect("debits");
     let alice_claim = claim("clm-1", "alice", 600, ClaimStatus::Pending);
-    validate_new_claim(&[], "alice", alice_claim.amount_cents).expect("valid claim");
 
     let transition = transition_claim(
         &alice_claim,
@@ -672,7 +631,7 @@ fn build_cycle_debits_skips_paused_and_archived_plans_and_accepts_cycle_debit_sp
     for status in [PlanStatus::Paused, PlanStatus::Archived] {
         let mut plan = sample_plan(false, RoundingMode::HostSafeCeil, 1000);
         plan.status = status;
-        let spec: CycleDebitSpec<'_> = CycleDebitRequest {
+        let spec = CycleDebitRequest {
             plan: &plan,
             members: &members,
             cycle_id: "cyc-inactive",
@@ -767,24 +726,24 @@ fn preview_member_share_cents_returns_share_for_seats_or_members_and_none_when_e
     // 1. split_seats = Some(3), total_cents = 1500, 0 joined members -> Some(500).
     let mut plan = sample_plan(true, RoundingMode::HostSafeCeil, 1500);
     plan.split_seats = Some(3);
-    assert_eq!(preview_member_share_cents(&plan, &[]), Some(500));
+    assert_eq!(preview_member_share_cents(&plan, &[], ""), Some(500));
 
     // 2. split_seats = None, host_participates = true, 1 active non-host member -> Some(750).
     let mut auto_plan = sample_plan(true, RoundingMode::HostSafeCeil, 1500);
     auto_plan.split_seats = None;
     assert_eq!(
-        preview_member_share_cents(&auto_plan, &[member("alice", MemberStatus::Active)]),
+        preview_member_share_cents(&auto_plan, &[member("alice", MemberStatus::Active)], ""),
         Some(750)
     );
 
     // 3. split_seats = None, host_participates = false, 0 active members -> None.
     let mut no_host_auto = sample_plan(false, RoundingMode::HostSafeCeil, 1500);
     no_host_auto.split_seats = None;
-    assert_eq!(preview_member_share_cents(&no_host_auto, &[]), None);
+    assert_eq!(preview_member_share_cents(&no_host_auto, &[], ""), None);
 
     // 4. split_seats = None, host_participates = true, 0 active non-host members (only host) -> None.
     assert_eq!(
-        preview_member_share_cents(&auto_plan, &[member("host-1", MemberStatus::Active)]),
+        preview_member_share_cents(&auto_plan, &[member("host-1", MemberStatus::Active)], ""),
         None
     );
 
@@ -796,7 +755,7 @@ fn preview_member_share_cents_returns_share_for_seats_or_members_and_none_when_e
         member("charlie", MemberStatus::Active),
     ];
     assert_eq!(
-        preview_member_share_cents(&plan, &members_overflow),
+        preview_member_share_cents(&plan, &members_overflow, ""),
         Some(375)
     );
 
@@ -804,14 +763,14 @@ fn preview_member_share_cents_returns_share_for_seats_or_members_and_none_when_e
     let mut fair_plan = sample_plan(false, RoundingMode::FairRotation, 1000);
     fair_plan.split_seats = Some(3);
     fair_plan.cycle_count = 0;
-    assert_eq!(preview_member_share_cents(&fair_plan, &[]), Some(334));
+    assert_eq!(preview_member_share_cents(&fair_plan, &[], ""), Some(334));
 
     // Edge guards: total_cents = 0 or split_seats = Some(0) -> None; foreign/inactive members ignored.
     let mut zero_total = plan.clone();
     zero_total.total_cents = 0;
-    assert_eq!(preview_member_share_cents(&zero_total, &[]), None);
+    assert_eq!(preview_member_share_cents(&zero_total, &[], ""), None);
 
     let mut zero_seats = plan.clone();
     zero_seats.split_seats = Some(0);
-    assert_eq!(preview_member_share_cents(&zero_seats, &[]), None);
+    assert_eq!(preview_member_share_cents(&zero_seats, &[], ""), None);
 }

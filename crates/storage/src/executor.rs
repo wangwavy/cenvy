@@ -1,8 +1,9 @@
+use std::borrow::Cow;
 use std::future::Future;
 
 use crate::error::StorageError;
 
-/// Typed parameter and column value supported across SQLite and D1 executors.
+/// A parameter or column value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SqlValue {
     Null,
@@ -85,19 +86,30 @@ impl SqlRow {
 /// Parameterized SQL statement used in [`SqlExecutor::batch`].
 #[derive(Debug, Clone)]
 pub struct SqlStatement {
-    pub sql: &'static str,
+    pub sql: Cow<'static, str>,
     pub params: Vec<SqlValue>,
+    /// When `true`, a batch aborts and rolls back if this statement affects `0` rows.
+    pub require_affected: bool,
 }
 
 impl SqlStatement {
     /// Creates a parameterized statement for batch execution.
-    pub fn new(sql: &'static str, params: Vec<SqlValue>) -> Self {
-        Self { sql, params }
+    pub fn new(sql: impl Into<Cow<'static, str>>, params: Vec<SqlValue>) -> Self {
+        Self {
+            sql: sql.into(),
+            params,
+            require_affected: false,
+        }
+    }
+
+    /// Marks this statement as a transaction guard: if it affects `0` rows, the batch rolls back.
+    pub fn require_affected(mut self) -> Self {
+        self.require_affected = true;
+        self
     }
 }
 
-/// Backend-agnostic async SQL execution trait implemented by SQLite and future D1 adapters.
-#[cfg(not(target_arch = "wasm32"))]
+/// Runs SQL statements. Everything that needs the database goes through this.
 pub trait SqlExecutor: Send + Sync {
     /// Executes a query and returns all matching rows.
     fn query_all(
@@ -126,37 +138,4 @@ pub trait SqlExecutor: Send + Sync {
         &self,
         statements: &[SqlStatement],
     ) -> impl Future<Output = Result<Vec<u64>, StorageError>> + Send;
-}
-
-/// Backend-agnostic async SQL execution trait for single-threaded `wasm32` targets
-/// (such as Cloudflare Workers D1).
-#[cfg(target_arch = "wasm32")]
-pub trait SqlExecutor {
-    /// Executes a query and returns all matching rows.
-    fn query_all(
-        &self,
-        sql: &str,
-        params: &[SqlValue],
-    ) -> impl Future<Output = Result<Vec<SqlRow>, StorageError>>;
-
-    /// Executes a query and returns the first row, if any.
-    fn query_one(
-        &self,
-        sql: &str,
-        params: &[SqlValue],
-    ) -> impl Future<Output = Result<Option<SqlRow>, StorageError>>;
-
-    /// Executes a mutating statement and returns the affected row count.
-    fn execute(
-        &self,
-        sql: &str,
-        params: &[SqlValue],
-    ) -> impl Future<Output = Result<u64, StorageError>>;
-
-    /// Executes all statements atomically inside a single transaction and returns
-    /// the per-statement affected row counts.
-    fn batch(
-        &self,
-        statements: &[SqlStatement],
-    ) -> impl Future<Output = Result<Vec<u64>, StorageError>>;
 }

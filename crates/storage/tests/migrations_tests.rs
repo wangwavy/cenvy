@@ -1,9 +1,7 @@
-#![cfg(feature = "sqlite")]
-
 use std::collections::BTreeSet;
 use storage::{
-    INITIAL_MIGRATION_SQL, INITIAL_MIGRATION_STATEMENTS, SqlExecutor, SqlRow, SqlStatement,
-    SqlValue, SqliteExecutor, StorageError, run_migrations,
+    INITIAL_MIGRATION_SQL, SqlExecutor, SqlRow, SqlStatement, SqlValue, SqliteExecutor,
+    StorageError, run_migrations,
 };
 
 #[tokio::test]
@@ -41,6 +39,8 @@ async fn run_migrations_is_idempotent_and_creates_all_tables_and_indexes() {
         "outbox_messages",
         "setup_sessions",
         "activity_logs",
+        "idempotency_keys",
+        "group_presence",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -72,6 +72,11 @@ async fn run_migrations_is_idempotent_and_creates_all_tables_and_indexes() {
         "idx_billing_cycles_plan_idx",
         "idx_setup_sessions_expires",
         "idx_activity_logs_plan_time",
+        "idx_idempotency_keys_expires",
+        "idx_group_presence_user",
+        "idx_group_presence_checked",
+        "idx_claims_member",
+        "idx_billing_cycles_plan_due",
     ] {
         assert!(
             indexes.contains(expected_idx),
@@ -80,28 +85,14 @@ async fn run_migrations_is_idempotent_and_creates_all_tables_and_indexes() {
     }
 }
 
-#[test]
-fn sql_file_matches_initial_migration_statements() {
-    let sql_file = include_str!("../migrations/0001_initial.sql");
-    assert_eq!(INITIAL_MIGRATION_SQL, sql_file);
-    let file_statements: Vec<String> = sql_file
+/// The statements of the first release, for building a database as it was then.
+fn first_release() -> Vec<SqlStatement> {
+    INITIAL_MIGRATION_SQL
         .split(';')
-        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    let const_statements: Vec<String> = INITIAL_MIGRATION_STATEMENTS
-        .iter()
-        .map(|s| {
-            s.trim()
-                .trim_end_matches(';')
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .collect();
-
-    assert_eq!(file_statements, const_statements);
+        .map(str::trim)
+        .filter(|sql| !sql.is_empty())
+        .map(|sql| SqlStatement::new(sql, Vec::new()))
+        .collect()
 }
 
 #[tokio::test]
@@ -336,10 +327,7 @@ async fn migrations_upgrade_legacy_v1_plans_table_idempotently_and_preserve_rows
     let exec = SqliteExecutor::open_in_memory().expect("open in-memory sqlite");
 
     // Seed an existing v1 database WITHOUT chat_title or split_seats on plans.
-    let initial_stmts: Vec<SqlStatement> = INITIAL_MIGRATION_STATEMENTS
-        .iter()
-        .map(|&sql| SqlStatement::new(sql, Vec::new()))
-        .collect();
+    let initial_stmts: Vec<SqlStatement> = first_release();
     exec.batch(&initial_stmts)
         .await
         .expect("create v1 base schema");
@@ -440,10 +428,7 @@ async fn migration_0004_creates_activity_logs_table_and_index_idempotently() {
     assert!(sql_0004.contains("CREATE INDEX IF NOT EXISTS idx_activity_logs_plan_time"));
 
     // Simulate an existing pre-0004 database (only v1 tables), then upgrade twice via run_migrations.
-    let initial_stmts: Vec<SqlStatement> = INITIAL_MIGRATION_STATEMENTS
-        .iter()
-        .map(|&sql| SqlStatement::new(sql, Vec::new()))
-        .collect();
+    let initial_stmts: Vec<SqlStatement> = first_release();
     exec.batch(&initial_stmts)
         .await
         .expect("seed v1 base schema");
@@ -486,4 +471,114 @@ async fn migration_0004_creates_activity_logs_table_and_index_idempotently() {
         .await
         .expect("query index");
     assert!(idx.is_some(), "expected idx_activity_logs_plan_time index");
+}
+
+#[tokio::test]
+async fn migration_0005_adds_idempotency_keys_and_clears_delivered_message_text() {
+    let exec = SqliteExecutor::open_in_memory().expect("open in-memory sqlite");
+    let sql_0005 = include_str!("../migrations/0005_idempotency_keys.sql");
+    assert!(sql_0005.contains("CREATE TABLE IF NOT EXISTS idempotency_keys"));
+    assert!(sql_0005.contains("CREATE INDEX IF NOT EXISTS idx_idempotency_keys_expires"));
+
+    let mut statements: Vec<SqlStatement> = first_release();
+    for (id, status) in [("o1", "sent"), ("o2", "failed"), ("o3", "pending")] {
+        statements.push(SqlStatement::new(
+            "INSERT INTO outbox_messages (
+                id, dedupe_key, chat_id, method, payload_json, status, next_attempt_at, created_at
+            ) VALUES (?, ?, '-1', 'sendMessage', '{\"text\":\"Alice owes S$5\"}', ?, '2026', '2026')",
+            vec![
+                SqlValue::Text(id.to_owned()),
+                SqlValue::Text(format!("key-{id}")),
+                SqlValue::Text(status.to_owned()),
+            ],
+        ));
+    }
+    exec.batch(&statements).await.expect("seed old database");
+
+    run_migrations(&exec).await.expect("upgrade");
+    run_migrations(&exec).await.expect("upgrade again");
+
+    let rows = exec
+        .query_all(
+            "SELECT id FROM outbox_messages WHERE payload_json != ''",
+            &[],
+        )
+        .await
+        .expect("rows");
+    let kept: Vec<&str> = rows.iter().map(|r| r.get_str(0).expect("id")).collect();
+    assert_eq!(kept, ["o3"]);
+}
+
+/// The `.sql` files are what someone runs by hand, so they have to lead to the same database.
+#[tokio::test]
+async fn the_sql_files_build_the_same_database_as_the_program() {
+    async fn schema(exec: &SqliteExecutor) -> BTreeSet<String> {
+        let mut schema = BTreeSet::new();
+        let objects = exec
+            .query_all(
+                "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+                &[],
+            )
+            .await
+            .expect("objects");
+        for object in &objects {
+            let (kind, name) = (
+                object.get_str(0).expect("type"),
+                object.get_str(1).expect("name"),
+            );
+            if kind == "index" {
+                let sql = object
+                    .get_str(2)
+                    .expect("sql")
+                    .replace("IF NOT EXISTS ", "");
+                schema.insert(sql.split_whitespace().collect::<Vec<_>>().join(" "));
+                continue;
+            }
+            let columns = exec
+                .query_all(
+                    "SELECT name, type, \"notnull\", COALESCE(dflt_value, ''), pk FROM pragma_table_info(?)",
+                    &[SqlValue::Text(name.to_owned())],
+                )
+                .await
+                .expect("columns");
+            for c in &columns {
+                schema.insert(format!(
+                    "{name}.{} {} notnull={} default={} pk={}",
+                    c.get_str(0).expect("name"),
+                    c.get_str(1).expect("type"),
+                    c.get_i64(2).expect("notnull"),
+                    c.get_str(3).expect("default"),
+                    c.get_i64(4).expect("pk"),
+                ));
+            }
+        }
+        schema
+    }
+
+    let program = SqliteExecutor::open_in_memory().expect("sqlite");
+    run_migrations(&program).await.expect("migrations");
+
+    let by_hand = SqliteExecutor::open_in_memory().expect("sqlite");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .expect("migrations folder")
+        .map(|entry| entry.expect("entry").path())
+        .collect();
+    files.sort();
+    assert!(files.len() >= 6);
+    for file in files {
+        let sql = std::fs::read_to_string(&file).expect("sql");
+        let sql: String = sql
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for statement in sql.split(';').filter(|s| !s.trim().is_empty()) {
+            by_hand
+                .execute(statement, &[])
+                .await
+                .unwrap_or_else(|err| panic!("{}: {err}", file.display()));
+        }
+    }
+    assert_eq!(schema(&by_hand).await, schema(&program).await);
 }

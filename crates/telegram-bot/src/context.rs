@@ -5,24 +5,26 @@ use ledger_core::{CivilDate, LedgerError, format_utc_rfc3339, sgt_date_and_hour_
 use paynow_qr::PayNowError;
 use storage::{ActivityLogInput, CenvyRepository, SqlExecutor, StorageError};
 
-use crate::telegram_api::{TelegramApi, TelegramApiError};
+use crate::telegram_api::{
+    SendDocumentRequest, SendMessageRequest, SendPhotoRequest, TelegramApi, TelegramApiError,
+    TelegramMessage,
+};
 
 const MIN_UNIX_SECS: i64 = 0;
 /// `9999-12-31T15:59:59Z` = `9999-12-31T23:59:59+08:00` (largest timestamp whose SGT date fits in `CivilDate`).
 const MAX_SGT_UNIX_SECS: i64 = 253_402_271_999;
 
-/// Deterministic or runtime-supplied prefixed ID generator (`not(wasm32)` thread-safe variant).
-#[cfg(not(target_arch = "wasm32"))]
+/// Makes the IDs of new plans, payments and bills.
 pub trait IdGenerator: Send + Sync {
     /// Generates a new identifier prefixed with `prefix` (e.g., `"pln"`, `"led"`, `"clm"`).
     fn next_id(&self, prefix: &str) -> String;
 }
 
-/// Deterministic or runtime-supplied prefixed ID generator (`wasm32` single-threaded variant).
-#[cfg(target_arch = "wasm32")]
-pub trait IdGenerator {
-    /// Generates a new identifier prefixed with `prefix` (e.g., `"pln"`, `"led"`, `"clm"`).
-    fn next_id(&self, prefix: &str) -> String;
+/// A forum topic in a group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Topic {
+    pub chat_id: i64,
+    pub id: i64,
 }
 
 /// Shared execution context passed to bot command, setup-flow, and callback handlers.
@@ -33,6 +35,8 @@ pub struct BotContext<'a, E: SqlExecutor, A: TelegramApi, I: IdGenerator> {
     pub bot_username: &'a str,
     pub now_unix_secs: i64,
     pub now_iso: &'a str,
+    /// Where the update being handled comes from, so that answers go to the same topic.
+    pub topic: Option<Topic>,
 }
 
 impl<E: SqlExecutor, A: TelegramApi, I: IdGenerator> BotContext<'_, E, A, I> {
@@ -43,6 +47,39 @@ impl<E: SqlExecutor, A: TelegramApi, I: IdGenerator> BotContext<'_, E, A, I> {
             Ok((date, _)) => date,
             Err(_) => unreachable!("clamped unix_secs is guaranteed within 1970..=9999 SGT"),
         }
+    }
+
+    fn topic_in(&self, chat_id: Option<&str>) -> Option<i64> {
+        let topic = self.topic?;
+        (chat_id == Some(topic.chat_id.to_string().as_str())).then_some(topic.id)
+    }
+
+    /// Sends a message, to the topic this update came from if it goes to that group.
+    pub(crate) async fn send_message(
+        &self,
+        mut req: SendMessageRequest,
+    ) -> Result<TelegramMessage, TelegramApiError> {
+        let topic = self.topic_in(req.chat_id.as_deref());
+        req.message_thread_id = req.message_thread_id.or(topic);
+        self.api.send_message(req).await
+    }
+
+    /// Sends a picture, like [`Self::send_message`].
+    pub(crate) async fn send_photo(
+        &self,
+        mut req: SendPhotoRequest,
+    ) -> Result<TelegramMessage, TelegramApiError> {
+        req.message_thread_id = self.topic_in(req.chat_id.as_deref());
+        self.api.send_photo(req).await
+    }
+
+    /// Sends a file, like [`Self::send_message`].
+    pub(crate) async fn send_document(
+        &self,
+        mut req: SendDocumentRequest,
+    ) -> Result<TelegramMessage, TelegramApiError> {
+        req.message_thread_id = self.topic_in(Some(&req.chat_id));
+        self.api.send_document(req).await
     }
 
     /// Formats `(now_unix_secs + delta_secs)` as a UTC RFC-3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`).

@@ -1,7 +1,6 @@
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
-#[cfg(feature = "http-client")]
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +11,8 @@ pub struct TelegramApiError {
     pub status_code: u16,
     pub description: String,
     pub retry_after_sec: Option<u64>,
+    /// Set when the group was upgraded to a supergroup, which gives it this new chat ID.
+    pub migrate_to_chat_id: Option<i64>,
 }
 
 impl TelegramApiError {
@@ -20,10 +21,59 @@ impl TelegramApiError {
         self.status_code == 429
     }
 
+    /// Returns `true` when the request was sent but no usable answer came back, so Telegram may or
+    /// may not have acted on it. Gateways answer 502 and 504 when they lose track of a request.
+    pub fn is_delivery_unknown(&self) -> bool {
+        matches!(self.status_code, 408 | 502 | 504)
+    }
+
+    /// Returns `true` when the connection never opened, so nothing was sent.
+    pub fn is_unreachable(&self) -> bool {
+        self.status_code == 0
+    }
+
+    /// Returns `true` when the same request may well work later: the network, a rate limit, or
+    /// Telegram itself was the problem.
+    pub fn is_temporary(&self) -> bool {
+        self.is_unreachable()
+            || self.is_delivery_unknown()
+            || self.is_rate_limited()
+            || self.status_code >= 500
+    }
+
     /// Returns `true` when Telegram responded with HTTP/API error 403 Forbidden.
     pub fn is_forbidden(&self) -> bool {
         self.status_code == 403
     }
+
+    /// Returns `true` when a private message can't reach this person: they blocked the bot, closed
+    /// their account, or never started a chat with it.
+    pub fn is_person_gone(&self) -> bool {
+        self.is_forbidden() || self.is_refused_for(&["chat not found"])
+    }
+
+    /// Returns `true` when the forum topic a message was meant for was deleted or closed.
+    pub fn is_topic_gone(&self) -> bool {
+        self.is_refused_for(&["thread not found", "topic_closed", "topic_deleted"])
+    }
+
+    /// Returns whether Telegram refused a request (400) for one of `reasons`, in lower case.
+    pub(crate) fn is_refused_for(&self, reasons: &[&str]) -> bool {
+        let text = self.description.to_ascii_lowercase();
+        self.status_code == 400 && reasons.iter().any(|reason| text.contains(reason))
+    }
+}
+
+/// The sender Telegram shows for an admin who posts as the group.
+pub(crate) const ANONYMOUS_ADMIN_ID: i64 = 1_087_968_824;
+/// The sender Telegram shows for someone who posts as a channel.
+const CHANNEL_SENDER_ID: i64 = 136_817_688;
+/// The sender Telegram shows for posts that a linked channel forwards to its group.
+const LINKED_CHANNEL_ID: i64 = 777_000;
+
+/// Returns whether a user ID only stands in for somebody Telegram doesn't name.
+pub(crate) fn is_stand_in(user_id: i64) -> bool {
+    [ANONYMOUS_ADMIN_ID, CHANNEL_SENDER_ID, LINKED_CHANNEL_ID].contains(&user_id)
 }
 
 impl fmt::Display for TelegramApiError {
@@ -53,6 +103,37 @@ pub struct TelegramUpdate {
     pub message: Option<TelegramMessage>,
     #[serde(default)]
     pub callback_query: Option<TelegramCallbackQuery>,
+    /// The bot was added to or removed from a group, or someone blocked or unblocked it.
+    #[serde(default)]
+    pub my_chat_member: Option<ChatMemberUpdated>,
+}
+
+/// A change in someone's place in a chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMemberUpdated {
+    pub chat: TelegramChat,
+    pub new_chat_member: ChatMember,
+}
+
+/// Someone's place in a chat, as `getChatMember` and [`ChatMemberUpdated`] report it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMember {
+    pub status: String,
+    /// Only sent for the status `restricted`.
+    #[serde(default)]
+    pub is_member: Option<bool>,
+}
+
+impl ChatMember {
+    /// Returns whether this person is in the chat. `None` for a status this program does not know.
+    pub fn is_in_chat(&self) -> Option<bool> {
+        match self.status.as_str() {
+            "creator" | "administrator" | "member" => Some(true),
+            "restricted" => self.is_member,
+            "left" | "kicked" => Some(false),
+            _ => None,
+        }
+    }
 }
 
 /// Telegram message object (Bot API 10.5 subset).
@@ -77,6 +158,53 @@ pub struct TelegramMessage {
     pub entities: Vec<TelegramMessageEntity>,
     #[serde(default)]
     pub users_shared: Option<UsersShared>,
+    /// Service message sent when this group becomes a supergroup with a new chat ID.
+    #[serde(default)]
+    pub migrate_to_chat_id: Option<i64>,
+    /// A file sent as it is, e.g. a screenshot without compression.
+    #[serde(default)]
+    pub document: Option<TelegramDocument>,
+    /// Somebody's contact card. Only whether there is one matters.
+    #[serde(default)]
+    pub contact: Option<serde_json::Value>,
+    /// The forum topic this message is in, or in an ordinary group the thread of replies.
+    #[serde(default)]
+    pub message_thread_id: Option<i64>,
+    #[serde(default)]
+    pub is_topic_message: bool,
+    /// Service message: these people joined or were added to the group.
+    #[serde(default)]
+    pub new_chat_members: Vec<TelegramUser>,
+    /// Service message: this person left the group or was removed from it.
+    #[serde(default)]
+    pub left_chat_member: Option<TelegramUser>,
+}
+
+impl TelegramMessage {
+    /// Returns the forum topic this message is in.
+    pub fn topic_id(&self) -> Option<i64> {
+        self.message_thread_id.filter(|_| self.is_topic_message)
+    }
+
+    /// Returns who wrote the message this one replies to, if Telegram says who that is.
+    ///
+    /// In a forum topic, Telegram marks a message that replies to nobody as a reply to the message
+    /// that opened the topic, whose ID is the topic's own. That one is ignored.
+    pub fn replied_user(&self) -> Option<&TelegramUser> {
+        self.reply_to_message
+            .as_deref()
+            .filter(|replied| Some(replied.message_id) != self.message_thread_id)
+            .and_then(|replied| replied.from.as_ref())
+            .filter(|user| !is_stand_in(user.id))
+    }
+}
+
+/// A file attached to a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramDocument {
+    pub file_id: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
 }
 
 /// Telegram message entity (e.g., `bot_command`, `mention`, `text_mention`).
@@ -391,10 +519,26 @@ pub struct SendMessageRequest {
     pub ephemeral: Option<EphemeralMessageParameters>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link_preview_options: Option<LinkPreviewOptions>,
+    /// The forum topic to post in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_thread_id: Option<i64>,
+}
+
+impl SendMessageRequest {
+    /// An HTML message without a link preview.
+    pub fn html(chat_id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            chat_id: Some(chat_id.into()),
+            text: text.into(),
+            parse_mode: Some("HTML"),
+            link_preview_options: Some(LinkPreviewOptions::disabled()),
+            ..Self::default()
+        }
+    }
 }
 
 /// Request payload for Telegram `sendPhoto` (supports ephemeral Bot API 10.5 delivery).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SendPhotoRequest {
     pub chat_id: Option<String>,
     pub photo_png: Vec<u8>,
@@ -403,6 +547,7 @@ pub struct SendPhotoRequest {
     pub parse_mode: Option<&'static str>,
     pub reply_markup: Option<ReplyMarkup>,
     pub ephemeral: Option<EphemeralMessageParameters>,
+    pub message_thread_id: Option<i64>,
 }
 
 /// Request payload for Telegram `sendPhoto` referencing an existing Telegram `file_id`.
@@ -417,6 +562,8 @@ pub struct SendPhotoFileIdRequest {
     pub parse_mode: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_markup: Option<ReplyMarkup>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_thread_id: Option<i64>,
 }
 
 /// Request payload for Telegram `sendDocument`.
@@ -429,6 +576,7 @@ pub struct SendDocumentRequest {
     pub caption: Option<String>,
     pub parse_mode: Option<&'static str>,
     pub ephemeral: Option<EphemeralMessageParameters>,
+    pub message_thread_id: Option<i64>,
 }
 
 /// Request payload for Telegram `editMessageText`.
@@ -455,8 +603,7 @@ pub struct AnswerCallbackQueryRequest {
     pub show_alert: Option<bool>,
 }
 
-/// Transport-agnostic Telegram Bot API 10.5 client trait.
-#[cfg(not(target_arch = "wasm32"))]
+/// What the bot asks of Telegram, so that tests can answer instead.
 pub trait TelegramApi: Send + Sync {
     /// Sends a text message.
     fn send_message(
@@ -509,62 +656,7 @@ pub trait TelegramApi: Send + Sync {
     ) -> impl Future<Output = Result<serde_json::Value, TelegramApiError>> + Send;
 }
 
-/// Transport-agnostic Telegram Bot API 10.5 client trait (`wasm32` single-threaded variant).
-#[cfg(target_arch = "wasm32")]
-pub trait TelegramApi {
-    /// Sends a text message.
-    fn send_message(
-        &self,
-        req: SendMessageRequest,
-    ) -> impl Future<Output = Result<TelegramMessage, TelegramApiError>>;
-
-    /// Sends a PNG photo (optionally as an ephemeral private message).
-    fn send_photo(
-        &self,
-        req: SendPhotoRequest,
-    ) -> impl Future<Output = Result<TelegramMessage, TelegramApiError>>;
-
-    /// Sends a photo referencing an existing Telegram `file_id`.
-    fn send_photo_file_id(
-        &self,
-        req: SendPhotoFileIdRequest,
-    ) -> impl Future<Output = Result<TelegramMessage, TelegramApiError>>;
-
-    /// Sends an arbitrary document file (e.g., CSV ledger export).
-    fn send_document(
-        &self,
-        req: SendDocumentRequest,
-    ) -> impl Future<Output = Result<TelegramMessage, TelegramApiError>>;
-
-    /// Edits the text and optional inline keyboard of an existing message.
-    fn edit_message_text(
-        &self,
-        req: EditMessageTextRequest,
-    ) -> impl Future<Output = Result<TelegramMessage, TelegramApiError>>;
-
-    /// Acknowledges an inline button callback query.
-    fn answer_callback_query(
-        &self,
-        req: AnswerCallbackQueryRequest,
-    ) -> impl Future<Output = Result<(), TelegramApiError>>;
-
-    /// Deletes a message in a chat (best-effort privacy hygiene for entered proxies).
-    fn delete_message(
-        &self,
-        chat_id: &str,
-        message_id: i64,
-    ) -> impl Future<Output = Result<(), TelegramApiError>>;
-
-    /// Calls an arbitrary Telegram Bot API JSON method with a raw JSON payload.
-    fn raw_call(
-        &self,
-        method: &str,
-        payload: &serde_json::Value,
-    ) -> impl Future<Output = Result<serde_json::Value, TelegramApiError>>;
-}
-
 /// `reqwest`-backed Telegram Bot API 10.5 HTTP client.
-#[cfg(feature = "http-client")]
 #[derive(Clone)]
 pub struct ReqwestTelegramClient {
     client: reqwest::Client,
@@ -572,7 +664,6 @@ pub struct ReqwestTelegramClient {
     base_url: String,
 }
 
-#[cfg(feature = "http-client")]
 impl fmt::Debug for ReqwestTelegramClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReqwestTelegramClient")
@@ -582,7 +673,6 @@ impl fmt::Debug for ReqwestTelegramClient {
     }
 }
 
-#[cfg(feature = "http-client")]
 #[derive(Debug, Deserialize)]
 struct TelegramEnvelope<T> {
     ok: bool,
@@ -592,13 +682,15 @@ struct TelegramEnvelope<T> {
     parameters: Option<TelegramResponseParameters>,
 }
 
-#[cfg(feature = "http-client")]
 #[derive(Debug, Deserialize)]
 struct TelegramResponseParameters {
     retry_after: Option<u64>,
+    migrate_to_chat_id: Option<i64>,
 }
 
-#[cfg(feature = "http-client")]
+/// How long to wait when asking Telegram about a person.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+
 impl ReqwestTelegramClient {
     /// Creates a client pointing at `https://api.telegram.org`.
     pub fn new(bot_token: impl Into<String>) -> Self {
@@ -608,10 +700,13 @@ impl ReqwestTelegramClient {
     /// Creates a client pointing at a custom Bot API base URL (useful for local testing).
     pub fn with_base_url(bot_token: impl Into<String>, base_url: impl Into<String>) -> Self {
         let client = reqwest::Client::builder()
+            // The token is part of every address, so it must not travel on to another one.
+            .redirect(reqwest::redirect::Policy::none())
+            .referer(false)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("a client with no certificates or proxies of its own always builds");
 
         Self {
             client,
@@ -633,12 +728,16 @@ impl ReqwestTelegramClient {
     }
 
     fn map_reqwest_err(&self, err: reqwest::Error) -> TelegramApiError {
-        let status = err.status().map(|s| s.as_u16()).unwrap_or(0);
+        // A connection that never opened is a plain failure (0). Anything later is 408, because the
+        // request may have been acted on before the answer was lost.
+        let fallback = if err.is_connect() { 0 } else { 408 };
+        let status = err.status().map_or(fallback, |s| s.as_u16());
         let msg = self.redact(&err.without_url().to_string());
         TelegramApiError {
             status_code: status,
             description: msg,
             retry_after_sec: None,
+            migrate_to_chat_id: None,
         }
     }
 
@@ -647,6 +746,7 @@ impl ReqwestTelegramClient {
         response: reqwest::Response,
     ) -> Result<T, TelegramApiError> {
         let http_status = response.status().as_u16();
+        let response_ok = response.status().is_success();
         let bytes = response
             .bytes()
             .await
@@ -654,16 +754,19 @@ impl ReqwestTelegramClient {
 
         let env: TelegramEnvelope<T> =
             serde_json::from_slice(&bytes).map_err(|e| TelegramApiError {
-                status_code: http_status,
+                // It went through, but the answer is unreadable.
+                status_code: if response_ok { 408 } else { http_status },
                 description: format!("invalid Telegram JSON response: {e}"),
                 retry_after_sec: None,
+                migrate_to_chat_id: None,
             })?;
 
         if env.ok {
             env.result.ok_or_else(|| TelegramApiError {
-                status_code: http_status,
+                status_code: 408,
                 description: "Telegram response ok=true without result".to_string(),
                 retry_after_sec: None,
+                migrate_to_chat_id: None,
             })
         } else {
             Err(TelegramApiError {
@@ -672,7 +775,8 @@ impl ReqwestTelegramClient {
                     .description
                     .map(|d| self.redact(&d))
                     .unwrap_or_else(|| format!("Telegram API error (HTTP {http_status})")),
-                retry_after_sec: env.parameters.and_then(|p| p.retry_after),
+                retry_after_sec: env.parameters.as_ref().and_then(|p| p.retry_after),
+                migrate_to_chat_id: env.parameters.and_then(|p| p.migrate_to_chat_id),
             })
         }
     }
@@ -700,19 +804,18 @@ impl ReqwestTelegramClient {
     }
 }
 
-#[cfg(feature = "http-client")]
 fn raw_call_timeout(method: &str, payload: &serde_json::Value) -> Option<Duration> {
-    if method == "getUpdates" {
-        payload
+    match method {
+        "getUpdates" => payload
             .get("timeout")
             .and_then(serde_json::Value::as_u64)
-            .map(|t| Duration::from_secs(t.saturating_add(15).clamp(15, 120)))
-    } else {
-        None
+            .map(|t| Duration::from_secs(t.saturating_add(15).clamp(15, 120))),
+        // Somebody is waiting for the screen that needs this, and it can do without.
+        "getChat" | "getChatMember" => Some(LOOKUP_TIMEOUT),
+        _ => None,
     }
 }
 
-#[cfg(feature = "http-client")]
 impl TelegramApi for ReqwestTelegramClient {
     async fn send_message(
         &self,
@@ -729,6 +832,7 @@ impl TelegramApi for ReqwestTelegramClient {
                 status_code: 0,
                 description: format!("invalid PNG mime type: {e}"),
                 retry_after_sec: None,
+                migrate_to_chat_id: None,
             })?;
 
         let mut form = reqwest::multipart::Form::new().part("photo", part);
@@ -741,11 +845,15 @@ impl TelegramApi for ReqwestTelegramClient {
         if let Some(parse_mode) = req.parse_mode {
             form = form.text("parse_mode", parse_mode);
         }
+        if let Some(topic_id) = req.message_thread_id {
+            form = form.text("message_thread_id", topic_id.to_string());
+        }
         if let Some(reply_markup) = req.reply_markup {
             let json = serde_json::to_string(&reply_markup).map_err(|e| TelegramApiError {
                 status_code: 0,
                 description: format!("failed to serialize reply_markup: {e}"),
                 retry_after_sec: None,
+                migrate_to_chat_id: None,
             })?;
             form = form.text("reply_markup", json);
         }
@@ -754,6 +862,7 @@ impl TelegramApi for ReqwestTelegramClient {
                 status_code: 0,
                 description: format!("failed to serialize ephemeral_message_parameters: {e}"),
                 retry_after_sec: None,
+                migrate_to_chat_id: None,
             })?;
             form = form.text("ephemeral_message_parameters", json);
         }
@@ -786,6 +895,7 @@ impl TelegramApi for ReqwestTelegramClient {
                 status_code: 0,
                 description: format!("invalid document mime type: {e}"),
                 retry_after_sec: None,
+                migrate_to_chat_id: None,
             })?;
 
         let mut form = reqwest::multipart::Form::new()
@@ -798,11 +908,15 @@ impl TelegramApi for ReqwestTelegramClient {
         if let Some(parse_mode) = req.parse_mode {
             form = form.text("parse_mode", parse_mode);
         }
+        if let Some(topic_id) = req.message_thread_id {
+            form = form.text("message_thread_id", topic_id.to_string());
+        }
         if let Some(ephemeral) = req.ephemeral {
             let json = serde_json::to_string(&ephemeral).map_err(|e| TelegramApiError {
                 status_code: 0,
                 description: format!("failed to serialize ephemeral_message_parameters: {e}"),
                 retry_after_sec: None,
+                migrate_to_chat_id: None,
             })?;
             form = form.text("ephemeral_message_parameters", json);
         }
@@ -851,7 +965,7 @@ impl TelegramApi for ReqwestTelegramClient {
     }
 }
 
-#[cfg(all(test, feature = "http-client"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -871,8 +985,96 @@ mod tests {
         );
         assert_eq!(raw_call_timeout("getUpdates", &serde_json::json!({})), None);
         assert_eq!(
+            raw_call_timeout("getChatMember", &serde_json::json!({})),
+            Some(LOOKUP_TIMEOUT)
+        );
+        assert_eq!(
             raw_call_timeout("sendMessage", &serde_json::json!({ "timeout": 30 })),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_is_told_apart_from_a_failed_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            use std::io::Read as _;
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.read(&mut [0_u8; 1_024]);
+            // Dropping the stream closes the connection without an answer.
+        });
+        let client = ReqwestTelegramClient::with_base_url("t", format!("http://{addr}"));
+        let lost = client.raw_call("sendMessage", &serde_json::json!({})).await;
+        assert!(lost.expect_err("no answer").is_delivery_unknown());
+        server.join().expect("server");
+
+        // Nothing listens on the port any more.
+        let refused = client.raw_call("sendMessage", &serde_json::json!({})).await;
+        assert!(!refused.expect_err("refused").is_delivery_unknown());
+    }
+
+    /// Answers one request with `response` and returns what was asked.
+    fn answer_once(response: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0_u8; 4_096];
+            let len = stream.read(&mut buf).expect("request");
+            let _ = stream.write_all(response.as_bytes());
+            String::from_utf8_lossy(&buf[..len]).into_owned()
+        });
+        (url, server)
+    }
+
+    #[tokio::test]
+    async fn an_unusable_answer_counts_as_maybe_delivered() {
+        for (response, is_unknown) in [
+            (
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 4\r\n\r\noops",
+                true,
+            ),
+            (
+                "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n",
+                true,
+            ),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n<html>", true),
+            (
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                false,
+            ),
+            (
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: 50\r\n\r\n{\"ok\":false,\"error_code\":400,\"description\":\"nope\"}",
+                false,
+            ),
+        ] {
+            let (url, server) = answer_once(response);
+            let client = ReqwestTelegramClient::with_base_url("t", url);
+            let err = client
+                .raw_call("sendMessage", &serde_json::json!({}))
+                .await
+                .expect_err(response);
+            assert_eq!(err.is_delivery_unknown(), is_unknown, "{response}: {err}");
+            server.join().expect("server");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_token_never_follows_a_redirect() {
+        let (elsewhere, _) = answer_once("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {elsewhere}/botSECRET/x\r\nContent-Length: 0\r\n\r\n"
+        );
+        let (url, server) = answer_once(Box::leak(redirect.into_boxed_str()));
+        let client = ReqwestTelegramClient::with_base_url("SECRET", url);
+        let err = client
+            .raw_call("sendMessage", &serde_json::json!({}))
+            .await
+            .expect_err("not followed");
+        assert_eq!(err.status_code, 302);
+        assert!(!err.to_string().contains("SECRET"));
+        server.join().expect("server");
     }
 }

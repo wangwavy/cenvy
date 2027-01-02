@@ -1,5 +1,3 @@
-#![cfg(feature = "native-server")]
-
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -84,6 +82,32 @@ fn parse_env_str_handles_comments_export_quotes_and_base64_equals() {
                 "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU=".to_owned()
             ),
             ("EMPTY_VAL".to_owned(), String::new()),
+        ]
+    );
+}
+
+#[test]
+fn parse_env_str_drops_comments_after_a_value() {
+    let parsed = parse_env_str(concat!(
+        "HOUR=9 # in the morning\n",
+        "NAME=\"a # b\" # c \"d\"\n",
+        "PATH_='x # y'   # z\n",
+        "ESCAPED=\"say \\\" # \\\"\"\n",
+        "HASH=a#b\n",
+        "EMPTY= # nothing\n",
+        "OPEN=\"never closed\n",
+    ));
+    let values: Vec<&str> = parsed.iter().map(|(_, value)| value.as_str()).collect();
+    assert_eq!(
+        values,
+        [
+            "9",
+            "a # b",
+            "x # y",
+            "say \" # \"",
+            "a#b",
+            "",
+            "\"never closed"
         ]
     );
 }
@@ -435,24 +459,103 @@ fn cenvy_cli_rejects_invalid_timeout_cron_secs_and_never_echoes_unknown_args() {
     }
 }
 
+/// Answers like the Bot API for as long as the test runs, and notes which methods were called.
+#[cfg(unix)]
+fn fake_bot_api() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&calls);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let log = std::sync::Arc::clone(&log);
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let mut buf = [0_u8; 8_192];
+                while let Ok(len @ 1..) = stream.read(&mut buf) {
+                    let request = String::from_utf8_lossy(&buf[..len]).into_owned();
+                    let Some(path) = request.split_whitespace().nth(1) else {
+                        return;
+                    };
+                    let method = path.rsplit('/').next().unwrap_or_default().to_owned();
+                    let result = match method.as_str() {
+                        "getMe" => r#"{"id":1,"username":"SmokeBot"}"#,
+                        "getUpdates" => {
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                            "[]"
+                        }
+                        _ => "true",
+                    };
+                    log.lock().expect("lock").push(method);
+                    let body = format!(r#"{{"ok":true,"result":{result}}}"#);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+        }
+    });
+    (url, calls)
+}
+
+/// Starts the real program against a stand-in for Telegram, stops it the way a service manager
+/// does, and checks that it came up and went down cleanly.
+#[cfg(unix)]
 #[test]
-fn wrangler_toml_stays_on_workers_free_without_secrets() {
-    let wrangler_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wrangler.toml");
-    let contents = fs::read_to_string(&wrangler_path).expect("read crates/runtime/wrangler.toml");
-    let lower = contents.to_ascii_lowercase();
-
-    assert!(contents.contains("*/15 * * * *"));
-    assert!(contents.contains(r#"BOT_USERNAME = "CenvyBot""#));
-    assert!(contents.contains(r#"migrations_dir = "../storage/migrations""#));
-
-    for forbidden in ["durable_objects", "queues", "workflows"] {
-        assert!(
-            !lower.contains(forbidden),
-            "wrangler.toml must not reference {forbidden}"
+fn poll_and_serve_start_and_stop_cleanly() {
+    for command in ["poll", "serve"] {
+        let (url, calls) = fake_bot_api();
+        let temp = TempDirGuard::new(command);
+        fs::create_dir_all(temp.path()).expect("create temp dir");
+        let keygen = Command::new(env!("CARGO_BIN_EXE_cenvy"))
+            .arg("keygen")
+            .output()
+            .expect("keygen");
+        let env_path = temp.path().join("test.env");
+        let env = format!(
+            "{}TELEGRAM_BOT_TOKEN=1:TEST # not a real one\nTELEGRAM_API_URL={url}\nCENVY_DB_PATH={}\nCENVY_BIND_ADDR=127.0.0.1:0\n",
+            String::from_utf8_lossy(&keygen.stdout),
+            temp.path().join("cenvy.db").display(),
         );
+        fs::write(&env_path, env).expect("write env");
+
+        let child = Command::new(env!("CARGO_BIN_EXE_cenvy"))
+            .arg(command)
+            .arg("--env")
+            .arg(&env_path)
+            // Set but empty, which has to count as not set.
+            .env("TELEGRAM_BOT_TOKEN", "")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("start");
+        std::thread::sleep(std::time::Duration::from_millis(1_500));
+        let started = std::time::Instant::now();
+        let stopped = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .expect("kill");
+        assert!(stopped.success());
+        let output = child.wait_with_output().expect("exit");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{command}: {stdout}{stderr}");
+        assert!(started.elapsed().as_secs() < 8, "{command} took too long");
+        assert!(stderr.contains("bot=@SmokeBot"), "{stderr}");
+        assert!(stderr.contains("shutting down"), "{stderr}");
+        assert_eq!(stdout, "", "{command} printed unexpected stdout");
+
+        let calls = calls.lock().expect("lock");
+        assert_eq!(calls[0], "getMe");
+        if command == "poll" {
+            assert_eq!(
+                calls[1..4],
+                ["setMyCommands", "deleteWebhook", "getUpdates"]
+            );
+        }
     }
-    assert!(
-        !contents.contains("TELEGRAM_BOT_TOKEN"),
-        "wrangler.toml must not contain TELEGRAM_BOT_TOKEN"
-    );
 }

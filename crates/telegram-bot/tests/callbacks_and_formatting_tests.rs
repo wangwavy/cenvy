@@ -1,16 +1,13 @@
-use ledger_core::{
-    Cadence, CivilDate, ExtractedReceipt, PlanStatus, ReceiptLineItem, ReminderTone,
-};
-#[cfg(feature = "http-client")]
+use ledger_core::{Cadence, CivilDate, PlanStatus, ReminderTone};
 use telegram_bot::ReqwestTelegramClient;
 use telegram_bot::{
     CallbackAction, CopyTextButton, EditMessageTextRequest, EphemeralMessageParameters, ForceReply,
     InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, KeyboardButtonRequestUsers,
-    LinkPreviewOptions, MemberBalanceDisplay, PlanStatusSummary, ReceiptVisionProvider,
-    ReminderMember, ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyMarkup, SendMessageRequest,
+    LinkPreviewOptions, MemberBalanceDisplay, PlanStatusSummary, ReminderMember,
+    ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyMarkup, SendMessageRequest,
     SendPhotoFileIdRequest, SharedUser, TelegramApiError, TelegramMessage, TelegramMessageEntity,
-    TelegramUpdate, UsersShared, VisionError, build_paynow_reference, decode_callback,
-    encode_callback, escape_html, format_billing_card, format_reminder_text, format_sgd,
+    TelegramUpdate, UsersShared, build_paynow_reference, decode_callback, encode_callback,
+    escape_html, format_billing_card, format_reminder_text, format_sgd,
     format_sgt_timestamp_from_iso, format_status_text, parse_sgd_to_cents,
     percent_encode_url_component, telegram_share_url,
 };
@@ -54,9 +51,6 @@ fn callback_codec_roundtrips_all_twenty_three_variants_within_64_bytes() {
         CallbackAction::Nav {
             target: "status".to_string(),
         },
-        CallbackAction::BillNow {
-            plan_id: plan_id.clone(),
-        },
         CallbackAction::ConfirmClaimStep2 {
             claim_id: claim_id.clone(),
         },
@@ -69,6 +63,7 @@ fn callback_codec_roundtrips_all_twenty_three_variants_within_64_bytes() {
         CallbackAction::AttachProof { claim_id },
         CallbackAction::BulkConfirmStep2 {
             plan_id: plan_id.clone(),
+            claims: "0123abcd".to_string(),
         },
         CallbackAction::QrMultiple {
             plan_id: plan_id.clone(),
@@ -83,21 +78,24 @@ fn callback_codec_roundtrips_all_twenty_three_variants_within_64_bytes() {
         CallbackAction::RemindNow {
             plan_id: plan_id.clone(),
         },
-        CallbackAction::BillNowConfirm {
-            plan_id: plan_id.clone(),
-        },
         CallbackAction::MemberAction {
             plan_id: plan_id.clone(),
             action: "pause".to_string(),
             user_id,
         },
-        CallbackAction::LeavePlan { plan_id },
+        CallbackAction::LeavePlan {
+            plan_id: plan_id.clone(),
+        },
+        CallbackAction::LeavePlanConfirm {
+            plan_id: plan_id.clone(),
+        },
+        CallbackAction::OpenPlan { plan_id },
     ];
 
     let expected_prefixes = [
-        "join:", "qr:", "paid:", "ok:", "no:", "bulk:", "snz:", "st:", "ed:", "nav:", "bill:",
-        "ok2:", "okd:", "can:", "prf:", "blk2:", "qrm:", "pnd:", "hist:", "rmd:", "bill2:", "mem:",
-        "lv:",
+        "join:", "qr:", "paid:", "ok:", "no:", "bulk:", "snz:", "st:", "ed:", "nav:", "ok2:",
+        "okd:", "can:", "prf:", "blk2:", "qrm:", "pnd:", "hist:", "rmd:", "mem:", "lv:", "lv2:",
+        "pl:",
     ];
 
     assert_eq!(cases.len(), 23);
@@ -338,9 +336,9 @@ fn billing_card_and_status_text_escape_html_and_render_masked_proxy() {
             display_name: "Alice <Host>",
             username: Some("alice_host"),
             balance_cents: 0,
-            has_pending_claim: false,
+            said_paid_cents: 0,
             has_ledger_activity: false,
-            dm_enabled: false,
+            is_unreachable: true,
             is_paused: false,
         },
         MemberBalanceDisplay {
@@ -348,9 +346,9 @@ fn billing_card_and_status_text_escape_html_and_render_masked_proxy() {
             display_name: "Bob & Co",
             username: None,
             balance_cents: 700,
-            has_pending_claim: true,
+            said_paid_cents: 700,
             has_ledger_activity: true,
-            dm_enabled: true,
+            is_unreachable: false,
             is_paused: false,
         },
         MemberBalanceDisplay {
@@ -358,9 +356,9 @@ fn billing_card_and_status_text_escape_html_and_render_masked_proxy() {
             display_name: "Cara",
             username: Some("@cara_sg"),
             balance_cents: -350,
-            has_pending_claim: false,
+            said_paid_cents: 0,
             has_ledger_activity: true,
-            dm_enabled: false,
+            is_unreachable: true,
             is_paused: true,
         },
         MemberBalanceDisplay {
@@ -368,9 +366,9 @@ fn billing_card_and_status_text_escape_html_and_render_masked_proxy() {
             display_name: "Dan",
             username: None,
             balance_cents: 0,
-            has_pending_claim: false,
+            said_paid_cents: 0,
             has_ledger_activity: true,
-            dm_enabled: true,
+            is_unreachable: false,
             is_paused: false,
         },
         MemberBalanceDisplay {
@@ -378,24 +376,32 @@ fn billing_card_and_status_text_escape_html_and_render_masked_proxy() {
             display_name: "Eve",
             username: None,
             balance_cents: 0,
-            has_pending_claim: false,
+            said_paid_cents: 0,
             has_ledger_activity: false,
-            dm_enabled: false,
+            is_unreachable: true,
             is_paused: false,
         },
     ];
 
-    let card = format_billing_card("Family <Plan>", "2026-04", 2100, "+65 **** 4567", &members);
+    let card = format_billing_card(
+        "Family <Plan>",
+        "2026-04",
+        2100,
+        "+65 **** 4567",
+        &members,
+        "1001",
+    );
     assert!(card.contains("Family &lt;Plan&gt;"));
     assert!(card.contains("S$21.00"));
     assert!(card.contains("Alice &lt;Host&gt;"));
     assert!(card.contains("Bob &amp; Co"));
-    assert!(card.contains("— Owes <b>S$7.00</b> ⏳"));
+    assert!(card.contains("</a> — Host"));
+    assert!(card.contains("— Owes <b>S$7.00</b> · says paid ⏳"));
     assert!(card.contains("— Credit <b>S$3.50</b> ⏸"));
     assert!(card.contains("Dan</a> — Paid"));
-    assert!(card.contains("Eve</a> — Unbilled"));
+    assert!(card.contains("Eve</a> — Not billed yet"));
     assert!(card.contains("+65 **** 4567"));
-    assert!(!card.contains("✅"));
+    assert!(!card.contains("⚠️"));
     assert!(!card.contains("⚠"));
 
     let host_status = format_status_text(&[PlanStatusSummary {
@@ -410,30 +416,33 @@ fn billing_card_and_status_text_escape_html_and_render_masked_proxy() {
         active_slots: 2,
         split_seats: Some(3),
         latest_cycle_summary: Some("2026-04 (2 billed)"),
-        host_user_id: Some("1001"),
+        host_user_id: "1001",
+        is_for_host: true,
         members: &members,
     }]);
     assert!(host_status.contains("<b>Family &lt;Plan&gt;</b> · Monthly"));
-    assert!(host_status.contains("<b>S$21.00</b> (S$7.00 ea · 2/3 seats)"));
-    assert!(host_status.contains("Next: 1 May 2026 · 📍 Flatmates &amp; Co + DM"));
+    assert!(host_status.contains("<b>S$21.00</b> · S$7.00 each · 2 of 3 people"));
+    assert!(host_status.contains("Next bill: 1 May 2026 · 📍 Flatmates &amp; Co + DM"));
     assert!(host_status.contains("Last bill: 2026-04 (2 billed)"));
     assert!(
         !host_status.contains("+65 **** 4567"),
         "/status omits PayNow mask (lives in Manage & QRs): {host_status}"
     );
     assert!(host_status.contains("Bob &amp; Co"));
-    assert!(host_status.contains("— Owes <b>S$7.00</b> ⏳ ✅"));
+    assert!(host_status.contains("— Owes <b>S$7.00</b> · says paid ⏳\n"));
     assert!(host_status.contains("— Credit <b>S$3.50</b> ⏸ ⚠️"));
     assert!(host_status.contains("Dan</a> — Paid ✅"));
-    assert!(host_status.contains("Eve</a> — Unbilled ⚠️"));
-    assert!(host_status.contains("<i>✅ Bot DM on · ⚠️ Not registered</i>"));
+    assert!(host_status.contains("Eve</a> — Not billed yet ⚠️"));
+    assert!(
+        host_status.contains("<i>⚠️ gets no bills or reminders. Open 👥 Members to fix it.</i>")
+    );
     // Host's own row should show `Host` and not carry a registration badge.
     let alice_line = host_status
         .lines()
         .find(|l| l.contains("Alice &lt;Host&gt;"))
         .expect("alice line");
     assert!(alice_line.contains("— Host"));
-    assert!(!alice_line.contains("✅") && !alice_line.contains('⚠'));
+    assert!(!alice_line.contains("⚠️"));
 
     // Non-host view omits registration badges and legend.
     let member_status = format_status_text(&[PlanStatusSummary {
@@ -448,16 +457,15 @@ fn billing_card_and_status_text_escape_html_and_render_masked_proxy() {
         active_slots: 2,
         split_seats: Some(3),
         latest_cycle_summary: None,
-        host_user_id: None,
+        host_user_id: "1001",
+        is_for_host: false,
         members: &members,
     }]);
-    assert!(member_status.contains("Next: 1 May 2026 · 📍 DM only"));
-    assert!(!member_status.contains("✅"));
+    assert!(member_status.contains("Next bill: 1 May 2026 · 📍 DM only"));
+    assert!(!member_status.contains("⚠️"));
     assert!(!member_status.contains("⚠"));
-    assert!(!member_status.contains("Bot DM on"));
 }
 
-#[cfg(feature = "http-client")]
 #[test]
 fn reqwest_client_debug_redacts_bot_token() {
     let secret = "123456:ABC-DEF-SECRET-TOKEN";
@@ -474,6 +482,7 @@ fn telegram_api_models_and_errors_serialize() {
         status_code: 429,
         description: "Too Many Requests".to_string(),
         retry_after_sec: Some(12),
+        migrate_to_chat_id: None,
     };
     assert!(err_429.is_rate_limited());
     assert!(!err_429.is_forbidden());
@@ -482,6 +491,7 @@ fn telegram_api_models_and_errors_serialize() {
         status_code: 403,
         description: "Forbidden: bot was blocked by the user".to_string(),
         retry_after_sec: None,
+        migrate_to_chat_id: None,
     };
     assert!(err_403.is_forbidden());
     assert!(!err_403.is_rate_limited());
@@ -502,6 +512,7 @@ fn telegram_api_models_and_errors_serialize() {
     assert_eq!(msg.from.expect("from present").display_name(), "Kai Tan");
 
     let req = SendMessageRequest {
+        message_thread_id: None,
         chat_id: None,
         text: "Private".to_string(),
         parse_mode: Some("HTML"),
@@ -550,10 +561,8 @@ fn telegram_api_models_and_errors_serialize() {
     assert_eq!(fr_json["selective"], true);
 
     // Verify Bot API 7.11+ CopyTextButton serialization and Telegram share URL encoding
-    let copy_btn = InlineKeyboardButton::copy_text(
-        "📋 Copy Invite Link",
-        "https://t.me/CenvyBot?start=join_pln-1",
-    );
+    let copy_btn =
+        InlineKeyboardButton::copy_text("📋 Copy Invite", "https://t.me/CenvyBot?start=join_pln-1");
     assert_eq!(
         copy_btn.copy_text,
         Some(CopyTextButton {
@@ -561,7 +570,7 @@ fn telegram_api_models_and_errors_serialize() {
         })
     );
     let copy_json = serde_json::to_value(&copy_btn).expect("serialize copy_text button");
-    assert_eq!(copy_json["text"], "📋 Copy Invite Link");
+    assert_eq!(copy_json["text"], "📋 Copy Invite");
     assert_eq!(
         copy_json["copy_text"]["text"],
         "https://t.me/CenvyBot?start=join_pln-1"
@@ -580,47 +589,6 @@ fn telegram_api_models_and_errors_serialize() {
         ),
         "https://t.me/share/url?url=https%3A%2F%2Ft.me%2FCenvyBot%3Fstart%3Djoin_pln-1&text=Join%20Family%20Plan%20on%20Cenvy"
     );
-}
-
-struct MockVisionProvider;
-
-impl ReceiptVisionProvider for MockVisionProvider {
-    async fn extract_receipt(
-        &self,
-        _image_bytes: &[u8],
-        mime_type: &str,
-    ) -> Result<ExtractedReceipt, VisionError> {
-        if mime_type != "image/jpeg" {
-            return Err(VisionError("unsupported mime".to_string()));
-        }
-        Ok(ExtractedReceipt {
-            items: vec![ReceiptLineItem {
-                name: "Laksa".to_string(),
-                qty: 1,
-                line_total_cents: 850,
-            }],
-            service_charge_cents: 85,
-            gst_cents: 84,
-            discount_cents: 0,
-            reported_total_cents: 1019,
-        })
-    }
-}
-
-#[tokio::test]
-async fn vision_provider_seam_extracts_receipt_or_returns_vision_error() {
-    let provider = MockVisionProvider;
-    let ok = provider
-        .extract_receipt(b"jpeg-bytes", "image/jpeg")
-        .await
-        .expect("jpeg should succeed");
-    assert_eq!(ok.reported_total_cents, 1019);
-
-    let err = provider
-        .extract_receipt(b"png-bytes", "image/png")
-        .await
-        .expect_err("png should fail");
-    assert_eq!(err.to_string(), "unsupported mime");
 }
 
 #[test]
@@ -764,6 +732,7 @@ fn telegram_update_deserializes_users_shared_entities_and_serializes_reply_keybo
 
     // SendPhotoFileIdRequest serialization uses `"photo"` key
     let file_id_req = SendPhotoFileIdRequest {
+        message_thread_id: None,
         chat_id: "10".to_string(),
         photo_file_id: "AgACAgUAAxkBAAIB".to_string(),
         caption: Some("Proof".to_string()),
@@ -862,7 +831,8 @@ fn format_sgt_timestamp_from_iso_handles_utc_midnight_month_end_leap_day_and_fal
     assert_eq!(format_sgt_timestamp_from_iso("🎵🎵🎵🎵🎵🎵"), "🎵🎵🎵🎵");
     assert_eq!(format_sgt_timestamp_from_iso("a🎵🎵🎵🎵🎵"), "a🎵🎵🎵🎵🎵");
 
-    // Reminder formatting also renders clickable @username link when username is present
+    // Reminders mention people by user ID even when they have a username, because only that
+    // notifies them
     let with_user = [ReminderMember {
         user_id: "1001",
         display_name: "Matty",
@@ -877,8 +847,8 @@ fn format_sgt_timestamp_from_iso_handles_utc_midnight_month_end_leap_day_and_fal
         "+65 **** 4567",
     );
     assert!(
-        reminder.contains(r#"<a href="https://t.me/matthew_sg">Matty</a>"#),
+        reminder.contains(r#"<a href="tg://user?id=1001">Matty</a>"#),
         "{reminder}"
     );
-    assert!(reminder.contains("<code>Jan 2027</code>"), "{reminder}");
+    assert!(reminder.contains("(Jan 2027)"), "{reminder}");
 }

@@ -7,7 +7,8 @@ use crate::error::RuntimeError;
 ///
 /// Trims each line, skips blank lines and `#` comments, strips an optional `export ` prefix,
 /// splits on the first `=`, trims keys and values, and unquotes matching `'...'` or `"..."` values.
-/// Inside double quotes, `\n`, `\"`, and `\\` escapes are decoded.
+/// Inside double quotes, `\n`, `\"`, and `\\` escapes are decoded. A `#` after a space starts a
+/// comment, unless it is inside quotes.
 pub fn parse_env_str(content: &str) -> Vec<(String, String)> {
     let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     let mut entries = Vec::new();
@@ -32,7 +33,7 @@ pub fn parse_env_str(content: &str) -> Vec<(String, String)> {
             continue;
         }
 
-        let value = unquote_env_value(raw_value.trim());
+        let value = unquote_env_value(strip_comment(raw_value));
         entries.push((key.to_owned(), value));
     }
 
@@ -51,6 +52,36 @@ pub fn load_env_file_if_present(path: &Path) -> Result<Vec<(String, String)>, Ru
             path.display()
         ))),
     }
+}
+
+/// Trims a value and cuts a comment off its end.
+fn strip_comment(raw: &str) -> &str {
+    let value = raw.trim();
+    if value.starts_with('#') && raw.starts_with(char::is_whitespace) {
+        return "";
+    }
+    let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''));
+    let value_end = match quote {
+        // Comments can only begin after the closing quote. If unclosed, keep the whole value.
+        Some(quote) => {
+            let mut escaped = false;
+            let Some((at, _)) = value.char_indices().skip(1).find(|&(_, c)| {
+                let closes = c == quote && !escaped;
+                escaped = c == '\\' && !escaped && quote == '"';
+                closes
+            }) else {
+                return value;
+            };
+            at
+        }
+        None => 0,
+    };
+    let is_comment = |at: usize| value[..at].ends_with(char::is_whitespace);
+    value[value_end..]
+        .match_indices('#')
+        .map(|(at, _)| value_end + at)
+        .find(|&at| is_comment(at))
+        .map_or(value, |at| value[..at].trim_end())
 }
 
 fn unquote_env_value(value: &str) -> String {

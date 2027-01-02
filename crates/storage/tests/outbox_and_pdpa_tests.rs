@@ -1,5 +1,3 @@
-#![cfg(feature = "sqlite")]
-
 use std::collections::BTreeSet;
 
 use ledger_core::{
@@ -8,8 +6,8 @@ use ledger_core::{
 use paynow_qr::PayNowProxy;
 use storage::{
     CenvyRepository, ChatLedgerExport, CreatePlanInput, ExportedLedgerRow, ForgetResult,
-    OutboxMessageRecord, OutboxOutcome, PlanPatch, ProxyCipher, SetupSessionRecord, SqlExecutor,
-    SqlValue, SqliteExecutor, run_migrations,
+    OutboxMessageRecord, OutboxOutcome, PlanPatch, ProxyCipher, ReminderLogEntry,
+    SetupSessionRecord, SqlExecutor, SqlValue, SqliteExecutor, StorageError, run_migrations,
 };
 
 fn test_cipher() -> ProxyCipher {
@@ -51,6 +49,47 @@ fn sample_plan(
         next_bill_date: CivilDate::new(2026, 2, 15).expect("valid date"),
         now_iso: "2026-01-01T00:00:00Z".to_owned(),
     }
+}
+
+async fn settle(
+    repo: &CenvyRepository<SqliteExecutor>,
+    outcomes: &[OutboxOutcome],
+) -> Result<(), StorageError> {
+    repo.apply_outbox_outcomes_and_disable_dms(outcomes, &[], "2026-02-15T01:00:00Z")
+        .await
+}
+
+fn sent(id: &str, now_iso: &str) -> OutboxOutcome {
+    OutboxOutcome::Sent {
+        id: id.to_owned(),
+        now_iso: now_iso.to_owned(),
+    }
+}
+
+fn retry(id: &str, next_attempt_at: &str, error: &str, mark_failed: bool) -> OutboxOutcome {
+    OutboxOutcome::Reschedule {
+        id: id.to_owned(),
+        next_attempt_at: next_attempt_at.to_owned(),
+        error: error.to_owned(),
+        unsure: false,
+        mark_failed,
+    }
+}
+
+async fn remind(
+    repo: &CenvyRepository<SqliteExecutor>,
+    rows: &[(&str, &str, &str, u16, &str)],
+) -> Result<(), StorageError> {
+    for &(plan_id, cycle_id, member_user_id, offset_days, now_iso) in rows {
+        let entry = ReminderLogEntry {
+            plan_id: plan_id.to_owned(),
+            cycle_id: cycle_id.to_owned(),
+            member_user_id: member_user_id.to_owned(),
+            offset_days,
+        };
+        repo.record_reminders(&[entry], &[], now_iso).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -132,9 +171,11 @@ async fn outbox_dedupe_claim_reschedule_fail_and_sent() {
             method: "sendMessage".to_owned(),
             payload_json: r#"{"text":"Bill due"}"#.to_owned(),
             status: "pending".to_owned(),
+            unsure: 0,
             attempts: 0,
             next_attempt_at: "2026-02-15T01:00:00Z".to_owned(),
             last_error: None,
+            created_at: "2026-02-15T01:00:00Z".to_owned(),
         }]
     );
 
@@ -147,11 +188,14 @@ async fn outbox_dedupe_claim_reschedule_fail_and_sent() {
     assert_eq!(ids, vec!["ob_1", "ob_2"]);
 
     // Reschedule ob_1 with backoff (mark_failed = false): attempts -> 1, hidden until 01:10:00Z.
-    repo.reschedule_outbox(
-        "ob_1",
-        "2026-02-15T01:10:00Z",
-        "429 Too Many Requests",
-        false,
+    settle(
+        &repo,
+        &[retry(
+            "ob_1",
+            "2026-02-15T01:10:00Z",
+            "429 Too Many Requests",
+            false,
+        )],
     )
     .await
     .expect("reschedule ob_1");
@@ -164,7 +208,7 @@ async fn outbox_dedupe_claim_reschedule_fail_and_sent() {
     assert_eq!(ids_06, vec!["ob_2", "ob_3"]);
 
     // Mark ob_2 sent: excluded from future claims.
-    repo.mark_outbox_sent("ob_2", "2026-02-15T01:06:30Z")
+    settle(&repo, &[sent("ob_2", "2026-02-15T01:06:30Z")])
         .await
         .expect("mark ob_2 sent");
 
@@ -183,9 +227,12 @@ async fn outbox_dedupe_claim_reschedule_fail_and_sent() {
     );
 
     // Reschedule ob_1 as permanently failed (mark_failed = true): never claimed again.
-    repo.reschedule_outbox("ob_1", "2026-02-15T01:10:00Z", "403 Forbidden", true)
-        .await
-        .expect("mark ob_1 failed");
+    settle(
+        &repo,
+        &[retry("ob_1", "2026-02-15T01:10:00Z", "403 Forbidden", true)],
+    )
+    .await
+    .expect("mark ob_1 failed");
 
     let claimed_final = repo
         .claim_due_outbox("2026-02-15T02:00:00Z", 10)
@@ -216,23 +263,38 @@ async fn outbox_dedupe_claim_reschedule_fail_and_sent() {
 async fn reminder_logs_are_idempotent_and_listed_by_cycle() {
     let repo = setup_repo().await;
 
-    repo.record_reminder_sent("plan_1", "cyc_1", "u1", 7, "2026-02-08T09:00:00Z")
-        .await
-        .expect("record reminder 1");
+    remind(
+        &repo,
+        &[("plan_1", "cyc_1", "u1", 7, "2026-02-08T09:00:00Z")],
+    )
+    .await
+    .expect("record reminder 1");
     // Duplicate call is idempotent.
-    repo.record_reminder_sent("plan_1", "cyc_1", "u1", 7, "2026-02-08T09:05:00Z")
-        .await
-        .expect("idempotent duplicate reminder");
-    repo.record_reminder_sent("plan_1", "cyc_1", "u1", 3, "2026-02-12T09:00:00Z")
-        .await
-        .expect("record reminder 2");
-    repo.record_reminder_sent("plan_1", "cyc_1", "u2", 7, "2026-02-08T09:00:00Z")
-        .await
-        .expect("record reminder 3");
+    remind(
+        &repo,
+        &[("plan_1", "cyc_1", "u1", 7, "2026-02-08T09:05:00Z")],
+    )
+    .await
+    .expect("idempotent duplicate reminder");
+    remind(
+        &repo,
+        &[("plan_1", "cyc_1", "u1", 3, "2026-02-12T09:00:00Z")],
+    )
+    .await
+    .expect("record reminder 2");
+    remind(
+        &repo,
+        &[("plan_1", "cyc_1", "u2", 7, "2026-02-08T09:00:00Z")],
+    )
+    .await
+    .expect("record reminder 3");
     // Different cycle must not appear in cyc_1 results.
-    repo.record_reminder_sent("plan_1", "cyc_2", "u1", 0, "2026-03-15T09:00:00Z")
-        .await
-        .expect("record reminder cyc_2");
+    remind(
+        &repo,
+        &[("plan_1", "cyc_2", "u1", 0, "2026-03-15T09:00:00Z")],
+    )
+    .await
+    .expect("record reminder cyc_2");
 
     let sent = repo
         .list_sent_reminder_offsets("cyc_1")
@@ -243,7 +305,7 @@ async fn reminder_logs_are_idempotent_and_listed_by_cycle() {
         ("u1".to_owned(), 7),
         ("u2".to_owned(), 7),
     ]);
-    assert_eq!(sent, expected);
+    assert_eq!(sent.into_keys().collect::<BTreeSet<_>>(), expected);
 }
 
 #[tokio::test]
@@ -698,7 +760,7 @@ async fn apply_outbox_outcomes_batches_sent_reschedule_and_failed_atomically() {
     let repo = setup_repo().await;
 
     // Empty batch is a clean no-op.
-    repo.apply_outbox_outcomes(&[])
+    settle(&repo, &[])
         .await
         .expect("empty outbox outcomes batch");
 
@@ -730,17 +792,19 @@ async fn apply_outbox_outcomes_batches_sent_reschedule_and_failed_atomically() {
             id: "ob_retry".to_owned(),
             next_attempt_at: "2026-02-15T01:05:00Z".to_owned(),
             error: "429 Retry After".to_owned(),
+            unsure: false,
             mark_failed: false,
         },
         OutboxOutcome::Reschedule {
             id: "ob_fail".to_owned(),
             next_attempt_at: "2026-02-15T01:00:10Z".to_owned(),
             error: "403 Bot Blocked".to_owned(),
+            unsure: false,
             mark_failed: true,
         },
     ];
 
-    repo.apply_outbox_outcomes(&outcomes)
+    settle(&repo, &outcomes)
         .await
         .expect("apply_outbox_outcomes");
 
@@ -894,7 +958,7 @@ async fn forget_user_purges_pending_dm_outbox_and_cross_chat_setup_sessions_only
         .await
         .expect("enqueue u1 sent")
     );
-    repo.mark_outbox_sent("ob_u1_sent", "2026-02-15T01:01:00Z")
+    settle(&repo, &[sent("ob_u1_sent", "2026-02-15T01:01:00Z")])
         .await
         .expect("mark u1 sent");
     assert!(
@@ -1079,12 +1143,14 @@ async fn apply_outbox_outcomes_and_disable_dms_updates_outbox_and_users_in_one_b
             id: "ob_403_1".to_owned(),
             next_attempt_at: "2026-02-15T01:00:10Z".to_owned(),
             error: "403 Forbidden".to_owned(),
+            unsure: false,
             mark_failed: true,
         },
         OutboxOutcome::Reschedule {
             id: "ob_403_2".to_owned(),
             next_attempt_at: "2026-02-15T01:05:00Z".to_owned(),
             error: "429 Too Many Requests".to_owned(),
+            unsure: false,
             mark_failed: false,
         },
     ];
@@ -1147,19 +1213,20 @@ async fn apply_outbox_outcomes_and_disable_dms_updates_outbox_and_users_in_one_b
 }
 
 #[tokio::test]
-async fn record_reminders_sent_batch_is_idempotent_and_handles_empty() {
+async fn record_reminders_is_idempotent_and_handles_empty() {
     let repo = setup_repo().await;
 
-    repo.record_reminders_sent_batch(&[])
-        .await
-        .expect("empty batch");
+    remind(&repo, &[]).await.expect("empty batch");
 
-    repo.record_reminders_sent_batch(&[
-        ("plan_b", "cyc_b", "u1", 7, "2026-02-08T09:00:00Z"),
-        ("plan_b", "cyc_b", "u1", 7, "2026-02-08T09:05:00Z"),
-        ("plan_b", "cyc_b", "u1", 3, "2026-02-12T09:00:00Z"),
-        ("plan_b", "cyc_b", "u2", 0, "2026-02-15T09:00:00Z"),
-    ])
+    remind(
+        &repo,
+        &[
+            ("plan_b", "cyc_b", "u1", 7, "2026-02-08T09:00:00Z"),
+            ("plan_b", "cyc_b", "u1", 7, "2026-02-08T09:05:00Z"),
+            ("plan_b", "cyc_b", "u1", 3, "2026-02-12T09:00:00Z"),
+            ("plan_b", "cyc_b", "u2", 0, "2026-02-15T09:00:00Z"),
+        ],
+    )
     .await
     .expect("batch insert reminders");
 
@@ -1168,7 +1235,7 @@ async fn record_reminders_sent_batch_is_idempotent_and_handles_empty() {
         .await
         .expect("list sent offsets");
     assert_eq!(
-        sent,
+        sent.into_keys().collect::<BTreeSet<_>>(),
         BTreeSet::from([
             ("u1".to_owned(), 3),
             ("u1".to_owned(), 7),
@@ -1178,7 +1245,7 @@ async fn record_reminders_sent_batch_is_idempotent_and_handles_empty() {
 }
 
 #[tokio::test]
-async fn purge_expired_setup_sessions_removes_only_expired_and_boundary_rows() {
+async fn purge_expired_removes_only_expired_and_boundary_rows() {
     let repo = setup_repo().await;
 
     repo.save_setup_session("s_old", "newplan", "{}", "2026-02-15T00:59:59Z")
@@ -1191,11 +1258,9 @@ async fn purge_expired_setup_sessions_removes_only_expired_and_boundary_rows() {
         .await
         .expect("save s_live");
 
-    let deleted = repo
-        .purge_expired_setup_sessions("2026-02-15T01:00:00Z")
+    repo.purge_expired("2026-02-15T01:00:00Z", "2025-11-17T01:00:00Z")
         .await
         .expect("purge expired");
-    assert_eq!(deleted, 2);
 
     assert_eq!(
         repo.get_setup_session("s_old", "2026-02-15T00:00:00Z")
@@ -1235,26 +1300,36 @@ async fn late_reschedule_on_already_sent_outbox_row_leaves_it_sent() {
     );
 
     // Worker 2 wins after lease expiry and marks row sent.
-    repo.mark_outbox_sent("ob_race", "2026-02-15T01:02:00Z")
+    settle(&repo, &[sent("ob_race", "2026-02-15T01:02:00Z")])
         .await
         .expect("mark sent");
 
     // Stale Worker 1 attempts late Reschedule / Sent updates via direct and batched paths.
-    repo.reschedule_outbox("ob_race", "2026-02-15T01:03:00Z", "stale timeout", false)
-        .await
-        .expect("late direct reschedule");
+    settle(
+        &repo,
+        &[retry(
+            "ob_race",
+            "2026-02-15T01:03:00Z",
+            "stale timeout",
+            false,
+        )],
+    )
+    .await
+    .expect("late direct reschedule");
     repo.apply_outbox_outcomes_and_disable_dms(
         &[
             OutboxOutcome::Reschedule {
                 id: "ob_race".to_owned(),
                 next_attempt_at: "2026-02-15T01:04:00Z".to_owned(),
                 error: "stale batch retry".to_owned(),
+                unsure: false,
                 mark_failed: false,
             },
             OutboxOutcome::Reschedule {
                 id: "ob_race".to_owned(),
                 next_attempt_at: "2026-02-15T01:05:00Z".to_owned(),
                 error: "stale batch fail".to_owned(),
+                unsure: false,
                 mark_failed: true,
             },
             OutboxOutcome::Sent {

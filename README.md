@@ -1,55 +1,180 @@
-# Cenvy
+<p align="center">
+  <img src="./assets/cenvy.png" width="96" height="96" alt="Cenvy logo" />
+</p>
 
-> PayNow is a registered trademark of The Association of Banks in Singapore (ABS). Cenvy is an independent clean-room project, not affiliated with or endorsed by ABS or any bank.
+<h1 align="center">Cenvy</h1>
 
-A fast, clean-room **Rust** Telegram bot (`@CenvyBot`) for friends in Singapore who share recurring subscriptions (like Spotify Family, Netflix, or iCloud). Cenvy bills each member on schedule, delivers a private locked-amount **PayNow QR** inside the group, sends polite automated reminders until settled, and maintains an integer-cent running ledger with pay-ahead credit and arrears carry-over.
+<p align="center">Automatically split and track recurring bills with PayNow directly from Telegram!</p>
 
-## Workspace Sub-Projects
+<p align="center">
+  <a href="#install"><strong>Install</strong></a> ·
+  <a href="#use-it">Use it</a> ·
+  <a href="#commands">Commands</a> ·
+  <a href="#settings">Settings</a> ·
+  <a href="#your-data">Your data</a> ·
+  <a href="#license">License</a>
+</p>
 
-| # | Crate | Responsibility | Status |
-| :-: | :--- | :--- | :--- |
-| 1 | `crates/paynow-qr` | Zero-runtime-dependency, `#![forbid(unsafe_code)]` EMVCo/SGQR PayNow TLV + ISO/IEC 18004 QR (v1–v10 ECC-M) + 1-bit PNG renderer (~220 µs in release) | Complete (34/34 tests) |
-| 2 | `crates/ledger-core` | Zero-I/O SGT calendar math, integer-cent splitting, pay-ahead/arrears ledger, claim transitions, escalating reminders, AI receipt verifier | Complete (46/46 tests) |
-| 3 | `crates/storage` | SQLite / Cloudflare D1 repository, AES-256-GCM proxy encryption, idempotent outbox, bounded activity logs, PDPA `/export` & `/forget` | Complete (53/53 tests) |
-| 4 | `crates/telegram-bot` | Telegram Bot API 10.5 client, DM/group setup, private-in-group ephemeral replies & PayNow QRs, `copy_text`/share invite buttons, 1-tap nav, `/billnow`, 2-step settlement | Complete (117/117 tests) |
-| 5 | `crates/runtime` | Dual-target runtime (`--no-default-features` WASM/Workers core + portable native Axum/SQLite binary, local `poll` mode, `cenvy` CLI, `Dockerfile`, and `wrangler.toml` template awaiting the `workers-rs` WASM shim) | Complete (35/35 tests) |
+Cenvy is a Telegram bot for the friend who pays for everyone's Spotify Family, Netflix or iCloud. It bills each person on the day you pick, gives them a PayNow QR with their amount already filled in, and reminds them until they pay, so you don't have to.
 
-## Quick Start (Run `@CenvyBot` Locally)
+- **Bills itself.** Monthly, quarterly, half-yearly or yearly. Skip a bill, or send the next one sooner.
+- **QR with the amount locked in.** Each person gets their own PayNow QR to scan or save.
+- **Reminders that stop.** They go out after 3, 7 and 14 days, in the group and by DM, and only to people who still owe. Anyone can snooze theirs for two days.
+- **Keeps the tab.** Paid early? It counts towards the next bill. Missed one? It adds up.
+- **Works in a group or in DMs.** Share one link and friends can join.
 
-1. Generate your local encryption key and webhook secret:
-   ```bash
-   cargo run --release -p runtime --bin cenvy -- keygen
-   ```
-2. Copy `.env.example` to `.env` (gitignored) and paste your `TELEGRAM_BOT_TOKEN` + generated `PROXY_ENCRYPTION_KEY_B64`.
-3. Register the 12 Telegram bot commands:
-   ```bash
-   cargo run --release -p runtime --bin cenvy -- set-commands
-   ```
-4. Start local long-polling mode (no HTTPS domain or ngrok needed):
-   ```bash
-   cargo run --release -p runtime --bin cenvy -- poll
-   ```
-5. Or run the HTTP webhook server (`GET /health`, `POST /webhook`) + 15-minute scheduler:
-   ```bash
-   cargo run --release -p runtime --bin cenvy -- set-webhook https://your-domain.example/webhook
-   cargo run --release -p runtime --bin cenvy -- serve
-   ```
-6. Optional — generate 4 PayNow QR test PNGs for manual verification on DBS digibank, DBS PayLah!, OCBC Digital, and UOB TMRW:
-   ```bash
-   cargo run --release -p runtime --bin cenvy -- generate-test-qrs --mobile +6591234567
-   ```
+Cenvy never touches your money. Friends pay you straight through their bank app, and you confirm each payment once it shows up in yours.
 
-## Running Tests
+## Install
+
+You run your own copy of Cenvy, on your computer or a server. You need:
+
+- a bot token from [@BotFather](https://t.me/BotFather) (send it `/newbot`)
+- [Rust](https://rustup.rs) 1.89 or newer, or Docker. On Linux, Rust also needs a C compiler (`sudo apt install build-essential`)
+
+### 1. Get the app
+
+```bash
+cargo install --git https://github.com/wangwavy/cenvy --locked runtime
+```
+
+This installs the `cenvy` command.
+
+### 2. Set it up
+
+Make a new folder for Cenvy, open a terminal in it, and run:
+
+```bash
+cenvy setup
+```
+
+Paste the token from BotFather. Cenvy makes its keys and saves everything in a file called `.env`. Keep a copy of that file somewhere safe. Without it, Cenvy can't read the PayNow details it saved.
+
+### 3. Start it
+
+Run this in the same folder:
+
+```bash
+cenvy poll
+```
+
+Open your bot in Telegram and tap **Start**. Cenvy bills and reminds only while it is running. If it was off on a bill day, it catches up when you start it again. Closing the window or restarting the computer stops it. Docker, below, starts it again by itself.
+
+### With Docker
+
+```bash
+git clone https://github.com/wangwavy/cenvy
+cd cenvy
+docker build -t cenvy .
+docker run --rm -it -v cenvy-data:/var/lib/cenvy cenvy setup
+docker run -d --name cenvy --restart unless-stopped -v cenvy-data:/var/lib/cenvy cenvy poll
+```
+
+Your `.env` and your data stay in the `cenvy-data` volume.
+
+### With a webhook
+
+`cenvy poll` works on a server too and needs no domain. If you have an HTTPS address, Telegram can send messages to it instead:
+
+```bash
+cenvy set-webhook https://your-domain.example/webhook
+cenvy set-commands
+cenvy serve
+```
+
+`serve` listens on `127.0.0.1:8080`. Put a web server such as Caddy or nginx in front of it to handle HTTPS. `GET /health` tells you if it is up.
+
+## Use it
+
+1. Open your bot and tap **New Plan**.
+2. Answer a few questions: name, price, bill day, and the PayNow number or UEN to pay to.
+3. Share the invite. Friends join with one tap.
+4. On bill day everyone gets their share and a QR. They pay, tap **I Paid**, and can attach a screenshot.
+5. Check your bank app and tap **Confirm**.
+
+How often it bills, how the bill is split and when reminders go out are under **Manage**.
+
+If someone leaves or you archive the plan, whatever they still owe stays in `/status` until it is paid.
+
+### In a group
+
+Add the bot to the group and send `/newplan` there. If you have a plan already, open it, tap **Manage**, then **Group, Pause, Archive**, then **Use in a Group**.
+
+- Everyone in the group sees who is in the plan and what they owe. In DMs, friends see only their own balance.
+- Telegram doesn't let bots message people first. Friends who want bills in DMs too tap **Get DMs** once.
+- **Members** shows where each person gets their bills: in the group, by DM, both, or nowhere. You hear about it when a bill couldn't reach someone.
+- Cenvy doesn't have to be an admin. If it is one, it knows for sure who is in the group, and it can delete the PayNow number you type there.
+
+## Commands
+
+| Command | What it does |
+| :--- | :--- |
+| `/newplan` | Create a plan |
+| `/status` | See plans, balances and your QR |
+| `/addmember` | Add a friend to a plan (host) |
+| `/editplan` | Change, pause or archive a plan (host) |
+| `/credit 15.00` | Reply to a friend to log money they paid early (host) |
+| `/snooze` | Stop your reminders for 48 hours |
+| `/export` | Download the ledger as a CSV |
+| `/forget` | Erase your data (asks first) |
+| `/cancel` | Stop what you're setting up |
+| `/help` | Show this list |
+
+## Settings
+
+These go in `.env`. All of them are optional.
+
+| Setting | Default | What it does |
+| :--- | :--- | :--- |
+| `BILLING_HOUR_SGT` | `9` | Hour of the day, Singapore time, when bills and reminders start going out |
+| `CENVY_DB_PATH` | `cenvy.db` | Where the database is kept. Starts in the folder you run Cenvy in |
+| `CENVY_BIND_ADDR` | `127.0.0.1:8080` | Address that `cenvy serve` listens on. The Docker image uses `0.0.0.0:8080` |
+| `CRON_BATCH_LIMIT` | `20` | Most messages sent in one round, up to 25 |
+| `BOT_USERNAME` | asked from Telegram | Your bot's username, used only if Telegram can't be reached at the start |
+| `TELEGRAM_API_URL` | `https://api.telegram.org` | Only for people who run their own Bot API server |
+
+Put a value in quotes if it has a `#` after a space. If you pass settings with Docker's `--env-file`, leave out quotes and comments.
+
+Cenvy checks for bills and reminders every 15 minutes. Change that with `--cron-secs`, for example `cenvy poll --cron-secs 300`.
+
+To check that your bank app reads the QR codes, run `cenvy generate-test-qrs --mobile +6591234567` with your own number and scan the pictures it makes.
+
+## Your data
+
+- Everything is in one database file on your machine. Nothing is sent anywhere except Telegram.
+- PayNow numbers are encrypted in it, and messages only ever show part of the number. The QR itself has to contain the full number, so your bank app can read it.
+- For a plan in a group, it also saves which people who use Cenvy are in that group.
+- `/forget` erases someone's name, username and PayNow details, and turns off their DMs, after asking first. The amounts stay, listed under "Former Member", so the other balances still add up.
+- Keep the database file to yourself. On Linux and macOS, Cenvy creates it so that only your user can open it.
+- To back up, stop Cenvy, then copy `.env` and every file whose name starts with `cenvy.db`.
+
+## Build from source
+
+```bash
+git clone https://github.com/wangwavy/cenvy
+cd cenvy
+cargo run --release -p runtime --bin cenvy -- setup
+cargo run --release -p runtime --bin cenvy -- poll
+```
+
+Before sending a change, run:
 
 ```bash
 cargo test --workspace
-cargo test --workspace --release
-cargo test -p telegram-bot --no-default-features
-cargo test -p runtime --no-default-features
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-## Architecture & Specs
+## License
 
-See [`docs/superpowers/specs/2027-01-01-master-research-and-architecture.md`](docs/superpowers/specs/2027-01-01-master-research-and-architecture.md) and the per-sub-project specs & plans under `docs/superpowers/`.
+Cenvy is source available under the [Functional Source License](./LICENSE.md) (FSL-1.1-MIT).
+
+- **You can** read it, run it, change it, host your own copy, and use it at work.
+- **You can't** offer it, or a changed version of it, to others as a commercial product or service that competes with Cenvy.
+- **Two years after a version is released**, that version becomes available under the MIT license too.
+
+This is only a summary. What counts is the text in [LICENSE.md](./LICENSE.md).
+
+## Trademarks
+
+PayNow is a registered trademark of The Association of Banks in Singapore (ABS). Cenvy is an independent project and is not affiliated with or endorsed by ABS, any bank, Spotify, Netflix or Apple.
