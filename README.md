@@ -84,6 +84,28 @@ cenvy serve
 
 `serve` listens on `127.0.0.1:8080`. Put a web server such as Caddy or nginx in front of it to handle HTTPS. `GET /health` tells you if it is up.
 
+### On Cloudflare Workers (free tier)
+
+Cenvy can run 24/7 on Cloudflare Workers with a SQLite Durable Object (`crates/cf-worker`), so you do not need to leave a computer running. You need a free Cloudflare account, Node.js, Rust 1.91+ with `wasm32-unknown-unknown`, and `worker-build` (`cargo install worker-build --locked`).
+
+```bash
+cd crates/cf-worker
+npx wrangler login
+npx wrangler deploy
+npx wrangler secret put TELEGRAM_BOT_TOKEN
+npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
+npx wrangler secret put PROXY_ENCRYPTION_KEY_B64
+```
+
+Then point Telegram at your Worker URL (and register commands):
+
+```bash
+cenvy set-webhook https://cenvy.<your-subdomain>.workers.dev/webhook
+cenvy set-commands
+```
+
+To move an existing local `cenvy.db` onto Cloudflare, export a snapshot with `python crates/cf-worker/scripts/export_db.py cenvy.db snap.json`, temporarily set `ADMIN_MIGRATE_SECRET`, POST `snap.json` to `/admin/import` with the `x-cenvy-admin-token` header, and delete `ADMIN_MIGRATE_SECRET` right after.
+
 ## Use it
 
 1. Open your bot and tap **New Plan**.

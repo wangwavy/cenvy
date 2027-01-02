@@ -1,9 +1,11 @@
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
+#[cfg(feature = "reqwest-client")]
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use storage::{MaybeSend, MaybeSync};
 
 /// Error returned by Telegram Bot API operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -604,73 +606,56 @@ pub struct AnswerCallbackQueryRequest {
 }
 
 /// What the bot asks of Telegram, so that tests can answer instead.
-pub trait TelegramApi: Send + Sync {
+pub trait TelegramApi: MaybeSend + MaybeSync {
     /// Sends a text message.
     fn send_message(
         &self,
         req: SendMessageRequest,
-    ) -> impl Future<Output = Result<TelegramMessage, TelegramApiError>> + Send;
+    ) -> impl Future<Output = Result<TelegramMessage, TelegramApiError>> + MaybeSend;
 
     /// Sends a PNG photo (optionally as an ephemeral private message).
     fn send_photo(
         &self,
         req: SendPhotoRequest,
-    ) -> impl Future<Output = Result<TelegramMessage, TelegramApiError>> + Send;
+    ) -> impl Future<Output = Result<TelegramMessage, TelegramApiError>> + MaybeSend;
 
     /// Sends a photo referencing an existing Telegram `file_id`.
     fn send_photo_file_id(
         &self,
         req: SendPhotoFileIdRequest,
-    ) -> impl Future<Output = Result<TelegramMessage, TelegramApiError>> + Send;
+    ) -> impl Future<Output = Result<TelegramMessage, TelegramApiError>> + MaybeSend;
 
     /// Sends an arbitrary document file (e.g., CSV ledger export).
     fn send_document(
         &self,
         req: SendDocumentRequest,
-    ) -> impl Future<Output = Result<TelegramMessage, TelegramApiError>> + Send;
+    ) -> impl Future<Output = Result<TelegramMessage, TelegramApiError>> + MaybeSend;
 
     /// Edits the text and optional inline keyboard of an existing message.
     fn edit_message_text(
         &self,
         req: EditMessageTextRequest,
-    ) -> impl Future<Output = Result<TelegramMessage, TelegramApiError>> + Send;
+    ) -> impl Future<Output = Result<TelegramMessage, TelegramApiError>> + MaybeSend;
 
     /// Acknowledges an inline button callback query.
     fn answer_callback_query(
         &self,
         req: AnswerCallbackQueryRequest,
-    ) -> impl Future<Output = Result<(), TelegramApiError>> + Send;
+    ) -> impl Future<Output = Result<(), TelegramApiError>> + MaybeSend;
 
     /// Deletes a message in a chat (best-effort privacy hygiene for entered proxies).
     fn delete_message(
         &self,
         chat_id: &str,
         message_id: i64,
-    ) -> impl Future<Output = Result<(), TelegramApiError>> + Send;
+    ) -> impl Future<Output = Result<(), TelegramApiError>> + MaybeSend;
 
     /// Calls an arbitrary Telegram Bot API JSON method with a raw JSON payload.
     fn raw_call(
         &self,
         method: &str,
         payload: &serde_json::Value,
-    ) -> impl Future<Output = Result<serde_json::Value, TelegramApiError>> + Send;
-}
-
-/// `reqwest`-backed Telegram Bot API 10.5 HTTP client.
-#[derive(Clone)]
-pub struct ReqwestTelegramClient {
-    client: reqwest::Client,
-    bot_token: String,
-    base_url: String,
-}
-
-impl fmt::Debug for ReqwestTelegramClient {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ReqwestTelegramClient")
-            .field("base_url", &self.base_url)
-            .field("bot_token", &"[REDACTED]")
-            .finish()
-    }
+    ) -> impl Future<Output = Result<serde_json::Value, TelegramApiError>> + MaybeSend;
 }
 
 #[derive(Debug, Deserialize)]
@@ -688,9 +673,74 @@ struct TelegramResponseParameters {
     migrate_to_chat_id: Option<i64>,
 }
 
+fn redact_token(text: String, bot_token: &str) -> String {
+    if bot_token.is_empty() || !text.contains(bot_token) {
+        text
+    } else {
+        text.replace(bot_token, "[REDACTED]")
+    }
+}
+
+/// Parses a Telegram Bot API HTTP response body into `T`, redacting `bot_token` from errors.
+pub fn parse_telegram_response<T: serde::de::DeserializeOwned>(
+    http_status: u16,
+    bytes: &[u8],
+    bot_token: &str,
+) -> Result<T, TelegramApiError> {
+    let response_ok = (200..300).contains(&http_status);
+    let env: TelegramEnvelope<T> = serde_json::from_slice(bytes).map_err(|e| TelegramApiError {
+        // It went through, but the answer is unreadable.
+        status_code: if response_ok { 408 } else { http_status },
+        description: redact_token(format!("invalid Telegram JSON response: {e}"), bot_token),
+        retry_after_sec: None,
+        migrate_to_chat_id: None,
+    })?;
+
+    if env.ok {
+        env.result.ok_or_else(|| TelegramApiError {
+            status_code: 408,
+            description: "Telegram response ok=true without result".to_string(),
+            retry_after_sec: None,
+            migrate_to_chat_id: None,
+        })
+    } else {
+        let description = env
+            .description
+            .map(|d| redact_token(d, bot_token))
+            .unwrap_or_else(|| format!("Telegram API error (HTTP {http_status})"));
+        Err(TelegramApiError {
+            status_code: env.error_code.unwrap_or(http_status),
+            description,
+            retry_after_sec: env.parameters.as_ref().and_then(|p| p.retry_after),
+            migrate_to_chat_id: env.parameters.and_then(|p| p.migrate_to_chat_id),
+        })
+    }
+}
+
+/// `reqwest`-backed Telegram Bot API 10.5 HTTP client.
+#[cfg(feature = "reqwest-client")]
+#[derive(Clone)]
+pub struct ReqwestTelegramClient {
+    client: reqwest::Client,
+    bot_token: String,
+    base_url: String,
+}
+
+#[cfg(feature = "reqwest-client")]
+impl fmt::Debug for ReqwestTelegramClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReqwestTelegramClient")
+            .field("base_url", &self.base_url)
+            .field("bot_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// How long to wait when asking Telegram about a person.
+#[cfg(feature = "reqwest-client")]
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
+#[cfg(feature = "reqwest-client")]
 impl ReqwestTelegramClient {
     /// Creates a client pointing at `https://api.telegram.org`.
     pub fn new(bot_token: impl Into<String>) -> Self {
@@ -720,11 +770,7 @@ impl ReqwestTelegramClient {
     }
 
     fn redact(&self, text: &str) -> String {
-        if self.bot_token.is_empty() {
-            text.to_string()
-        } else {
-            text.replace(&self.bot_token, "[REDACTED]")
-        }
+        redact_token(text.to_owned(), &self.bot_token)
     }
 
     fn map_reqwest_err(&self, err: reqwest::Error) -> TelegramApiError {
@@ -746,39 +792,11 @@ impl ReqwestTelegramClient {
         response: reqwest::Response,
     ) -> Result<T, TelegramApiError> {
         let http_status = response.status().as_u16();
-        let response_ok = response.status().is_success();
         let bytes = response
             .bytes()
             .await
             .map_err(|e| self.map_reqwest_err(e))?;
-
-        let env: TelegramEnvelope<T> =
-            serde_json::from_slice(&bytes).map_err(|e| TelegramApiError {
-                // It went through, but the answer is unreadable.
-                status_code: if response_ok { 408 } else { http_status },
-                description: format!("invalid Telegram JSON response: {e}"),
-                retry_after_sec: None,
-                migrate_to_chat_id: None,
-            })?;
-
-        if env.ok {
-            env.result.ok_or_else(|| TelegramApiError {
-                status_code: 408,
-                description: "Telegram response ok=true without result".to_string(),
-                retry_after_sec: None,
-                migrate_to_chat_id: None,
-            })
-        } else {
-            Err(TelegramApiError {
-                status_code: env.error_code.unwrap_or(http_status),
-                description: env
-                    .description
-                    .map(|d| self.redact(&d))
-                    .unwrap_or_else(|| format!("Telegram API error (HTTP {http_status})")),
-                retry_after_sec: env.parameters.as_ref().and_then(|p| p.retry_after),
-                migrate_to_chat_id: env.parameters.and_then(|p| p.migrate_to_chat_id),
-            })
-        }
+        parse_telegram_response(http_status, &bytes, &self.bot_token)
     }
 
     async fn post_json<B: Serialize, T: serde::de::DeserializeOwned>(
@@ -804,6 +822,7 @@ impl ReqwestTelegramClient {
     }
 }
 
+#[cfg(feature = "reqwest-client")]
 fn raw_call_timeout(method: &str, payload: &serde_json::Value) -> Option<Duration> {
     match method {
         "getUpdates" => payload
@@ -816,6 +835,7 @@ fn raw_call_timeout(method: &str, payload: &serde_json::Value) -> Option<Duratio
     }
 }
 
+#[cfg(feature = "reqwest-client")]
 impl TelegramApi for ReqwestTelegramClient {
     async fn send_message(
         &self,
@@ -966,6 +986,58 @@ impl TelegramApi for ReqwestTelegramClient {
 }
 
 #[cfg(test)]
+mod parse_response_tests {
+    use super::*;
+
+    #[test]
+    fn redacts_bot_token_in_api_and_json_parse_errors() {
+        let secret = "123456:SUPER-SECRET";
+        let api_err = parse_telegram_response::<bool>(
+            400,
+            br#"{"ok":false,"error_code":400,"description":"bad https://api.telegram.org/bot123456:SUPER-SECRET/x"}"#,
+            secret,
+        )
+        .expect_err("api error");
+        assert_eq!(api_err.status_code, 400);
+        assert!(!api_err.description.contains(secret));
+        assert!(api_err.description.contains("[REDACTED]"));
+
+        // serde_json embeds the offending string value when a type mismatches.
+        let json_err = parse_telegram_response::<bool>(
+            200,
+            br#"{"ok":true,"result":"leaked-123456:SUPER-SECRET-value"}"#,
+            secret,
+        )
+        .expect_err("json parse error");
+        assert_eq!(json_err.status_code, 408);
+        assert!(!json_err.description.contains(secret));
+        assert!(json_err.description.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn handles_missing_result_parameters_empty_token_and_non_2xx_invalid_json() {
+        let missing = parse_telegram_response::<bool>(200, br#"{"ok":true}"#, "")
+            .expect_err("missing result");
+        assert_eq!(missing.status_code, 408);
+
+        let limited = parse_telegram_response::<bool>(
+            429,
+            br#"{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":12,"migrate_to_chat_id":-10099}}"#,
+            "",
+        )
+        .expect_err("rate limit");
+        assert_eq!(limited.status_code, 429);
+        assert_eq!(limited.retry_after_sec, Some(12));
+        assert_eq!(limited.migrate_to_chat_id, Some(-10099));
+
+        let bad_gw = parse_telegram_response::<bool>(502, b"<html>bad gateway</html>", "tok")
+            .expect_err("502");
+        assert_eq!(bad_gw.status_code, 502);
+        assert!(bad_gw.is_delivery_unknown());
+    }
+}
+
+#[cfg(all(test, feature = "reqwest-client"))]
 mod tests {
     use super::*;
 

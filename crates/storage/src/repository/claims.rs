@@ -142,7 +142,8 @@ impl<E: SqlExecutor> CenvyRepository<E> {
             return Ok(0);
         }
         let mut total = 0usize;
-        for chunk in plan_ids.chunks(900) {
+        // Stay under Cloudflare Durable Object SQLite's 100-parameter limit per statement.
+        for chunk in plan_ids.chunks(90) {
             let placeholders = vec!["?"; chunk.len()].join(", ");
             let sql = format!(
                 "SELECT COUNT(*) FROM payment_claims

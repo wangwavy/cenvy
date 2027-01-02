@@ -109,33 +109,57 @@ impl SqlStatement {
     }
 }
 
+/// Requires `Send` on native multi-threaded targets, and is unconstrained on single-threaded WASM.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MaybeSend: Send {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Send + ?Sized> MaybeSend for T {}
+
+/// Requires `Send` on native multi-threaded targets, and is unconstrained on single-threaded WASM.
+#[cfg(target_arch = "wasm32")]
+pub trait MaybeSend {}
+#[cfg(target_arch = "wasm32")]
+impl<T: ?Sized> MaybeSend for T {}
+
+/// Requires `Sync` on native multi-threaded targets, and is unconstrained on single-threaded WASM.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MaybeSync: Sync {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Sync + ?Sized> MaybeSync for T {}
+
+/// Requires `Sync` on native multi-threaded targets, and is unconstrained on single-threaded WASM.
+#[cfg(target_arch = "wasm32")]
+pub trait MaybeSync {}
+#[cfg(target_arch = "wasm32")]
+impl<T: ?Sized> MaybeSync for T {}
+
 /// Runs SQL statements. Everything that needs the database goes through this.
-pub trait SqlExecutor: Send + Sync {
+pub trait SqlExecutor: MaybeSend + MaybeSync {
     /// Executes a query and returns all matching rows.
     fn query_all(
         &self,
         sql: &str,
         params: &[SqlValue],
-    ) -> impl Future<Output = Result<Vec<SqlRow>, StorageError>> + Send;
+    ) -> impl Future<Output = Result<Vec<SqlRow>, StorageError>> + MaybeSend;
 
     /// Executes a query and returns the first row, if any.
     fn query_one(
         &self,
         sql: &str,
         params: &[SqlValue],
-    ) -> impl Future<Output = Result<Option<SqlRow>, StorageError>> + Send;
+    ) -> impl Future<Output = Result<Option<SqlRow>, StorageError>> + MaybeSend;
 
     /// Executes a mutating statement and returns the affected row count.
     fn execute(
         &self,
         sql: &str,
         params: &[SqlValue],
-    ) -> impl Future<Output = Result<u64, StorageError>> + Send;
+    ) -> impl Future<Output = Result<u64, StorageError>> + MaybeSend;
 
     /// Executes all statements atomically inside a single transaction and returns
     /// the per-statement affected row counts.
     fn batch(
         &self,
         statements: &[SqlStatement],
-    ) -> impl Future<Output = Result<Vec<u64>, StorageError>> + Send;
+    ) -> impl Future<Output = Result<Vec<u64>, StorageError>> + MaybeSend;
 }

@@ -1,0 +1,21 @@
+name = "cenvy"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-01-01"
+
+[build]
+command = "worker-build --release"
+
+[vars]
+BILLING_HOUR_SGT = "9"
+CRON_BATCH_LIMIT = "12"
+
+[triggers]
+crons = ["*/15 * * * *"]
+
+[[durable_objects.bindings]]
+name = "CENVY_STORE"
+class_name = "CenvyStore"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["CenvyStore"]

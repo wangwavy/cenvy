@@ -1,5 +1,12 @@
 [workspace]
-members = ["crates/*"]
+members = [
+    "crates/ledger-core",
+    "crates/paynow-qr",
+    "crates/storage",
+    "crates/telegram-bot",
+    "crates/runtime",
+]
+exclude = ["crates/cf-worker"]
 resolver = "3"
 
 [workspace.package]

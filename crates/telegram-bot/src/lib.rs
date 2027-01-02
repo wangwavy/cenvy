@@ -51,6 +51,7 @@ pub use qr::build_paynow_reference;
 pub use router::handle_telegram_update;
 pub use scheduler::{ScheduledTickOptions, TickStats, run_scheduled_tick};
 pub use setup_flow::{SETUP_SESSION_TTL_SECS, handle_setup_text_reply, setup_session_key};
+#[cfg(feature = "reqwest-client")]
 pub use telegram_api::ReqwestTelegramClient;
 pub use telegram_api::{
     AnswerCallbackQueryRequest, ChatMember, ChatMemberUpdated, CopyTextButton,
@@ -59,5 +60,6 @@ pub use telegram_api::{
     ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyMarkup, SendDocumentRequest, SendMessageRequest,
     SendPhotoFileIdRequest, SendPhotoRequest, SharedUser, TelegramApi, TelegramApiError,
     TelegramCallbackQuery, TelegramChat, TelegramMessage, TelegramMessageEntity, TelegramPhotoSize,
-    TelegramUpdate, TelegramUser, UsersShared, percent_encode_url_component, telegram_share_url,
+    TelegramUpdate, TelegramUser, UsersShared, parse_telegram_response,
+    percent_encode_url_component, telegram_share_url,
 };

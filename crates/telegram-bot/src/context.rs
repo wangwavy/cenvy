@@ -3,7 +3,7 @@ use std::fmt;
 
 use ledger_core::{CivilDate, LedgerError, format_utc_rfc3339, sgt_date_and_hour_from_unix_secs};
 use paynow_qr::PayNowError;
-use storage::{ActivityLogInput, CenvyRepository, SqlExecutor, StorageError};
+use storage::{ActivityLogInput, CenvyRepository, MaybeSend, MaybeSync, SqlExecutor, StorageError};
 
 use crate::telegram_api::{
     SendDocumentRequest, SendMessageRequest, SendPhotoRequest, TelegramApi, TelegramApiError,
@@ -15,7 +15,7 @@ const MIN_UNIX_SECS: i64 = 0;
 const MAX_SGT_UNIX_SECS: i64 = 253_402_271_999;
 
 /// Makes the IDs of new plans, payments and bills.
-pub trait IdGenerator: Send + Sync {
+pub trait IdGenerator: MaybeSend + MaybeSync {
     /// Generates a new identifier prefixed with `prefix` (e.g., `"pln"`, `"led"`, `"clm"`).
     fn next_id(&self, prefix: &str) -> String;
 }

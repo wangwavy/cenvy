@@ -5,11 +5,12 @@ mod error;
 mod executor;
 mod migrations;
 mod repository;
+#[cfg(feature = "sqlite")]
 mod sqlite;
 
 pub use crypto::ProxyCipher;
 pub use error::StorageError;
-pub use executor::{SqlExecutor, SqlRow, SqlStatement, SqlValue};
+pub use executor::{MaybeSend, MaybeSync, SqlExecutor, SqlRow, SqlStatement, SqlValue};
 pub use migrations::{INITIAL_MIGRATION_SQL, run_migrations};
 pub use repository::{
     ActivityLogInput, ActivityLogRecord, BillingCycleRecord, CenvyRepository, ChatLedgerExport,
@@ -18,4 +19,5 @@ pub use repository::{
     QueuedMessage, RecordCycleInput, RecordCycleOutcome, ReminderLogEntry, SetupSessionRecord,
     UserRecord,
 };
+#[cfg(feature = "sqlite")]
 pub use sqlite::SqliteExecutor;

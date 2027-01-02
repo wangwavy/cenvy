@@ -1,4 +1,5 @@
 use ledger_core::{Cadence, CivilDate, PlanStatus, ReminderTone};
+#[cfg(feature = "reqwest-client")]
 use telegram_bot::ReqwestTelegramClient;
 use telegram_bot::{
     CallbackAction, CopyTextButton, EditMessageTextRequest, EphemeralMessageParameters, ForceReply,
@@ -466,6 +467,7 @@ fn billing_card_and_status_text_escape_html_and_render_masked_proxy() {
     assert!(!member_status.contains("⚠"));
 }
 
+#[cfg(feature = "reqwest-client")]
 #[test]
 fn reqwest_client_debug_redacts_bot_token() {
     let secret = "123456:ABC-DEF-SECRET-TOKEN";
