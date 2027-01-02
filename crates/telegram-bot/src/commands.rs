@@ -290,25 +290,66 @@ async fn handle_start<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         return Ok(());
     }
 
-    // Someone who is in a plan already came for that plan, perhaps because a friend added them.
-    if !ctx.repo.list_plans_for_user(&user_id_str).await?.is_empty() {
-        if !had_dms {
-            let text = "🔔 Your bills and reminders come here from now on. /help shows what else I can do.";
-            send_html(ctx, &chat_id_str, text, None, None).await?;
-        }
-        return handle_status(ctx, msg).await;
-    }
-
-    let mut kb = start_navigation_keyboard(true);
+    let plans = ctx.repo.list_plans_for_user(&user_id_str).await?;
     let add_to_group = InlineKeyboardButton::url(
-        "👥 Add to a Group",
+        "👥 Add to Group",
         format!("https://t.me/{}?startgroup=new", ctx.bot_username),
     );
-    kb.inline_keyboard.insert(1, vec![add_to_group]);
+    let nav = |label: &str, target: &str| {
+        callback_button(
+            label,
+            &CallbackAction::Nav {
+                target: target.to_string(),
+            },
+        )
+    };
+
+    if !plans.is_empty() {
+        let hosted_ids: Vec<&str> = plans
+            .iter()
+            .filter(|rec| rec.plan.host_user_id == user_id_str)
+            .map(|rec| rec.plan.id.as_str())
+            .collect();
+        let pending_count = ctx.repo.count_pending_claims_for_plans(&hosted_ids).await?;
+        let summary = counted(plans.len(), "plan");
+        let pending_note = if pending_count > 0 {
+            format!(" ({} to confirm)", counted(pending_count, "payment"))
+        } else {
+            String::new()
+        };
+        let dm_note = if !had_dms {
+            "\n🔔 Your bills and reminders come here from now on."
+        } else {
+            ""
+        };
+        let row0: Vec<_> = [nav("📊 My Plans", "status"), nav("➕ New Plan", "new")]
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut row1 = vec![add_to_group];
+        row1.extend(nav("❓ Help", "help"));
+        let kb = InlineKeyboardMarkup::new(vec![row0, row1]);
+        let text =
+            format!("👋 <b>Welcome back to Cenvy</b>\nYou have {summary}{pending_note}.{dm_note}");
+        send_html(
+            ctx,
+            &chat_id_str,
+            &text,
+            None,
+            Some(ReplyMarkup::InlineKeyboard(kb)),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let mut row0: Vec<_> = nav("➕ New Plan", "new").into_iter().collect();
+    row0.push(add_to_group);
+    let row1: Vec<_> = nav("❓ Help", "help").into_iter().collect();
+    let kb = InlineKeyboardMarkup::new(vec![row0, row1]);
     send_html(
         ctx,
         &chat_id_str,
-        "👋 <b>Cenvy</b>\nSplit shared bills with friends, paid by PayNow.\n\n<b>New Plan</b> starts one here, and you invite people with a link. <b>Add to a Group</b> starts one where your friends already are.\n\n<i>DM reminders: ON. We store your Telegram ID, name, balances &amp; encrypted PayNow. Use /forget to erase.</i>",
+        "👋 <b>Cenvy</b>\nSplit shared bills with friends, paid by PayNow.\n\n<b>New Plan</b> starts one here, and you invite people with a link. <b>Add to Group</b> starts one where your friends already are.\n\n<i>DM reminders: ON. We store your Telegram ID, name, balances &amp; encrypted PayNow. Use /forget to erase.</i>",
         None,
         Some(ReplyMarkup::InlineKeyboard(kb)),
     )

@@ -328,11 +328,10 @@ async fn forget_asks_first_and_then_tells_the_host() {
 #[tokio::test]
 async fn a_double_tap_on_a_setting_does_not_undo_it() {
     let w = World::new(PlanSpec::default()).await;
-    w.tap(NOW, HOST, "ed:pln-1:menu").await;
+    w.tap(NOW, HOST, "ed:pln-1:sec_split").await;
     let share = w.button("I Pay a Share: No");
     w.tap(NOW, HOST, &share).await;
     w.tap(NOW, HOST, &share).await;
-    w.tap(NOW, HOST, "ed:pln-1:more").await;
     let cents = w.button("Round Up");
     w.tap(NOW, HOST, &cents).await;
     w.tap(NOW, HOST, &cents).await;

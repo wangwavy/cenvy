@@ -1,5 +1,7 @@
 //! The screens and buttons for changing a plan.
 
+use std::fmt::Write as _;
+
 use ledger_core::{
     Cadence, CivilDate, PlanMember, PlanStatus, RoundingMode, preview_member_share_cents,
 };
@@ -67,12 +69,50 @@ pub(crate) fn keyboard_of<const N: usize>(
     InlineKeyboardMarkup::new(rows.collect())
 }
 
-/// The buttons of the Manage screen. Each shows the value it changes, and a yes-or-no one names the
-/// value it sets, so that a double tap does not flip it back.
+/// The buttons of the Manage screen: frequent schedule action at top, followed by 3 grouped hubs
+/// and Activity, with Back isolated on its own row.
 pub fn build_single_plan_edit_keyboard(
     record: &PlanRecord,
     today_sgt: CivilDate,
 ) -> InlineKeyboardMarkup {
+    let plan = &record.plan;
+    let button = |label: &str, field: &str| edit_button(&plan.id, label, field);
+    let is_active = plan.status == PlanStatus::Active;
+    let can_be_sooner = earliest_next_bill_date(record, today_sgt, plan.anchor_day, plan.cadence)
+        .is_ok_and(|earliest| is_active && plan.next_bill_date > earliest);
+    let (sooner_label, sooner_action) = if record.is_skipping() {
+        ("⏮ Undo Skip", format!("unskip_{}", plan.next_bill_date))
+    } else {
+        ("⏮ Bill Sooner", format!("sooner_{}", plan.next_bill_date))
+    };
+    let sooner = edit_button(&plan.id, sooner_label, sooner_action);
+    let top_row = if is_active {
+        vec![
+            button("⏭ Skip Bill", "skip"),
+            sooner.filter(|_| can_be_sooner),
+        ]
+    } else {
+        vec![button("▶️ Resume Plan", "resume")]
+    };
+    let activity = callback_button(
+        "📜 Activity",
+        &CallbackAction::History {
+            plan_id: plan.id.clone(),
+        },
+    );
+    keyboard_of([
+        top_row,
+        vec![
+            button("💰 Cost & Split", "sec_split"),
+            button("📅 Schedule", "sec_sched"),
+        ],
+        vec![button("⚙️ Plan & Group", "sec_plan"), activity],
+        vec![back_to_plan_button(&plan.id)],
+    ])
+}
+
+/// Submenu: `Manage › Cost & Split` (Name, Price, Split Seats, Host Share, Odd Cents).
+pub(crate) fn render_cost_split_menu(record: &PlanRecord) -> (String, InlineKeyboardMarkup) {
     let plan = &record.plan;
     let button = |label: &str, field: &str| edit_button(&plan.id, label, field);
     let split = match plan.split_seats {
@@ -85,48 +125,6 @@ pub fn build_single_plan_edit_keyboard(
     } else {
         ("👤 I Pay a Share: No", "seat_yes")
     };
-    let is_active = plan.status == PlanStatus::Active;
-    let can_be_sooner = earliest_next_bill_date(record, today_sgt, plan.anchor_day, plan.cadence)
-        .is_ok_and(|earliest| is_active && plan.next_bill_date > earliest);
-    let (sooner_label, sooner_action) = if record.is_skipping() {
-        ("⏮ Undo Skip", format!("unskip_{}", plan.next_bill_date))
-    } else {
-        ("⏮ Bill Sooner", format!("sooner_{}", plan.next_bill_date))
-    };
-    let sooner = edit_button(&plan.id, sooner_label, sooner_action);
-    keyboard_of([
-        vec![
-            button("✏️ Name", "name"),
-            button(&format!("💰 {}", format_sgd_u64(plan.total_cents)), "price"),
-        ],
-        vec![
-            button(&format!("📅 Day {}", plan.anchor_day), "day"),
-            button(&format!("🔁 {}", cadence_label(plan.cadence)), "cad"),
-        ],
-        vec![button(&split, "seats")],
-        vec![button(my_share, flip_share)],
-        vec![button("🔔 Reminders", "rem"), button("💳 PayNow", "paynow")],
-        vec![
-            button("⏭ Skip Bill", "skip").filter(|_| is_active),
-            sooner.filter(|_| can_be_sooner),
-        ],
-        vec![if is_active {
-            button("⚙️ Group, Pause, Archive", "more")
-        } else {
-            button("▶️ Resume Plan", "resume")
-        }],
-        vec![button("⚙️ Group, Archive", "more").filter(|_| !is_active)],
-        vec![back_to_plan_button(&plan.id)],
-    ])
-}
-
-/// The second Manage screen, with what is rarely needed.
-pub(crate) fn render_more_settings(
-    record: &PlanRecord,
-    bot_username: &str,
-) -> (String, InlineKeyboardMarkup) {
-    let plan = &record.plan;
-    let button = |label: &str, field: &str| edit_button(&plan.id, label, field);
     let (odd_cents, flip_cents, meaning) = match plan.rounding_mode {
         RoundingMode::HostSafeCeil => (
             "⚖️ Odd Cents: Round Up",
@@ -140,8 +138,71 @@ pub(crate) fn render_more_settings(
         ),
     };
     let text = format!(
-        "<b>Manage Plan</b> — <b>{}</b>\n\nIf the price doesn't split evenly, {meaning}.\n<b>Pause</b> stops bills for a while. <b>Archive</b> ends the plan.",
+        "<b>Manage › Cost & Split</b> — <b>{}</b>\n\nIf the price doesn't split evenly, {meaning}.",
         escape_html(&plan.name)
+    );
+    let keyboard = keyboard_of([
+        vec![
+            button("✏️ Name", "name"),
+            button(&format!("💰 {}", format_sgd_u64(plan.total_cents)), "price"),
+        ],
+        vec![button(&split, "seats")],
+        vec![button(my_share, flip_share)],
+        vec![button(odd_cents, flip_cents)],
+        vec![button("⬅️ Back", "menu")],
+    ]);
+    (text, keyboard)
+}
+
+/// Submenu: `Manage › Schedule` (Billing Day, Cadence, Reminders).
+pub(crate) fn render_schedule_menu(record: &PlanRecord) -> (String, InlineKeyboardMarkup) {
+    let plan = &record.plan;
+    let button = |label: &str, field: &str| edit_button(&plan.id, label, field);
+    let rem_label = if plan.reminder_days.is_empty() {
+        "🔔 Reminders: Off".to_owned()
+    } else {
+        let mut candidate = String::from("🔔 Reminders: ");
+        for (i, day) in plan.reminder_days.iter().enumerate() {
+            if i > 0 {
+                candidate.push_str(", ");
+            }
+            let _ = write!(candidate, "{day}");
+        }
+        candidate.push('d');
+        if crate::keyboard::label_width(&candidate) <= crate::keyboard::FULL_ROW_WIDTH {
+            candidate
+        } else {
+            "🔔 Reminders".to_owned()
+        }
+    };
+    let text = format!(
+        "<b>Manage › Schedule</b> — <b>{}</b>\n{}\nReminders: {}",
+        escape_html(&plan.name),
+        next_bill_line(plan.status, plan.next_bill_date),
+        format_reminder_days_summary(&plan.reminder_days),
+    );
+    let keyboard = keyboard_of([
+        vec![
+            button(&format!("📅 Day {}", plan.anchor_day), "day"),
+            button(&format!("🔁 {}", cadence_label(plan.cadence)), "cad"),
+        ],
+        vec![button(&rem_label, "rem")],
+        vec![button("⬅️ Back", "menu")],
+    ]);
+    (text, keyboard)
+}
+
+/// Submenu: `Manage › Plan & Group` (PayNow, Move/Group/DMs, Pause/Resume, Archive).
+pub(crate) fn render_plan_group_menu(
+    record: &PlanRecord,
+    bot_username: &str,
+) -> (String, InlineKeyboardMarkup) {
+    let plan = &record.plan;
+    let button = |label: &str, field: &str| edit_button(&plan.id, label, field);
+    let text = format!(
+        "<b>Manage › Plan & Group</b> — <b>{}</b>\nPayNow: <code>{}</code>\n\n<b>Pause</b> stops bills for a while. <b>Archive</b> ends the plan.",
+        escape_html(&plan.name),
+        escape_html(&record.paynow_proxy_mask),
     );
     let in_group = plan.chat_id.starts_with('-');
     let move_label = if in_group {
@@ -155,18 +216,18 @@ pub(crate) fn render_more_settings(
         button("⏸ Pause Plan", "pause")
     };
     let keyboard = keyboard_of([
+        vec![button("💳 Change PayNow", "paynow")],
         vec![
             Some(move_button(bot_username, &plan.id, move_label)),
             button("💬 DMs Only", "dms").filter(|_| in_group),
         ],
-        vec![button(odd_cents, flip_cents)],
-        vec![pause, button("🗄 Archive Plan", "arch")],
+        vec![pause, button("🗄 Archive", "arch")],
         vec![button("⬅️ Back", "menu")],
     ]);
     (text, keyboard)
 }
 
-/// Builds the `/editplan` inline keyboard: full 12-control menu when 1 plan is in scope, or a
+/// Builds the `/editplan` inline keyboard: compact 4-row Manage hub when 1 plan is in scope, or a
 /// picker with one button per plan when multiple plans are in scope.
 pub fn build_edit_plan_keyboard(
     plans: &[PlanRecord],
@@ -198,7 +259,7 @@ pub(crate) fn edit_cadence_keyboard(plan_id: &str) -> InlineKeyboardMarkup {
             button(Cadence::Semiannual, "cad_semiannual"),
             button(Cadence::Yearly, "cad_yearly"),
         ],
-        vec![edit_button(plan_id, "⬅️ Back", "menu")],
+        vec![edit_button(plan_id, "⬅️ Back", "sec_sched")],
     ])
 }
 
@@ -209,7 +270,7 @@ pub(crate) fn edit_seats_keyboard(plan_id: &str) -> InlineKeyboardMarkup {
         (2..=6).map(number).collect(),
         vec![
             edit_button(plan_id, "⌨️ Other Number", "seats_custom"),
-            edit_button(plan_id, "⬅️ Back", "menu"),
+            edit_button(plan_id, "⬅️ Back", "sec_split"),
         ],
     ])
 }

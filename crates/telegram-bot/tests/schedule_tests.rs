@@ -82,6 +82,7 @@ async fn a_year_paid_ahead_can_be_billed_sooner() {
     .await;
     w.tick("2027-01-05T02:00:00Z").await;
     w.tap(NOW_JAN, HOST, "ed:pln-1:cad_monthly").await;
+    w.tap(NOW_JAN, HOST, &w.button("Back")).await;
     w.tap(NOW_JAN, HOST, &w.button("Bill Sooner")).await;
     assert_eq!(w.next_bill().await, "2027-02-05");
     assert!(!w.labels().iter().any(|l| l.contains("Undo Skip")));

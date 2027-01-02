@@ -2493,3 +2493,77 @@ async fn a_bill_based_on_old_numbers_is_not_saved() {
         }
     }
 }
+
+#[tokio::test]
+async fn count_pending_claims_for_plans_aggregates_pending_only() {
+    let repo = setup_repo().await;
+    let due = CivilDate::new(2026, 5, 1).expect("due");
+    assert_eq!(
+        repo.count_pending_claims_for_plans(&[])
+            .await
+            .expect("empty"),
+        0
+    );
+
+    for pid in ["p1", "p2", "p3"] {
+        repo.create_plan(&sample_plan_input(pid, "chat_1", due))
+            .await
+            .expect("create plan");
+    }
+
+    let make_claim = |id: &str, plan_id: &str, member: &str| PaymentClaim {
+        id: id.to_owned(),
+        plan_id: plan_id.to_owned(),
+        member_user_id: member.to_owned(),
+        amount_cents: 500,
+        proof_file_id: None,
+        status: ClaimStatus::Pending,
+        reviewed_by: None,
+        created_at: "2026-05-01T00:00:00Z".to_owned(),
+        reviewed_at: None,
+    };
+
+    repo.create_pending_claim(&make_claim("c1", "p1", "u1"))
+        .await
+        .expect("c1");
+    repo.create_pending_claim(&make_claim("c2", "p1", "u2"))
+        .await
+        .expect("c2");
+    let c3 = make_claim("c3", "p2", "u1");
+    repo.create_pending_claim(&c3).await.expect("c3");
+    let c4 = make_claim("c4", "p2", "u2");
+    repo.create_pending_claim(&c4).await.expect("c4");
+    repo.create_pending_claim(&make_claim("c5", "p3", "u1"))
+        .await
+        .expect("c5");
+
+    // Transition c4 to rejected so it is no longer counted.
+    let mut rejected = c4;
+    rejected.status = ClaimStatus::Rejected;
+    rejected.reviewed_by = Some("host_1".to_owned());
+    rejected.reviewed_at = Some("2026-05-01T01:00:00Z".to_owned());
+    assert!(
+        repo.apply_claim_transition(&rejected, None)
+            .await
+            .expect("reject c4")
+    );
+
+    assert_eq!(
+        repo.count_pending_claims_for_plans(&["p1", "p2"])
+            .await
+            .expect("p1+p2"),
+        3
+    );
+    assert_eq!(
+        repo.count_pending_claims_for_plans(&["p1"])
+            .await
+            .expect("p1"),
+        2
+    );
+    assert_eq!(
+        repo.count_pending_claims_for_plans(&["p2"])
+            .await
+            .expect("p2"),
+        1
+    );
+}

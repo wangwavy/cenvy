@@ -1226,15 +1226,7 @@ async fn every_host_screen_leads_back_to_the_plan() {
     w.tap(now, HOST, "nav:status").await;
     assert_eq!(
         w.labels(),
-        [
-            "👥 Members",
-            "🔔 Remind",
-            "💳 Show QR",
-            "📜 Activity",
-            "⚙️ Manage",
-            "➕ New Plan",
-            "❓ Help"
-        ]
+        ["👥 Members", "🔔 Remind", "💳 PayNow QR", "⚙️ Manage"]
     );
     let home = w.labels();
 
@@ -1242,15 +1234,20 @@ async fn every_host_screen_leads_back_to_the_plan() {
         (&["ed:pln-1:menu"][..], 1),
         (&["mem:pln-1:list:0"], 1),
         (&["pnd:pln-1"], 1),
+        (&["ed:pln-1:sec_split"], 2),
+        (&["ed:pln-1:sec_sched"], 2),
+        (&["ed:pln-1:sec_plan"], 2),
         (&["ed:pln-1:more"], 2),
-        (&["ed:pln-1:cad"], 2),
-        (&["ed:pln-1:seats"], 2),
+        (&["ed:pln-1:cad"], 3),
+        (&["ed:pln-1:seats"], 3),
         (&["ed:pln-1:skip"], 2),
         (&["ed:pln-1:arch"], 3),
         (&["hist:pln-1"], 1),
         (&["mem:pln-1:v:20"], 2),
-        (&["mem:pln-1:cs:20"], 3),
-        (&["mem:pln-1:rm:20"], 3),
+        (&["mem:pln-1:bal:20"], 3),
+        (&["mem:pln-1:cfg:20"], 3),
+        (&["mem:pln-1:cs:20"], 4),
+        (&["mem:pln-1:rm:20"], 4),
     ] {
         for data in path {
             w.tap(now, HOST, data).await;
@@ -1272,7 +1269,7 @@ async fn payments_to_confirm_come_first() {
     let w = billed_world().await;
     w.tap("2027-01-06T04:00:00Z", ALICE, "paid:pln-1").await;
     w.tap("2027-01-06T04:01:00Z", HOST, "nav:status").await;
-    assert_eq!(w.labels()[0], "⏳ Payments to Confirm (1)");
+    assert_eq!(w.labels()[0], "⏳ Confirm Payments (1)");
     w.tap("2027-01-06T04:02:00Z", ALICE, "nav:status").await;
     assert_eq!(w.labels()[..2], ["📸 Screenshot", "↩️ Undo I Paid"]);
 }
@@ -1306,19 +1303,23 @@ async fn leaving_and_removing_ask_first() {
 async fn the_edit_screen_shows_each_value_and_stays_open() {
     let w = billed_world().await;
     let now = "2027-01-06T04:00:00Z";
-    w.tap(now, HOST, "ed:pln-1:menu").await;
+    w.tap(now, HOST, "ed:pln-1:sec_split").await;
     let labels = w.labels();
-    for wanted in [
-        "💰 S$10.00",
-        "📅 Day 5",
-        "🔁 Monthly",
-        "👥 Split: Whoever Joins",
-    ] {
+    for wanted in ["💰 S$10.00", "👥 Split: Whoever Joins"] {
         assert!(labels.iter().any(|l| l == wanted), "{wanted} in {labels:?}");
     }
     let share = w.button("I Pay a Share: No");
     w.tap(now, HOST, &share).await;
     assert!(w.labels().iter().any(|l| l == "👤 I Pay a Share: Yes"));
+
+    w.tap(now, HOST, "ed:pln-1:sec_sched").await;
+    let sched_labels = w.labels();
+    for wanted in ["📅 Day 5", "🔁 Monthly"] {
+        assert!(
+            sched_labels.iter().any(|l| l == wanted),
+            "{wanted} in {sched_labels:?}"
+        );
+    }
 }
 
 #[tokio::test]

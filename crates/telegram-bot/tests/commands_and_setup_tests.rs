@@ -559,7 +559,7 @@ async fn start_in_dm_enables_dm_with_pdpa_notice_and_qr_deep_link_delivers_png()
         };
         let btns: Vec<_> = kb.inline_keyboard.iter().flatten().collect();
         assert!(btns.iter().any(|b| b.text.contains("New Plan")));
-        assert!(btns.iter().any(|b| b.text.contains("My Plans")));
+        assert!(btns.iter().any(|b| b.text.contains("Add to Group")));
         assert!(btns.iter().any(|b| b.text.contains("Help")));
     }
 
@@ -915,8 +915,8 @@ async fn status_editplan_snooze_export_forget_and_cancel_workflows() {
         let buttons: Vec<_> = kb.inline_keyboard.iter().flatten().collect();
         assert!(!buttons.iter().any(|b| b.text.contains("Screenshot")));
         assert!(buttons.iter().any(|b| b.text.contains("Undo I Paid")));
+        assert!(buttons.iter().any(|b| b.text.contains("More")));
         assert!(buttons.iter().any(|b| b.text.contains("Get DMs")));
-        assert!(buttons.iter().any(|b| b.text.contains("New Plan")));
     }
 
     // 2. /snooze sets snoozed_until to today_sgt + 2 days.
@@ -1404,7 +1404,7 @@ async fn resume_paused_plan_advances_stale_next_bill_date() {
     .await
     .expect("pause plan");
 
-    let resume_q = callback_query(
+    let mut resume_q = callback_query(
         "cb-resume-stale",
         host,
         chat_id,
@@ -1414,6 +1414,7 @@ async fn resume_paused_plan_advances_stale_next_bill_date() {
             field: "resume".to_string(),
         },
     );
+    resume_q.message.as_mut().expect("msg").text = Some("Manage Plan — Stale".to_string());
     handle_callback_query(&resume_q, &ctx)
         .await
         .expect("resume stale plan");
@@ -2820,7 +2821,7 @@ async fn dm_edit_group_plan_end_to_end_and_cross_group_blocked() {
                         field: "menu".to_string(),
                     })
         }));
-        assert!(btns.iter().any(|b| b.text == "💳 Show QR"));
+        assert!(btns.iter().any(|b| b.text == "💳 PayNow QR"));
         assert!(!btns.iter().any(|b| b.text.contains("I Paid")));
     }
 
@@ -3088,7 +3089,7 @@ async fn multi_plan_editplan_preserves_other_plans_and_scopes_archive_session_cl
     }
 
     // 1. After pausing, the screen stays on that plan and offers to resume it.
-    let pause_a = callback_query(
+    let mut pause_a = callback_query(
         "cb-mp-pause-a",
         host.clone(),
         chat_id,
@@ -3098,6 +3099,8 @@ async fn multi_plan_editplan_preserves_other_plans_and_scopes_archive_session_cl
             field: "pause".to_string(),
         },
     );
+    pause_a.message.as_mut().expect("msg").text =
+        Some("Manage › Plan & Group — Plan A".to_string());
     handle_callback_query(&pause_a, &ctx)
         .await
         .expect("pause a");
@@ -3221,7 +3224,7 @@ async fn multi_plan_editplan_preserves_other_plans_and_scopes_archive_session_cl
         b.callback_data.as_deref().and_then(decode_callback)
             == Some(CallbackAction::Edit {
                 plan_id: "pln-mp-b".to_string(),
-                field: "more".to_string(),
+                field: "sec_plan".to_string(),
             })
     }));
 }
@@ -3751,11 +3754,11 @@ async fn rich_status_renders_location_share_seats_cycle_summary_dm_badges_and_ac
             kb.inline_keyboard
                 .iter()
                 .flatten()
-                .any(|b| b.text == "⏳ Payments to Confirm (1)")
+                .any(|b| b.text == "⏳ Confirm Payments (1)")
         );
     }
 
-    // 2. Non-host with pending claim (Alice) sees Attach Proof + Cancel Claim + Snooze + Leave.
+    // 2. Non-host with pending claim (Alice) sees Cancel Claim + More (Leave Plan tucked in More).
     handle_command(&ctx, &group_msg(chat_id, 2, alice, "/status", None))
         .await
         .expect("alice status");
@@ -3783,12 +3786,12 @@ async fn rich_status_renders_location_share_seats_cycle_summary_dm_badges_and_ac
         assert!(!cbs.contains(&CallbackAction::Snooze {
             plan_id: "pln-rich".to_string(),
         }));
-        assert!(cbs.contains(&CallbackAction::LeavePlan {
-            plan_id: "pln-rich".to_string(),
+        assert!(cbs.contains(&CallbackAction::Nav {
+            target: "more_pln-rich".to_string(),
         }));
     }
 
-    // 3. Non-host without pending claim (Bob) sees PayNow QR + I Paid + Snooze + Activity + Leave.
+    // 3. Non-host without pending claim (Bob) sees PayNow QR + I Paid + Snooze + More.
     handle_command(&ctx, &group_msg(chat_id, 3, bob, "/status", None))
         .await
         .expect("bob status");
@@ -3810,8 +3813,8 @@ async fn rich_status_renders_location_share_seats_cycle_summary_dm_badges_and_ac
         assert!(cbs.contains(&CallbackAction::Paid {
             plan_id: "pln-rich".to_string(),
         }));
-        assert!(cbs.contains(&CallbackAction::LeavePlan {
-            plan_id: "pln-rich".to_string(),
+        assert!(cbs.contains(&CallbackAction::Nav {
+            target: "more_pln-rich".to_string(),
         }));
     }
     let _ = cara;
@@ -3884,7 +3887,7 @@ async fn full_twelve_control_edit_plan_hub_from_group_and_dm_blocks_cross_group(
             .flatten()
             .filter_map(|b| b.callback_data.as_deref().and_then(decode_callback))
             .collect();
-        for field in ["skip", "more", "name"] {
+        for field in ["skip", "sec_split", "sec_sched", "sec_plan"] {
             assert!(
                 cbs.contains(&CallbackAction::Edit {
                     plan_id: "pln-e12".to_string(),
@@ -3903,35 +3906,32 @@ async fn full_twelve_control_edit_plan_hub_from_group_and_dm_blocks_cross_group(
             99,
             &CallbackAction::Edit {
                 plan_id: "pln-e12".to_string(),
-                field: "fields".to_string(),
+                field: "sec_split".to_string(),
             },
         ),
         &ctx,
     )
     .await
-    .expect("fields submenu");
+    .expect("cost & split submenu");
     {
-        let edits = api.edited_messages.lock().expect("lock");
-        let fields_msg = edits.last().expect("fields submenu");
-        let kb = fields_msg
-            .reply_markup
-            .as_ref()
-            .expect("fields submenu keyboard");
+        let msgs = api.sent_messages.lock().expect("lock");
+        let fields_msg = msgs.last().expect("cost & split submenu");
+        let Some(ReplyMarkup::InlineKeyboard(kb)) = &fields_msg.reply_markup else {
+            panic!("cost & split submenu keyboard");
+        };
         let cbs: Vec<_> = kb
             .inline_keyboard
             .iter()
             .flatten()
             .filter_map(|b| b.callback_data.as_deref().and_then(decode_callback))
             .collect();
-        for field in [
-            "name", "price", "day", "cad", "seats", "paynow", "seat_no", "rem", "more",
-        ] {
+        for field in ["name", "price", "seats", "seat_no", "rnd_turns"] {
             assert!(
                 cbs.contains(&CallbackAction::Edit {
                     plan_id: "pln-e12".to_string(),
                     field: field.to_string(),
                 }),
-                "missing edit details control ed:pln-e12:{field}"
+                "missing cost & split control ed:pln-e12:{field}"
             );
         }
     }
@@ -5054,7 +5054,7 @@ async fn host_manages_members_pause_resume_remove_mark_paid_and_dm_credit_and_me
             .expect("ans")
             .text
             .as_deref(),
-        Some("To change your own share, use Manage → I Pay a Share.")
+        Some("To change your own share, use Manage → Cost & Split.")
     );
 
     // Removing Bob marks Bob as Removed.
@@ -5108,7 +5108,7 @@ async fn host_manages_members_pause_resume_remove_mark_paid_and_dm_credit_and_me
             .expect("ans")
             .text
             .as_deref(),
-        Some("You host this plan. To stop it, use Manage → Archive Plan.")
+        Some("You host this plan. To stop it, use Manage → Plan & Group → Archive.")
     );
 
     handle_callback_query(
@@ -5383,22 +5383,21 @@ async fn member_picker_retry_cancel_multiword_mention_host_self_guards_and_phant
     }
 
     // 4. Host self-action guards: host view hides cr/p/r/rm; direct p/r/cr callbacks on host are rejected.
-    handle_callback_query(
-        &callback_query(
-            "cb-view-host",
-            host.clone(),
-            group_id,
-            74,
-            &CallbackAction::MemberAction {
-                plan_id: "pln-g1".to_string(),
-                action: "v".to_string(),
-                user_id: "10".to_string(),
-            },
-        ),
-        &ctx,
-    )
-    .await
-    .expect("view host");
+    let mut view_host_cq = callback_query(
+        "cb-view-host",
+        host.clone(),
+        group_id,
+        74,
+        &CallbackAction::MemberAction {
+            plan_id: "pln-g1".to_string(),
+            action: "v".to_string(),
+            user_id: "10".to_string(),
+        },
+    );
+    view_host_cq.message.as_mut().expect("msg").text = Some("👥 Members".to_string());
+    handle_callback_query(&view_host_cq, &ctx)
+        .await
+        .expect("view host");
     {
         let edits = api.edited_messages.lock().expect("lock");
         let last_edit = edits.last().expect("host view edit");
@@ -5419,12 +5418,12 @@ async fn member_picker_retry_cancel_multiword_mention_host_self_guards_and_phant
         (
             "cb-host-p",
             "p",
-            "To change your own share, use Manage → I Pay a Share.",
+            "To change your own share, use Manage → Cost & Split.",
         ),
         (
             "cb-host-r",
             "r",
-            "To change your own share, use Manage → I Pay a Share.",
+            "To change your own share, use Manage → Cost & Split.",
         ),
         ("cb-host-cr", "cr", "You can't credit yourself."),
     ] {
@@ -6238,6 +6237,22 @@ async fn member_charge_share_and_custom_charge_unsettle_with_guards_and_card_ref
     )
     .await
     .expect("view alice");
+    handle_callback_query(
+        &callback_query(
+            "cb-view-alice-bal",
+            host.clone(),
+            host.id,
+            60,
+            &CallbackAction::MemberAction {
+                plan_id: "pln-chg".to_string(),
+                action: "bal".to_string(),
+                user_id: "7202".to_string(),
+            },
+        ),
+        &ctx,
+    )
+    .await
+    .expect("view alice balance");
     {
         let edits = api.edited_messages.lock().expect("lock");
         let last = edits.last().expect("edit");
@@ -7067,8 +7082,8 @@ async fn skip_next_bill_advances_date_without_billing_and_enforces_guards() {
         assert!(last_edit.text.contains("<b>Manage Plan</b>"));
         assert!(last_edit.text.contains("3 May 2026"));
         let kb = last_edit.reply_markup.as_ref().expect("kb");
-        assert_eq!(kb.inline_keyboard[5][0].text, "⏭ Skip Bill");
-        assert_eq!(kb.inline_keyboard[5][1].text, "⏮ Undo Skip");
+        assert_eq!(kb.inline_keyboard[0][0].text, "⏭ Skip Bill");
+        assert_eq!(kb.inline_keyboard[0][1].text, "⏮ Undo Skip");
     }
 
     // 5. Rewind steps next_bill_date back to 3 Apr 2026 (earliest) and hides `⏮ Rewind Bill` again!
@@ -7712,17 +7727,7 @@ async fn mobile_status_layout_badges_short_date_labels_and_four_button_cap() {
         .flatten()
         .map(|b| b.text.as_str())
         .collect();
-    assert_eq!(
-        labels,
-        [
-            "👥 Members",
-            "💳 Show QR",
-            "📜 Activity",
-            "⚙️ Manage",
-            "➕ New Plan",
-            "❓ Help",
-        ]
-    );
+    assert_eq!(labels, ["👥 Members", "💳 PayNow QR", "⚙️ Manage"]);
 }
 
 #[tokio::test]
@@ -8022,13 +8027,9 @@ async fn manage_edit_details_and_member_menus_follow_frequency_first_grouping() 
         assert_eq!(
             row_labels(kb),
             vec![
-                vec!["✏️ Name", "💰 S$18.00"],
-                vec!["📅 Day 3", "🔁 Monthly"],
-                vec!["👥 Split: 3 People"],
-                vec!["👤 I Pay a Share: Yes"],
-                vec!["🔔 Reminders", "💳 PayNow"],
                 vec!["⏭ Skip Bill"],
-                vec!["⚙️ Group, Pause, Archive"],
+                vec!["💰 Cost & Split", "📅 Schedule"],
+                vec!["⚙️ Plan & Group", "📜 Activity"],
                 vec!["⬅️ Back"],
             ]
         );
@@ -8072,19 +8073,15 @@ async fn manage_edit_details_and_member_menus_follow_frequency_first_grouping() 
         assert_eq!(
             row_labels(kb),
             vec![
-                vec!["✏️ Name", "💰 S$18.00"],
-                vec!["📅 Day 3", "🔁 Monthly"],
-                vec!["👥 Split: 3 People"],
-                vec!["👤 I Pay a Share: Yes"],
-                vec!["🔔 Reminders", "💳 PayNow"],
                 vec!["⏭ Skip Bill", "⏮ Undo Skip"],
-                vec!["⚙️ Group, Pause, Archive"],
+                vec!["💰 Cost & Split", "📅 Schedule"],
+                vec!["⚙️ Plan & Group", "📜 Activity"],
                 vec!["⬅️ Back"],
             ]
         );
     }
 
-    // 3. What is rarely needed.
+    // 3. Plan & Group submenu (and legacy `more` alias).
     handle_callback_query(
         &callback_query(
             "cb-m-3",
@@ -8111,9 +8108,9 @@ async fn manage_edit_details_and_member_menus_follow_frequency_first_grouping() 
         assert_eq!(
             row_labels(kb),
             vec![
+                vec!["💳 Change PayNow"],
                 vec!["👥 Use in a Group"],
-                vec!["⚖️ Odd Cents: Round Up"],
-                vec!["⏸ Pause Plan", "🗄 Archive Plan"],
+                vec!["⏸ Pause Plan", "🗄 Archive"],
                 vec!["⬅️ Back"],
             ]
         );
@@ -8148,9 +8145,8 @@ async fn manage_edit_details_and_member_menus_follow_frequency_first_grouping() 
             row_labels(kb),
             vec![
                 vec!["✅ Mark Paid (S$6.00)"],
-                vec!["💵 Log Payment", "➕ Charge"],
-                vec!["🏷 Nickname", "⏸ Pause"],
-                vec!["❌ Remove", "⬅️ Back"],
+                vec!["💵 Balance", "👤 Settings"],
+                vec!["⬅️ Back"],
             ]
         );
     }

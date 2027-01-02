@@ -528,6 +528,11 @@ impl World {
 
     /// The labels of all buttons under the newest message that has any.
     pub fn labels(&self) -> Vec<String> {
+        self.button_rows().into_iter().flatten().collect()
+    }
+
+    /// The button labels grouped by row under the newest message that has any.
+    pub fn button_rows(&self) -> Vec<Vec<String>> {
         let calls = self.api.calls.lock().expect("lock");
         calls
             .iter()
@@ -536,8 +541,11 @@ impl World {
             .expect("a message with buttons")
             .iter()
             .filter_map(Value::as_array)
-            .flatten()
-            .map(|b| b["text"].as_str().unwrap_or_default().to_owned())
+            .map(|row| {
+                row.iter()
+                    .map(|b| b["text"].as_str().unwrap_or_default().to_owned())
+                    .collect()
+            })
             .collect()
     }
 

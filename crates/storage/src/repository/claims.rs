@@ -133,6 +133,36 @@ impl<E: SqlExecutor> CenvyRepository<E> {
         rows.iter().map(parse_claim_row).collect()
     }
 
+    /// Counts all pending payment claims across `plan_ids` without loading claim rows.
+    pub async fn count_pending_claims_for_plans(
+        &self,
+        plan_ids: &[&str],
+    ) -> Result<usize, StorageError> {
+        if plan_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut total = 0usize;
+        for chunk in plan_ids.chunks(900) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT COUNT(*) FROM payment_claims
+                 WHERE status = 'pending' AND plan_id IN ({placeholders})"
+            );
+            let params: Vec<SqlValue> = chunk
+                .iter()
+                .map(|id| SqlValue::Text((*id).to_owned()))
+                .collect();
+            if let Some(row) = self.exec.query_one(&sql, &params).await? {
+                let count = row.get_i64(0)?;
+                let count = usize::try_from(count).map_err(|_| {
+                    StorageError::InvalidData(format!("invalid pending claim count: {count}"))
+                })?;
+                total = total.saturating_add(count);
+            }
+        }
+        Ok(total)
+    }
+
     /// Attaches a payment proof file ID to a pending claim owned by `member_user_id`.
     ///
     /// Returns `Ok(true)` if the matching pending claim was updated, or `Ok(false)` otherwise.

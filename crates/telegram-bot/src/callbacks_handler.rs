@@ -27,7 +27,7 @@ use crate::proof_flow::handle_attach_proof_callback;
 use crate::qr::handle_qr;
 use crate::remind::handle_remind_now_callback;
 use crate::replies::{answer_callback, dm_edit_message_id, edit_or_send_private};
-use crate::status::send_status_view;
+use crate::status::{send_member_more_view, send_status_view};
 use crate::telegram_api::{TelegramApi, TelegramCallbackQuery};
 
 pub(crate) const MAX_CALLBACK_ALERT_CHARS: usize = 200;
@@ -347,6 +347,13 @@ async fn handle_nav<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         "cancel" => {
             let text = "That setup is over. Send /newplan to start one.";
             answer_callback(ctx, &cq.id, text, true, answered).await
+        }
+        target if let Some(plan_id) = target.strip_prefix("more_") => {
+            if plan_id.is_empty() {
+                answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await
+            } else {
+                send_member_more_view(cq, ctx, plan_id, edit_mid, answered).await
+            }
         }
         target if target == "forget" || target.starts_with("forget_") => {
             if let Some(owner) = target.strip_prefix("forget_") {

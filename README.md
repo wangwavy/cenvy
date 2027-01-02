@@ -98,7 +98,7 @@ If someone leaves or you archive the plan, whatever they still owe stays in `/st
 
 ### In a group
 
-Add the bot to the group and send `/newplan` there. If you have a plan already, open it, tap **Manage**, then **Group, Pause, Archive**, then **Use in a Group**.
+Add the bot to the group and send `/newplan` there. If you have a plan already, open it, tap **Manage**, then **Plan & Group**, then **Use in a Group**.
 
 - Everyone in the group sees who is in the plan and what they owe. In DMs, friends see only their own balance.
 - Telegram doesn't let bots message people first. Friends who want bills in DMs too tap **Get DMs** once.

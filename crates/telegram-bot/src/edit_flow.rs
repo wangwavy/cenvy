@@ -1,5 +1,8 @@
 //! The buttons of the Manage screens.
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
+
 use ledger_core::{
     MemberStatus, PlanStatus, RoundingMode, advance_cycle_date, compute_member_balances,
     rewind_cycle_date,
@@ -12,7 +15,8 @@ use crate::commands::plan_has_dm_members;
 use crate::context::{BotContext, BotError, IdGenerator, log_plan_activity};
 use crate::edit_menu::{
     build_edit_plan_keyboard, build_single_plan_edit_keyboard, edit_button, edit_cadence_keyboard,
-    edit_seats_keyboard, keyboard_of, render_edit_plan_menu, render_more_settings,
+    edit_seats_keyboard, keyboard_of, render_cost_split_menu, render_edit_plan_menu,
+    render_plan_group_menu, render_schedule_menu,
 };
 use crate::formatting::{
     cadence_label, escape_html, format_sgd, format_sgd_u64, format_short_date, format_user_mention,
@@ -170,20 +174,29 @@ pub(crate) async fn handle_edit_callback<E: SqlExecutor, A: TelegramApi, I: IdGe
     match field {
         "dms" | "dmsok" => {
             let confirmed = field == "dmsok";
-            handle_leave_group_callback(query, ctx, plan_id, confirmed, answered).await
+            handle_leave_group_callback(query, ctx, &record, msg, confirmed, answered).await
         }
-        "menu" => {
+        // "fields" / "seat" / "rnd" are buttons from menus sent before the last update.
+        "menu" | "fields" | "seat" | "rnd" => {
             let (text, keyboard) = render_menu(ctx, &record).await?;
-            // In a group, a message that everyone reads stays as it is.
-            let may_replace =
-                dm_edit_message_id(msg).is_some() || (!is_private && is_manage_screen(msg));
-            let message_id = if may_replace { msg.message_id } else { 0 };
-            show(ctx, query, msg, message_id, text, keyboard).await?;
+            show(ctx, query, msg, text, keyboard).await?;
             answer_callback(ctx, &query.id, "", false, answered).await
         }
-        // Buttons from menus sent before the last update.
-        "fields" | "seat" | "rnd" => show_menu(ctx, query, msg, plan_id, "", answered).await,
-        "more" => show_more_settings(ctx, query, msg, plan_id, "", answered).await,
+        "sec_split" => {
+            let (text, keyboard) = render_cost_split_menu(&record);
+            show(ctx, query, msg, text, keyboard).await?;
+            answer_callback(ctx, &query.id, "", false, answered).await
+        }
+        "sec_sched" => {
+            let (text, keyboard) = render_schedule_menu(&record);
+            show(ctx, query, msg, text, keyboard).await?;
+            answer_callback(ctx, &query.id, "", false, answered).await
+        }
+        "sec_plan" | "more" => {
+            let (text, keyboard) = render_plan_group_menu(&record, ctx.bot_username);
+            show(ctx, query, msg, text, keyboard).await?;
+            answer_callback(ctx, &query.id, "", false, answered).await
+        }
         "skip" => {
             let new_date = advance_cycle_date(plan.anchor_day, old_date, plan.cadence)?;
             let (old_short, new_short) = (format_short_date(old_date), format_short_date(new_date));
@@ -192,7 +205,7 @@ pub(crate) async fn handle_edit_callback<E: SqlExecutor, A: TelegramApi, I: IdGe
             );
             let yes = button("✅ Yes, Skip", &format!("skipok_{old_date}"));
             let keyboard = keyboard_of([vec![yes, button("⬅️ Back", "menu")]]);
-            show(ctx, query, msg, msg.message_id, text, keyboard).await?;
+            show(ctx, query, msg, text, keyboard).await?;
             answer_callback(ctx, &query.id, "", false, answered).await
         }
         "skipok" | "rewind" | "unskip" | "sooner" => {
@@ -252,7 +265,7 @@ pub(crate) async fn handle_edit_callback<E: SqlExecutor, A: TelegramApi, I: IdGe
                 cadence_label(plan.cadence)
             );
             let keyboard = edit_cadence_keyboard(plan_id);
-            show(ctx, query, msg, msg.message_id, text, keyboard).await?;
+            show(ctx, query, msg, text, keyboard).await?;
             answer_callback(ctx, &query.id, "", false, answered).await
         }
         "cad_monthly" | "cad_quarterly" | "cad_semiannual" | "cad_yearly" => {
@@ -273,7 +286,7 @@ pub(crate) async fn handle_edit_callback<E: SqlExecutor, A: TelegramApi, I: IdGe
                 format_short_date(old_date),
                 format_sgd_u64(plan.total_cents)
             );
-            show_menu(ctx, query, msg, plan_id, &toast, answered).await
+            show_schedule(ctx, query, msg, plan_id, &toast, answered).await
         }
         "seats" => {
             let current = match plan.split_seats {
@@ -284,7 +297,7 @@ pub(crate) async fn handle_edit_callback<E: SqlExecutor, A: TelegramApi, I: IdGe
                 "<b>👥 How many people share {name}?</b>\nNow: <b>{current}</b>\n\nPick a number to keep each share the same, even while fewer have joined."
             );
             let keyboard = edit_seats_keyboard(plan_id);
-            show(ctx, query, msg, msg.message_id, text, keyboard).await?;
+            show(ctx, query, msg, text, keyboard).await?;
             answer_callback(ctx, &query.id, "", false, answered).await
         }
         other if other.starts_with("seats_") => {
@@ -305,7 +318,7 @@ pub(crate) async fn handle_edit_callback<E: SqlExecutor, A: TelegramApi, I: IdGe
                 ..PlanPatch::default()
             };
             save_edit(ctx, &record, "Seats", patch).await?;
-            show_menu(ctx, query, msg, plan_id, &toast, answered).await
+            show_cost_split(ctx, query, msg, plan_id, &toast, answered).await
         }
         // The button names the value it sets, so that a double tap does not flip it back.
         "seat_yes" | "seat_no" => {
@@ -323,7 +336,7 @@ pub(crate) async fn handle_edit_callback<E: SqlExecutor, A: TelegramApi, I: IdGe
                 ..PlanPatch::default()
             };
             save_edit(ctx, &record, "Host share", patch).await?;
-            show_menu(ctx, query, msg, plan_id, toast, answered).await
+            show_cost_split(ctx, query, msg, plan_id, toast, answered).await
         }
         "rnd_up" | "rnd_turns" => {
             let (mode, toast) = if field == "rnd_up" {
@@ -337,7 +350,7 @@ pub(crate) async fn handle_edit_callback<E: SqlExecutor, A: TelegramApi, I: IdGe
                 ..PlanPatch::default()
             };
             save_edit(ctx, &record, "Odd cents", patch).await?;
-            show_more_settings(ctx, query, msg, plan_id, toast, answered).await
+            show_cost_split(ctx, query, msg, plan_id, toast, answered).await
         }
         // An old button must not run a resume on a plan that is already active, because that would
         // step over a bill that is due but not sent yet.
@@ -379,8 +392,8 @@ pub(crate) async fn handle_edit_callback<E: SqlExecutor, A: TelegramApi, I: IdGe
                 "⚠️ Archive <b>{name}</b>?\nNo more bills or reminders will be sent, and you can't undo this. To stop for a while, use Pause.{unpaid}"
             );
             let yes = button("🗄 Yes, Archive", "archok");
-            let keyboard = keyboard_of([vec![yes, button("⬅️ Back", "more")]]);
-            show(ctx, query, msg, msg.message_id, text, keyboard).await?;
+            let keyboard = keyboard_of([vec![yes], vec![button("⬅️ Back", "sec_plan")]]);
+            show(ctx, query, msg, text, keyboard).await?;
             answer_callback(ctx, &query.id, "", false, answered).await
         }
         "archok" => {
@@ -405,7 +418,7 @@ pub(crate) async fn handle_edit_callback<E: SqlExecutor, A: TelegramApi, I: IdGe
                 _ => format!("<b>Manage Plan</b>\n🗄 <b>{name}</b> archived."),
             };
             let keyboard = build_edit_plan_keyboard(&others, ctx.today_sgt());
-            show(ctx, query, msg, msg.message_id, text, keyboard).await?;
+            show(ctx, query, msg, text, keyboard).await?;
             answer_callback(ctx, &query.id, "Plan archived.", false, answered).await
         }
         _ => {
@@ -415,10 +428,41 @@ pub(crate) async fn handle_edit_callback<E: SqlExecutor, A: TelegramApi, I: IdGe
     }
 }
 
+/// Strips `<b>` / `</b>` without allocating when neither tag is present.
+pub(crate) fn strip_bold_tags(line: &str) -> Cow<'_, str> {
+    if line.contains("<b>") || line.contains("</b>") {
+        Cow::Owned(line.replace("<b>", "").replace("</b>", ""))
+    } else {
+        Cow::Borrowed(line)
+    }
+}
+
+/// Returns whether `msg` has the shape of a public `/status` or billing card that others in the
+/// group read, so emoji- or prefix-spoofed plan names never pass group in-place edit guards.
+pub(crate) fn looks_like_public_plan_card(msg: &TelegramMessage) -> bool {
+    let mut lines = msg.text.as_deref().unwrap_or_default().lines();
+    let first = strip_bold_tags(lines.next().unwrap_or_default().trim());
+    let first_no_status = first
+        .strip_suffix(" [Paused]")
+        .or_else(|| first.strip_suffix(" [Archived]"))
+        .unwrap_or(&first);
+    if [" · Monthly", " · Quarterly", " · Half-Yearly", " · Yearly"]
+        .iter()
+        .any(|suffix| first_no_status.ends_with(suffix))
+    {
+        return true;
+    }
+    let second = strip_bold_tags(lines.next().unwrap_or_default().trim());
+    second.starts_with("Total: ") && second.contains("• PayNow:")
+}
+
 /// Returns whether a message in a group is one of these screens, and not one that others read.
-fn is_manage_screen(msg: &TelegramMessage) -> bool {
-    const PREFIXES: [&str; 9] = [
+pub(crate) fn is_manage_screen(msg: &TelegramMessage) -> bool {
+    const PREFIXES: [&str; 12] = [
         "Manage Plan — ",
+        "Manage › Cost & Split — ",
+        "Manage › Schedule — ",
+        "Manage › Plan & Group — ",
         "⚙️ Manage Plan",
         "🔁 How often is ",
         "👥 How many people share ",
@@ -428,26 +472,28 @@ fn is_manage_screen(msg: &TelegramMessage) -> bool {
         "📜 Recent Activity",
         "🔔 Reminders",
     ];
-    let raw_first = msg
-        .text
-        .as_deref()
-        .unwrap_or_default()
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim();
-    let first_line = raw_first
-        .strip_prefix("<b>")
-        .and_then(|s| s.strip_suffix("</b>"))
-        .unwrap_or(raw_first);
-    first_line == "Manage Plan"
-        || PREFIXES.iter().any(|prefix| first_line.starts_with(prefix))
-        || ((first_line.starts_with("⏸ ")
-            || first_line.starts_with("▶️ ")
-            || first_line.starts_with("🗄 "))
-            && (first_line.ends_with(" paused.")
-                || first_line.ends_with(" resumed.")
-                || first_line.ends_with(" archived.")))
+    if !msg.photo.is_empty() || looks_like_public_plan_card(msg) {
+        return false;
+    }
+    let plain_first = strip_bold_tags(
+        msg.text
+            .as_deref()
+            .unwrap_or_default()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim(),
+    );
+    plain_first == "Manage Plan"
+        || PREFIXES
+            .iter()
+            .any(|prefix| plain_first.starts_with(prefix))
+        || ((plain_first.starts_with("⏸ ")
+            || plain_first.starts_with("▶️ ")
+            || plain_first.starts_with("🗄 "))
+            && (plain_first.ends_with(" paused.")
+                || plain_first.ends_with(" resumed.")
+                || plain_first.ends_with(" archived.")))
 }
 
 pub(crate) const CHANGED_JUST_NOW: &str = "The plan changed just now. Please try again.";
@@ -494,12 +540,12 @@ async fn save_status<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     Ok(())
 }
 
-/// Puts a screen in place of the one that was tapped, or in a new message if `message_id` is 0.
+/// Puts a Manage screen in place of another Manage screen, or sends a private reply if tapped on
+/// a public group message (e.g. billing card).
 async fn show<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     query: &TelegramCallbackQuery,
     msg: &TelegramMessage,
-    message_id: i64,
     text: String,
     keyboard: InlineKeyboardMarkup,
 ) -> Result<(), BotError> {
@@ -509,7 +555,7 @@ async fn show<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         msg.chat.chat_type == "private",
         query.from.id,
         Some(&query.id),
-        message_id,
+        manage_replace_id(msg),
         text,
         Some(keyboard),
     )
@@ -544,13 +590,22 @@ async fn show_menu<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         let (text, keyboard) = render_menu(ctx, &record).await?;
         // The change is already saved. Reporting a failed redraw as an error would invite a second
         // tap.
-        let _ = show(ctx, query, msg, msg.message_id, text, keyboard).await;
+        let _ = show(ctx, query, msg, text, keyboard).await;
     }
     answer_callback(ctx, &query.id, toast, false, answered).await
 }
 
-/// Shows the second Manage screen with the values as they are now.
-async fn show_more_settings<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+pub(crate) fn manage_replace_id(msg: &TelegramMessage) -> i64 {
+    let is_private = msg.chat.chat_type == "private";
+    if dm_edit_message_id(msg).is_some() || (!is_private && is_manage_screen(msg)) {
+        msg.message_id
+    } else {
+        0
+    }
+}
+
+/// Shows the `Manage › Cost & Split` sub-screen with current values.
+async fn show_cost_split<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     query: &TelegramCallbackQuery,
     msg: &TelegramMessage,
@@ -559,8 +614,24 @@ async fn show_more_settings<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     answered: &mut bool,
 ) -> Result<(), BotError> {
     if let Some(record) = ctx.repo.get_plan(plan_id).await? {
-        let (text, keyboard) = render_more_settings(&record, ctx.bot_username);
-        let _ = show(ctx, query, msg, msg.message_id, text, keyboard).await;
+        let (text, keyboard) = render_cost_split_menu(&record);
+        let _ = show(ctx, query, msg, text, keyboard).await;
+    }
+    answer_callback(ctx, &query.id, toast, false, answered).await
+}
+
+/// Shows the `Manage › Schedule` sub-screen with current values.
+async fn show_schedule<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    query: &TelegramCallbackQuery,
+    msg: &TelegramMessage,
+    plan_id: &str,
+    toast: &str,
+    answered: &mut bool,
+) -> Result<(), BotError> {
+    if let Some(record) = ctx.repo.get_plan(plan_id).await? {
+        let (text, keyboard) = render_schedule_menu(&record);
+        let _ = show(ctx, query, msg, text, keyboard).await;
     }
     answer_callback(ctx, &query.id, toast, false, answered).await
 }
@@ -569,8 +640,15 @@ pub(crate) fn format_reminder_days_summary(days: &[u16]) -> String {
     if days.is_empty() {
         return "Off".to_string();
     }
-    let days: Vec<String> = days.iter().map(u16::to_string).collect();
-    format!("{} days after the bill", days.join(", "))
+    let mut out = String::new();
+    for (i, day) in days.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{day}");
+    }
+    out.push_str(" days after the bill");
+    out
 }
 
 /// Forgets a question about a plan that can't be changed any more.

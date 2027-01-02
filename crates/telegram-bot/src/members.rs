@@ -15,6 +15,7 @@ use crate::billing::{
 use crate::callbacks::CallbackAction;
 use crate::commands::{count_active_slots, invite_button_row};
 use crate::context::{BotContext, BotError, IdGenerator, log_plan_activity};
+use crate::edit_flow::{looks_like_public_plan_card, strip_bold_tags};
 use crate::formatting::{
     balance_label, clip_lines, escape_html, format_sgd, format_sgd_abs, format_sgd_u64,
     format_short_month_year, format_user_mention, format_user_mention_with_username, member_label,
@@ -72,7 +73,8 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
     // Money that was still owed when a plan was archived can come in later.
     let undo = action.strip_prefix("un").map(str::parse::<usize>);
     let extra = action.strip_prefix("cx").map(str::parse::<usize>);
-    let works_when_archived = matches!(action, "list" | "v" | "mp" | "cr") || undo.is_some();
+    let works_when_archived =
+        matches!(action, "list" | "v" | "bal" | "mp" | "cr") || undo.is_some();
     if !works_when_archived && plan_record.plan.status == PlanStatus::Archived {
         return answer_callback(ctx, &cq.id, "Plan is archived.", true, answered).await;
     }
@@ -85,12 +87,8 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
             if let Some(mid) = dm_edit_message_id(msg) {
                 edit_or_send(ctx, &chat_id_str, mid, text, Some(kb)).await?;
             } else {
-                let replace_in_place = msg.text.as_deref().is_some_and(|t| {
-                    t.contains("👥 Members")
-                        || t.contains("Manage Plan")
-                        || t.contains("Edit Plan")
-                        || t.starts_with("👤 ")
-                });
+                let replace_in_place = is_member_screen(msg)
+                    || (msg.photo.is_empty() && crate::edit_flow::is_manage_screen(msg));
                 if replace_in_place {
                     edit_or_send_private(
                         ctx,
@@ -124,6 +122,32 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
                 answer_callback(ctx, &cq.id, "Member not found.", true, answered).await?;
                 return Ok(());
             }
+            answer_callback(ctx, &cq.id, "", false, answered).await?;
+        }
+        "bal" => {
+            if target_uid == plan_record.plan.host_user_id {
+                let text = "To change your own share, use Manage → Cost & Split.";
+                return answer_callback(ctx, &cq.id, text, true, answered).await;
+            }
+            let Some((text, kb)) =
+                render_member_balance_view(ctx, &plan_record, target_uid).await?
+            else {
+                return answer_callback(ctx, &cq.id, "Member not found.", true, answered).await;
+            };
+            replace_member_screen(ctx, cq, msg, text, kb).await?;
+            answer_callback(ctx, &cq.id, "", false, answered).await?;
+        }
+        "cfg" => {
+            if target_uid == plan_record.plan.host_user_id {
+                let text = "To change your own share, use Manage → Cost & Split.";
+                return answer_callback(ctx, &cq.id, text, true, answered).await;
+            }
+            let Some((text, kb)) =
+                render_member_settings_view(ctx, &plan_record, target_uid).await?
+            else {
+                return answer_callback(ctx, &cq.id, "Member not found.", true, answered).await;
+            };
+            replace_member_screen(ctx, cq, msg, text, kb).await?;
             answer_callback(ctx, &cq.id, "", false, answered).await?;
         }
         "mp" => {
@@ -239,27 +263,38 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
                 answer_callback(ctx, &cq.id, "You can't charge yourself.", true, answered).await?;
                 return Ok(());
             }
-            if !is_member_associated_with_plan(ctx, plan_id, target_uid).await? {
-                answer_callback(ctx, &cq.id, "Member not found.", true, answered).await?;
-                return Ok(());
-            }
             let members = ctx.repo.list_plan_members(plan_id).await?;
+            let is_active_or_paused = members
+                .iter()
+                .any(|m| m.user_id == target_uid && m.status != MemberStatus::Removed);
+            let entries = if action == "cs" || !is_active_or_paused {
+                Some(ctx.repo.list_ledger_entries(plan_id).await?)
+            } else {
+                None
+            };
+            if !is_active_or_paused {
+                let balances = compute_member_balances(entries.as_deref().unwrap_or_default())?;
+                if balances.get(target_uid).copied().unwrap_or(0) == 0 {
+                    answer_callback(ctx, &cq.id, "Member not found.", true, answered).await?;
+                    return Ok(());
+                }
+            }
             let share = preview_member_share_cents(&plan_record.plan, &members, target_uid);
             let upcoming = bill_to_charge_ahead(ctx, &plan_record);
             if action == "cs" {
-                let entries = ctx.repo.list_ledger_entries(plan_id).await?;
+                let entries = entries.as_deref().unwrap_or_default();
                 let is_charged = upcoming.is_some()
-                    && charges_ahead(&plan_record.plan, &entries)
+                    && charges_ahead(&plan_record.plan, entries)
                         .iter()
                         .any(|charge| charge.member_user_id == target_uid);
                 let (text, kb) = render_charge_choice(
                     plan_id,
                     target_uid,
-                    &member_name(ctx, plan_id, target_uid).await,
+                    &member_name_with_members(ctx, plan_id, &members, target_uid).await,
                     share.filter(|&cents| cents > 0),
                     upcoming.filter(|_| !is_charged),
                     upcoming.filter(|_| is_charged),
-                    entries_of(&entries, target_uid).count(),
+                    entries_of(entries, target_uid).count(),
                 );
                 replace_member_screen(ctx, cq, msg, text, kb).await?;
                 return answer_callback(ctx, &cq.id, "", false, answered).await;
@@ -410,7 +445,7 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
         }
         "p" | "r" | "rm" | "rmok" => {
             if target_uid == plan_record.plan.host_user_id {
-                let text = "To change your own share, use Manage → I Pay a Share.";
+                let text = "To change your own share, use Manage → Cost & Split.";
                 return answer_callback(ctx, &cq.id, text, true, answered).await;
             }
             // An old screen can still offer these for someone who has since been removed, and
@@ -425,7 +460,9 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
                 return answer_callback(ctx, &cq.id, "Member not found.", true, answered).await;
             };
             if action == "rm" {
-                let name = escape_html(&member_name(ctx, plan_id, target_uid).await);
+                let name = escape_html(
+                    &member_name_with_members(ctx, plan_id, &members, target_uid).await,
+                );
                 let text = format!(
                     "👤 <b>Remove {name}?</b>\nThey won't be billed from now on, and only you can add them again. Anything they still owe stays."
                 );
@@ -439,8 +476,11 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
                         },
                     )
                 };
-                let row = [button("❌ Yes, Remove", "rmok"), button("⬅️ Back", "v")];
-                let kb = InlineKeyboardMarkup::new(vec![row.into_iter().flatten().collect()]);
+                let rows = vec![
+                    button("❌ Yes, Remove", "rmok").into_iter().collect(),
+                    button("⬅️ Back", "cfg").into_iter().collect(),
+                ];
+                let kb = InlineKeyboardMarkup::new(rows);
                 replace_member_screen(ctx, cq, msg, text, kb).await?;
                 return answer_callback(ctx, &cq.id, "", false, answered).await;
             }
@@ -472,17 +512,7 @@ pub async fn handle_member_action_callback<E: SqlExecutor, A: TelegramApi, I: Id
             }
             answer_callback(ctx, &cq.id, toast, false, answered).await?;
             if let Ok((text, kb)) = render_members_list(ctx, &plan_record).await {
-                let _ = edit_or_send_private(
-                    ctx,
-                    chat_id,
-                    is_private,
-                    cq.from.id,
-                    None,
-                    msg.message_id,
-                    text,
-                    Some(kb),
-                )
-                .await;
+                let _ = replace_member_screen_with_cq(ctx, cq, msg, None, text, kb).await;
             }
         }
         "add" => {
@@ -588,7 +618,7 @@ fn render_charge_choice(
         ));
     }
     rows.extend(button("✏️ Other Amount".to_owned(), "cc".to_owned()));
-    rows.extend(button("⬅️ Back".to_owned(), "v".to_owned()));
+    rows.extend(button("⬅️ Back".to_owned(), "bal".to_owned()));
     let keyboard = InlineKeyboardMarkup::new(rows.into_iter().map(|btn| vec![btn]).collect());
     (text, keyboard)
 }
@@ -609,6 +639,29 @@ async fn show_member<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     Ok(true)
 }
 
+/// Returns whether a group message is a Members or single-member screen (never a public status or
+/// billing card).
+fn is_member_screen(msg: &TelegramMessage) -> bool {
+    if !msg.photo.is_empty() || looks_like_public_plan_card(msg) {
+        return false;
+    }
+    let plain_first = strip_bold_tags(
+        msg.text
+            .as_deref()
+            .unwrap_or_default()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim(),
+    );
+    plain_first == "👥 Members"
+        || plain_first.starts_with("👥 Members — ")
+        || (plain_first.starts_with("👤 ")
+            && (plain_first.contains(" — ")
+                || plain_first.starts_with("👤 Charge ")
+                || (plain_first.starts_with("👤 Remove ") && plain_first.ends_with('?'))))
+}
+
 async fn replace_member_screen<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     ctx: &BotContext<'_, E, A, I>,
     cq: &TelegramCallbackQuery,
@@ -616,12 +669,23 @@ async fn replace_member_screen<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     text: String,
     kb: InlineKeyboardMarkup,
 ) -> Result<(), BotError> {
+    replace_member_screen_with_cq(ctx, cq, msg, Some(&cq.id), text, kb).await
+}
+
+async fn replace_member_screen_with_cq<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    cq: &TelegramCallbackQuery,
+    msg: &TelegramMessage,
+    callback_query_id: Option<&str>,
+    text: String,
+    kb: InlineKeyboardMarkup,
+) -> Result<(), BotError> {
     if let Some(mid) = dm_edit_message_id(msg) {
         edit_or_send(ctx, &msg.chat.id.to_string(), mid, text, Some(kb)).await?;
         return Ok(());
     }
-    // A photo has no text to edit, so the screen is sent as a new message.
-    let edit_mid = if msg.photo.is_empty() {
+    // Never overwrite a photo or a public group message (e.g. billing card or status fallback).
+    let edit_mid = if is_member_screen(msg) {
         msg.message_id
     } else {
         0
@@ -631,7 +695,7 @@ async fn replace_member_screen<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
         msg.chat.id,
         msg.chat.chat_type == "private",
         cq.from.id,
-        Some(&cq.id),
+        callback_query_id,
         edit_mid,
         text,
         Some(kb),
@@ -746,7 +810,7 @@ pub async fn handle_leave_plan_callback<E: SqlExecutor, A: TelegramApi, I: IdGen
         answer_callback(
             ctx,
             &cq.id,
-            "You host this plan. To stop it, use Manage → Archive Plan.",
+            "You host this plan. To stop it, use Manage → Plan & Group → Archive.",
             true,
             answered,
         )
@@ -782,11 +846,19 @@ pub async fn handle_leave_plan_callback<E: SqlExecutor, A: TelegramApi, I: IdGen
         let leave = CallbackAction::LeavePlanConfirm {
             plan_id: plan_id.to_owned(),
         };
-        let row = [
-            callback_button("🚪 Yes, Leave", &leave),
-            back_to_plan_button(plan_id),
+        let back_to_more = callback_button(
+            "⬅️ Back",
+            &CallbackAction::Nav {
+                target: format!("more_{plan_id}"),
+            },
+        );
+        let rows = vec![
+            callback_button("🚪 Yes, Leave", &leave)
+                .into_iter()
+                .collect(),
+            back_to_more.into_iter().collect(),
         ];
-        let kb = InlineKeyboardMarkup::new(vec![row.into_iter().flatten().collect()]);
+        let kb = InlineKeyboardMarkup::new(rows);
         edit_or_send_private(
             ctx,
             msg.chat.id,
@@ -820,7 +892,7 @@ pub async fn handle_leave_plan_callback<E: SqlExecutor, A: TelegramApi, I: IdGen
     let balances = compute_member_balances(&entries)?;
     let bal = balances.get(&caller_id).copied().unwrap_or(0);
 
-    let name = member_name(ctx, plan_id, &caller_id).await;
+    let name = member_name_with_members(ctx, plan_id, &members, &caller_id).await;
     let owes = if bal > 0 {
         format!(" They still owe <b>{}</b>.", format_sgd(bal))
     } else {
@@ -887,8 +959,20 @@ pub(crate) async fn member_name<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     plan_id: &str,
     user_id: &str,
 ) -> String {
+    let Ok(members) = ctx.repo.list_plan_members(plan_id).await else {
+        return format!("User {user_id}");
+    };
+    member_name_with_members(ctx, plan_id, &members, user_id).await
+}
+
+/// Same as [`member_name`], reusing an already-loaded member slice.
+async fn member_name_with_members<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    plan_id: &str,
+    members: &[PlanMember],
+    user_id: &str,
+) -> String {
     let names = async {
-        let members = ctx.repo.list_plan_members(plan_id).await?;
         let mut user_ids: Vec<&str> = members
             .iter()
             .filter(|m| m.status != MemberStatus::Removed)
@@ -1147,34 +1231,21 @@ async fn render_single_member_view<E: SqlExecutor, A: TelegramApi, I: IdGenerato
         )
     };
     let can_edit = !is_archived && !is_host;
+    let is_member = member.is_some_and(|m| m.status != MemberStatus::Removed);
+    let has_undo = undoable_payment(ctx, plan, &entries, target_uid).is_some();
+    let show_balance = !is_host && ((can_edit && is_member) || bal != 0 || has_undo);
     let mut rows = Vec::new();
     if bal > 0 {
         let label = format!("✅ Mark Paid ({})", format_sgd(bal));
         rows.push(vec![button(&label, "mp")]);
     }
-    if let Some((payment, count)) = undoable_payment(ctx, plan, &entries, target_uid) {
-        let label = format!("↩️ Undo Payment ({})", format_sgd(payment.amount_cents));
-        rows.push(vec![button(&label, &format!("un{count}"))]);
+    if show_balance {
+        let mut hub_row = vec![button("💵 Balance", "bal")];
+        if can_edit && is_member {
+            hub_row.push(button("👤 Settings", "cfg"));
+        }
+        rows.push(hub_row);
     }
-    if can_edit {
-        rows.push(vec![
-            button("💵 Log Payment", "cr"),
-            button("➕ Charge", "cs"),
-        ]);
-        rows.push(match member.map(|m| m.status) {
-            Some(MemberStatus::Active) => {
-                vec![button("🏷 Nickname", "nn"), button("⏸ Pause", "p")]
-            }
-            Some(MemberStatus::Paused) => {
-                vec![button("🏷 Nickname", "nn"), button("▶️ Resume", "r")]
-            }
-            // Someone who left keeps the name they had.
-            Some(MemberStatus::Removed) | None => Vec::new(),
-        });
-    } else if !is_host && bal != 0 {
-        rows.push(vec![button("💵 Log Payment", "cr")]);
-    }
-    let is_member = member.is_some_and(|m| m.status != MemberStatus::Removed);
     if !is_archived && is_member && reach.is_some_and(|reach| !reach.dm) {
         let invite = invite_button_row(
             ctx.bot_username,
@@ -1193,16 +1264,124 @@ async fn render_single_member_view<E: SqlExecutor, A: TelegramApi, I: IdGenerato
             user_id: "0".to_string(),
         },
     );
-    rows.push(vec![
-        button("❌ Remove", "rm").filter(|_| can_edit && is_member),
-        back,
-    ]);
+    rows.push(vec![back]);
     let rows = rows
         .into_iter()
         .map(|row| row.into_iter().flatten().collect::<Vec<_>>())
         .filter(|row| !row.is_empty())
         .collect();
 
+    Ok(Some((text, InlineKeyboardMarkup::new(rows))))
+}
+
+async fn render_member_balance_view<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    plan_record: &PlanRecord,
+    target_uid: &str,
+) -> Result<Option<(String, InlineKeyboardMarkup)>, BotError> {
+    let plan = &plan_record.plan;
+    let members = ctx.repo.list_plan_members(&plan.id).await?;
+    let entries = ctx.repo.list_ledger_entries(&plan.id).await?;
+    let balances = compute_member_balances(&entries)?;
+    let member = members.iter().find(|m| m.user_id == target_uid);
+    let is_member = member.is_some_and(|m| m.status != MemberStatus::Removed);
+    let bal = balances.get(target_uid).copied().unwrap_or(0);
+    let undo = undoable_payment(ctx, plan, &entries, target_uid);
+    let can_log = (plan.status != PlanStatus::Archived && is_member) || bal != 0;
+    if !can_log && undo.is_none() {
+        return Ok(None);
+    }
+
+    let name = escape_html(&member_name_with_members(ctx, &plan.id, &members, target_uid).await);
+    let has_ledger_activity = entries.iter().any(|e| e.member_user_id == target_uid);
+    let bal_summary = balance_label(bal, has_ledger_activity);
+    let text = format!(
+        "👤 <b>{name} › Balance</b> — <b>{}</b>\nBalance: {bal_summary}",
+        escape_html(&plan.name),
+    );
+
+    let button = |label: &str, action: &str| {
+        callback_button(
+            label,
+            &CallbackAction::MemberAction {
+                plan_id: plan.id.clone(),
+                action: action.to_string(),
+                user_id: target_uid.to_owned(),
+            },
+        )
+    };
+    let mut rows = Vec::new();
+    if can_log {
+        let mut primary = vec![button("💵 Log Payment", "cr")];
+        if plan.status != PlanStatus::Archived {
+            primary.push(button("➕ Charge", "cs"));
+        }
+        rows.push(primary);
+    }
+    if let Some((payment, count)) = undo {
+        let label = format!("↩️ Undo Payment ({})", format_sgd(payment.amount_cents));
+        rows.push(vec![button(&label, &format!("un{count}"))]);
+    }
+    rows.push(vec![button("⬅️ Back", "v")]);
+    let rows = rows
+        .into_iter()
+        .map(|row| row.into_iter().flatten().collect::<Vec<_>>())
+        .filter(|row| !row.is_empty())
+        .collect();
+    Ok(Some((text, InlineKeyboardMarkup::new(rows))))
+}
+
+async fn render_member_settings_view<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    ctx: &BotContext<'_, E, A, I>,
+    plan_record: &PlanRecord,
+    target_uid: &str,
+) -> Result<Option<(String, InlineKeyboardMarkup)>, BotError> {
+    let plan = &plan_record.plan;
+    let members = ctx.repo.list_plan_members(&plan.id).await?;
+    let Some(status) = members
+        .iter()
+        .find(|m| m.user_id == target_uid)
+        .map(|m| m.status)
+        .filter(|&s| s != MemberStatus::Removed)
+    else {
+        return Ok(None);
+    };
+
+    let name = escape_html(&member_name_with_members(ctx, &plan.id, &members, target_uid).await);
+    let status_label = match status {
+        MemberStatus::Active => "Active",
+        MemberStatus::Paused => "Paused ⏸",
+        MemberStatus::Removed => "Left",
+    };
+    let text = format!(
+        "👤 <b>{name} › Settings</b> — <b>{}</b>\nStatus: {status_label}",
+        escape_html(&plan.name),
+    );
+
+    let button = |label: &str, action: &str| {
+        callback_button(
+            label,
+            &CallbackAction::MemberAction {
+                plan_id: plan.id.clone(),
+                action: action.to_string(),
+                user_id: target_uid.to_owned(),
+            },
+        )
+    };
+    let toggle = match status {
+        MemberStatus::Active => button("⏸ Pause", "p"),
+        MemberStatus::Paused => button("▶️ Resume", "r"),
+        MemberStatus::Removed => None,
+    };
+    let rows = vec![
+        vec![button("🏷 Nickname", "nn"), toggle],
+        vec![button("❌ Remove Member", "rm")],
+        vec![button("⬅️ Back", "v")],
+    ]
+    .into_iter()
+    .map(|row| row.into_iter().flatten().collect::<Vec<_>>())
+    .filter(|row| !row.is_empty())
+    .collect();
     Ok(Some((text, InlineKeyboardMarkup::new(rows))))
 }
 

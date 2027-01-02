@@ -7,19 +7,21 @@ use ledger_core::{
 };
 use storage::{PlanPatch, PlanRecord, SqlExecutor};
 
+use crate::access::{is_other_group, may_see_plan};
 use crate::callbacks::CallbackAction;
 use crate::commands::{MAX_PLAN_BUTTONS, count_active_slots, plan_location_label};
 use crate::context::{BotContext, BotError, IdGenerator};
 use crate::formatting::{
-    MemberBalanceDisplay, PlanStatusSummary, counted, format_sgd, format_status_text,
+    MemberBalanceDisplay, PlanStatusSummary, counted, escape_html, format_sgd, format_status_text,
     member_labels, month_label,
 };
 use crate::keyboard::label_with_name;
 use crate::reach::{GroupRoll, Presence};
-use crate::replies::{edit_or_send, send_private_reply_for_callback};
-use crate::setup_flow::callback_button;
+use crate::replies::{answer_callback, edit_or_send, send_private_reply_for_callback};
+use crate::setup_flow::{back_to_plan_button, callback_button};
 use crate::telegram_api::{
-    InlineKeyboardButton, InlineKeyboardMarkup, ReplyMarkup, TelegramApi, TelegramMessage,
+    InlineKeyboardButton, InlineKeyboardMarkup, ReplyMarkup, TelegramApi, TelegramCallbackQuery,
+    TelegramMessage,
 };
 
 const MAX_STATUS_PLANS: usize = 8;
@@ -70,9 +72,10 @@ struct PlanStatusInputs {
 }
 
 struct PlanKeyboardMeta {
-    caller_is_member: bool,
     /// Someone in the group who is not in the plan and owes it nothing.
     caller_can_join: bool,
+    /// Whether the caller is a member, host, or has ledger history/debt on the plan.
+    caller_is_involved: bool,
     pending_count: usize,
     /// Someone has to pay, and hasn't said that they did.
     anyone_owes: bool,
@@ -392,8 +395,8 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
         let caller_is_member = inputs.non_host_member_ids.iter().any(is_caller);
         let is_involved = caller_is_member || inputs.user_ids.iter().any(is_caller);
         kb_meta.push(PlanKeyboardMeta {
-            caller_is_member,
             caller_can_join: !is_private && !is_involved && rec.plan.status != PlanStatus::Archived,
+            caller_is_involved: is_involved,
             pending_count: inputs.said_paid.len(),
             anyone_owes: inputs.anyone_owes,
             caller_due_cents: inputs.caller_due_cents,
@@ -461,8 +464,17 @@ pub(crate) async fn send_status_view<E: SqlExecutor, A: TelegramApi, I: IdGenera
             )
             .map(|btn| vec![btn]),
         );
-    } else {
+    } else if plans.len() > 1 {
         rows.push(bottom_row(chat_id, is_private, ctx.bot_username));
+    } else if !is_private
+        && plans
+            .first()
+            .is_some_and(|p| caller_id_str.as_deref() != Some(p.plan.host_user_id.as_str()))
+    {
+        rows.push(vec![InlineKeyboardButton::url(
+            "🔔 Get DMs",
+            format!("https://t.me/{}?start=dm_{chat_id}", ctx.bot_username),
+        )]);
     }
     let keyboard = InlineKeyboardMarkup::new(rows);
 
@@ -549,24 +561,28 @@ fn plan_rows(
         user_id: "0".to_string(),
     };
 
-    let history = CallbackAction::History {
-        plan_id: plan_id.clone(),
-    };
-
     if info.caller_can_join && !is_host {
         let join = CallbackAction::Join { plan_id };
         add_row(vec![("🙋 Join Plan".to_string(), join)]);
     } else if is_host && rec.plan.status == PlanStatus::Archived {
         // An archived plan is only shown while someone still owes.
+        if info.pending_count > 0 {
+            add_row(vec![(
+                format!("⏳ Confirm Payments ({})", info.pending_count),
+                CallbackAction::PendingClaims {
+                    plan_id: plan_id.clone(),
+                },
+            )]);
+        }
         add_row(vec![
             ("👥 Members".to_string(), members),
-            ("💳 Show QR".to_string(), qr),
+            ("💳 PayNow QR".to_string(), qr),
         ]);
     } else if is_host {
         // Payments waiting for the host come first, because friends are waiting on them.
         if info.pending_count > 0 {
             add_row(vec![(
-                format!("⏳ Payments to Confirm ({})", info.pending_count),
+                format!("⏳ Confirm Payments ({})", info.pending_count),
                 CallbackAction::PendingClaims {
                     plan_id: plan_id.clone(),
                 },
@@ -580,19 +596,19 @@ fn plan_rows(
             row.push(("🔔 Remind".to_string(), remind));
         }
         add_row(row);
-        add_row(vec![
-            ("💳 Show QR".to_string(), qr),
-            ("📜 Activity".to_string(), history),
-        ]);
         let manage = CallbackAction::Edit {
             plan_id,
             field: "menu".to_string(),
         };
-        add_row(vec![("⚙️ Manage".to_string(), manage)]);
+        add_row(vec![
+            ("💳 PayNow QR".to_string(), qr),
+            ("⚙️ Manage".to_string(), manage),
+        ]);
     } else {
         let waiting_claim = info.caller_pending_claim_id.clone();
         let owes = info.caller_due_cents > 0;
-        if waiting_claim.is_none() || owes {
+        let can_pay = info.caller_is_involved || rec.plan.status != PlanStatus::Archived;
+        if can_pay && (waiting_claim.is_none() || owes) {
             let mut row = vec![("💳 PayNow QR".to_string(), qr)];
             if owes {
                 let plan_id = plan_id.clone();
@@ -613,23 +629,105 @@ fn plan_rows(
             add_row(row);
         }
 
-        let mut last_row = Vec::new();
+        let mut utility_row = Vec::new();
         if owes && rec.plan.status != PlanStatus::Archived {
-            let snooze = CallbackAction::Snooze {
-                plan_id: plan_id.clone(),
-            };
-            last_row.push(("😴 Snooze 48h".to_string(), snooze));
+            utility_row.push((
+                "😴 Snooze 48h".to_string(),
+                CallbackAction::Snooze {
+                    plan_id: plan_id.clone(),
+                },
+            ));
         }
-        last_row.push(("📜 Activity".to_string(), history));
-        add_row(std::mem::take(&mut last_row));
-        // Someone who has left sees the plan only until they have paid.
-        if info.caller_is_member {
-            let leave = CallbackAction::LeavePlan { plan_id };
-            last_row.push(("🚪 Leave Plan".to_string(), leave));
-        }
-        add_row(last_row);
+        utility_row.push((
+            "⋯ More".to_string(),
+            CallbackAction::Nav {
+                target: format!("more_{plan_id}"),
+            },
+        ));
+        add_row(utility_row);
     }
     rows
+}
+
+/// Renders the member `⋯ More` sub-screen (`Activity` and `Leave Plan`, away from payment buttons).
+pub(crate) async fn send_member_more_view<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
+    cq: &TelegramCallbackQuery,
+    ctx: &BotContext<'_, E, A, I>,
+    plan_id: &str,
+    edit_message_id: Option<i64>,
+    answered: &mut bool,
+) -> Result<(), BotError> {
+    let plan_record = ctx.repo.get_plan(plan_id).await?;
+    let Some(plan_record) = plan_record.filter(|rec| !is_other_group(cq, &rec.plan)) else {
+        return answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await;
+    };
+    let members = ctx.repo.list_plan_members(plan_id).await?;
+    let user_id = cq.from.id.to_string();
+    if !may_see_plan(cq, &plan_record.plan, &members, 0) {
+        let entries = ctx.repo.list_ledger_entries(plan_id).await?;
+        let balances = compute_member_balances(&entries)?;
+        let balance = balances.get(&user_id).copied().unwrap_or(0);
+        if !may_see_plan(cq, &plan_record.plan, &members, balance) {
+            return answer_callback(ctx, &cq.id, "Plan not found.", true, answered).await;
+        }
+    }
+
+    let is_host = user_id == plan_record.plan.host_user_id;
+    let is_member = members
+        .iter()
+        .any(|m| m.user_id == user_id && m.status != MemberStatus::Removed);
+    let can_leave = !is_host && is_member && plan_record.plan.status != PlanStatus::Archived;
+    let mut row0 = Vec::new();
+    row0.extend(callback_button(
+        "📜 Activity",
+        &CallbackAction::History {
+            plan_id: plan_id.to_owned(),
+        },
+    ));
+    if can_leave {
+        row0.extend(callback_button(
+            "🚪 Leave Plan",
+            &CallbackAction::LeavePlan {
+                plan_id: plan_id.to_owned(),
+            },
+        ));
+    }
+    let mut rows = vec![row0];
+    if let Some(back) = back_to_plan_button(plan_id) {
+        rows.push(vec![back]);
+    }
+    let kb = InlineKeyboardMarkup::new(rows);
+    let subtitle = if can_leave {
+        "View history or leave this plan."
+    } else {
+        "View recent activity for this plan."
+    };
+    let text = format!(
+        "<b>{} › More</b>\n<i>{subtitle}</i>",
+        escape_html(&plan_record.plan.name)
+    );
+
+    let (tap_chat_id, tap_is_private) = match &cq.message {
+        Some(m) => (m.chat.id, m.chat.chat_type == "private"),
+        None => (cq.from.id, true),
+    };
+    if let Some(mid) = edit_message_id.filter(|_| tap_is_private) {
+        edit_or_send(ctx, &tap_chat_id.to_string(), mid, text, Some(kb)).await?;
+    } else {
+        send_private_reply_for_callback(
+            ctx,
+            tap_chat_id,
+            tap_is_private,
+            Some(cq.from.id),
+            Some(&cq.id),
+            &text,
+            None,
+            Some(ReplyMarkup::InlineKeyboard(kb)),
+            true,
+        )
+        .await?;
+    }
+    answer_callback(ctx, &cq.id, "", false, answered).await
 }
 
 fn bottom_row(chat_id: i64, is_private: bool, bot_username: &str) -> Vec<InlineKeyboardButton> {

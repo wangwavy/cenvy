@@ -9,7 +9,6 @@ use futures_util::future::join_all;
 use ledger_core::{MemberStatus, PlanStatus, compute_member_balances};
 use storage::{PlanRecord, SqlExecutor};
 
-use crate::access::plan_for_host;
 use crate::callbacks::CallbackAction;
 use crate::context::{BotContext, BotError, IdGenerator, log_plan_activity};
 use crate::formatting::{escape_html, member_labels};
@@ -227,17 +226,13 @@ async fn tell_of_move<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
 pub(crate) async fn handle_leave_group_callback<E: SqlExecutor, A: TelegramApi, I: IdGenerator>(
     cq: &TelegramCallbackQuery,
     ctx: &BotContext<'_, E, A, I>,
-    plan_id: &str,
+    record: &PlanRecord,
+    msg: &TelegramMessage,
     confirmed: bool,
     answered: &mut bool,
 ) -> Result<(), BotError> {
-    let refusal = "Only the plan host can edit this plan.";
-    let Some(record) = plan_for_host(cq, ctx, plan_id, refusal, answered).await? else {
-        return Ok(());
-    };
-    let (plan, Some(msg)) = (&record.plan, &cq.message) else {
-        return answer_callback(ctx, &cq.id, "Message no longer available.", true, answered).await;
-    };
+    let plan = &record.plan;
+    let plan_id = plan.id.as_str();
     let host = &plan.host_user_id;
     if !plan.chat_id.starts_with('-') {
         return answer_callback(ctx, &cq.id, "It's in DMs already.", false, answered).await;
@@ -267,13 +262,13 @@ pub(crate) async fn handle_leave_group_callback<E: SqlExecutor, A: TelegramApi, 
         }
         log_plan_activity(ctx, plan_id, "moved", Some(host), None, None, None).await;
         let text = format!("💬 <b>{name}</b> goes on in DMs, and no longer here.");
-        let _ = send_to_plan_chat(ctx, &record, text, None).await;
+        let _ = send_to_plan_chat(ctx, record, text, None).await;
         let text = format!("💬 <b>{name}</b> is in DMs only now.");
         // Its buttons no longer work in the group.
         let back = edit("⬅️ Back", "menu").filter(|_| is_private);
         (text, vec![back])
     } else {
-        let member_ids = members_of(ctx, &record).await?;
+        let member_ids = members_of(ctx, record).await?;
         let id_refs: Vec<&str> = member_ids.iter().map(String::as_str).collect();
         let users = ctx.repo.get_users_by_ids(&id_refs).await?;
         let nicknames = ctx.repo.list_plan_member_nicknames(plan_id).await?;
@@ -309,7 +304,7 @@ pub(crate) async fn handle_leave_group_callback<E: SqlExecutor, A: TelegramApi, 
             "💬 <b>Use {name} in DMs only?</b>\nThe group won't see its bills or balances any more.{warning}"
         );
         let yes = edit("✅ Yes, DMs Only", "dmsok");
-        (text, vec![yes, edit("⬅️ Back", "menu")])
+        (text, vec![yes, edit("⬅️ Back", "sec_plan")])
     };
     let keyboard = InlineKeyboardMarkup::new(vec![row.into_iter().flatten().collect()]);
     edit_or_send_private(
@@ -318,7 +313,7 @@ pub(crate) async fn handle_leave_group_callback<E: SqlExecutor, A: TelegramApi, 
         is_private,
         cq.from.id,
         Some(&cq.id),
-        msg.message_id,
+        crate::edit_flow::manage_replace_id(msg),
         text,
         Some(keyboard),
     )
